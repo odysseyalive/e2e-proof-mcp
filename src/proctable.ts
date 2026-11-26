@@ -3,7 +3,7 @@
  * Linux, macOS and Windows, behind one shape.
  *
  * Why per platform: the first cut of lifetime.ts read /proc only, so off Linux it
- * found no pid, killed nothing by pid and reaped nothing. playwright-mcp ships a
+ * found no pid, killed nothing by pid and reaped nothing. e2e-proof-mcp ships a
  * Windows installer and macOS steps (README), so the 2026-11-24 leak had to be
  * closed there too (user requirement, same day).
  *

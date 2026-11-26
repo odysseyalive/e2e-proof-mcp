@@ -17,7 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-movie-test-'));
-process.env.PLAYWRIGHT_MCP_MOVIES = path.join(ROOT, 'movies');
+process.env.E2E_PROOF_MCP_MOVIES = path.join(ROOT, 'movies');
 
 const m = await import('../dist/movie.js');
 const { createOutwardServer } = await import('../dist/index.js');
@@ -25,7 +25,7 @@ const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
 
 const FX = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'movie');
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 
 test.after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 

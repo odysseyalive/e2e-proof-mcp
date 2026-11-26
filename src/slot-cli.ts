@@ -1,13 +1,13 @@
 /**
  * slot-cli.ts — the command-line taker of the machine-wide e2e slot
- * (src/e2e-slot.ts): `playwright-mcp-slot …` and `node dist/index.js --slot …`.
+ * (src/e2e-slot.ts): `e2e-proof-mcp-slot …` and `node dist/index.js --slot …`.
  *
- *   playwright-mcp-slot [--max-wait 4h] [--max-hold 5h] -- npx playwright test …
+ *   e2e-proof-mcp-slot [--max-wait 4h] [--max-hold 5h] -- npx playwright test …
  *       Blocking. Queues, runs the command with stdio inherited once the slot is
  *       held, forwards SIGINT/SIGTERM/SIGHUP to the command's process group,
  *       releases on any exit, and exits with the command's code.
  *
- *   playwright-mcp-slot --detach [--log FILE] -- npx playwright test …
+ *   e2e-proof-mcp-slot --detach [--log FILE] -- npx playwright test …
  *       Returns at once with the queue position and the log path. A runner in
  *       its own process group (so a Bash tool timeout does not take it down)
  *       owns the ticket, waits, runs the command into the log, and ends the log
@@ -15,7 +15,7 @@
  *       usage data of 2026-11-25: suites of up to ~3.8 h started from Bash, whose
  *       tool calls time out long before that.
  *
- *   playwright-mcp-slot --status [--json]
+ *   e2e-proof-mcp-slot --status [--json]
  *
  * Exit codes of a blocking run: the command's own; 128+n when it died of signal
  * n; 124 when the max wait passed (nothing ran); 127 when it could not start.
@@ -28,13 +28,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  HELD_ENV,
   SlotError,
-  WORKERS_ENV,
   acquireSlot,
   capWorkers,
   formatSlotStatus,
   heldByAncestor,
+  holderEnv,
   logsDir,
   newTicketId,
   parseDuration,
@@ -43,7 +42,6 @@ import {
   slotStatus,
   ticketExists,
   whoOf,
-  workersCap,
   type SlotHandle,
 } from './e2e-slot.js';
 import { taskkillTree } from './proctable.js';
@@ -55,13 +53,13 @@ const SLOT_BIN = fileURLToPath(new URL('./slot-bin.js', import.meta.url));
 const HANDSHAKE_MS = 15_000;
 
 const USAGE = `usage:
-  playwright-mcp-slot [options] -- <command...>     run <command> holding the machine-wide e2e slot
-  playwright-mcp-slot --status [--json]             show the holder and the queue
+  e2e-proof-mcp-slot [options] -- <command...>     run <command> holding the machine-wide e2e slot
+  e2e-proof-mcp-slot --status [--json]             show the holder and the queue
   (or: node dist/index.js --slot [options] -- <command...>, node dist/index.js --slot-status)
 
 options:
-  --max-wait <dur>   give up waiting after this long (default 4h, PLAYWRIGHT_MCP_E2E_MAX_WAIT)
-  --max-hold <dur>   report this run as overdue past this (default 5h, PLAYWRIGHT_MCP_E2E_MAX_HOLD); never killed
+  --max-wait <dur>   give up waiting after this long (default 4h, E2E_PROOF_MCP_E2E_MAX_WAIT)
+  --max-hold <dur>   report this run as overdue past this (default 5h, E2E_PROOF_MCP_E2E_MAX_HOLD); never killed
   --detach           return at once; a background runner waits, runs and logs, ending with "done <code>"
   --log <file>       the detached run's log (default under the slot's state directory)
 durations: 90s, 30m, 5h, or a bare number of minutes.
@@ -179,11 +177,11 @@ function abortOnSignals(): { signal: AbortSignal; received: () => NodeJS.Signals
   return { signal: ac.signal, received: () => got, stop: () => SIGNALS.forEach((s) => process.removeListener(s, on)) };
 }
 
-const childEnv = (ticketId: string): NodeJS.ProcessEnv => ({ ...process.env, [HELD_ENV]: ticketId, [WORKERS_ENV]: String(workersCap()) });
+const childEnv = (ticketId: string): NodeJS.ProcessEnv => ({ ...process.env, ...holderEnv(ticketId) });
 const minutes = (ms: number) => `${Math.round(ms / 60_000)}m`;
 
 async function runBlocking(o: Options): Promise<number> {
-  const say = (s: string) => process.stderr.write(`playwright-mcp-slot: ${s}\n`);
+  const say = (s: string) => process.stderr.write(`e2e-proof-mcp-slot: ${s}\n`);
   const capped = capWorkers(o.command);
   const parent = await heldByAncestor();
   let handle: SlotHandle | undefined;
@@ -332,7 +330,7 @@ export async function slotMain(argv: string[]): Promise<number> {
   try {
     o = parseSlotArgs(argv);
   } catch (err) {
-    process.stderr.write(`playwright-mcp-slot: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
+    process.stderr.write(`e2e-proof-mcp-slot: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
     return 2;
   }
   if (o.help) {
@@ -345,7 +343,7 @@ export async function slotMain(argv: string[]): Promise<number> {
     return 0;
   }
   if (!o.command.length) {
-    process.stderr.write(`playwright-mcp-slot: no command given\n${USAGE}`);
+    process.stderr.write(`e2e-proof-mcp-slot: no command given\n${USAGE}`);
     return 2;
   }
   if (o.runner) return runRunner(o);

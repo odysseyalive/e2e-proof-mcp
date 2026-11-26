@@ -21,10 +21,11 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
 
 import { chromium, type BrowserContextOptions } from 'playwright';
+import { env } from './env.js';
+import { cacheBase, findState, statePath } from './state-path.js';
 
 /**
  * Which browser every Playwright launch starts: the REAL Google Chrome
@@ -49,8 +50,9 @@ export const BROWSER_CHANNEL = detectChannel();
  * and the user has no root to install them (scripts/provision-libs.mjs). Plain
  * distro packages, extracted as the user, never installed system-wide.
  */
-export function sysrootDir(): string {
-  return path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache'), 'playwright-mcp', 'sysroot');
+export function sysrootDir(forWrite = false): string {
+  // Read: playwright-mcp's sysroot while there is no new one. Write (the installer): always the new one.
+  return forWrite ? statePath(cacheBase(), 'sysroot') : findState(cacheBase(), 'sysroot');
 }
 
 /** The library dirs inside the sysroot that exist: multiarch, pre-usrmerge, and NSS's own. */
@@ -75,8 +77,9 @@ export function sysrootLibDirs(root = sysrootDir()): string[] {
  * binaries' interpreter and rpath at it — as the user, in the same cache and the
  * same no-root way as the sysroot above, never system-wide.
  */
-export function glibcDir(): string {
-  return path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache'), 'playwright-mcp', 'glibc');
+export function glibcDir(forWrite = false): string {
+  // Read: playwright-mcp's private glibc while there is no new one. Write (the installer): always the new one.
+  return forWrite ? statePath(cacheBase(), 'glibc') : findState(cacheBase(), 'glibc');
 }
 
 /**
@@ -166,7 +169,7 @@ function noteLegacyRuntime(version: string | undefined): void {
   noticed = true;
   const release = privateRuntimeRelease();
   console.error(
-    `[playwright-mcp:stealth] this host's glibc (${version ?? 'unknown'}) is older than Chromium needs, so the ` +
+    `[e2e-proof-mcp:stealth] this host's glibc (${version ?? 'unknown'}) is older than Chromium needs, so the ` +
       `browser runs against a frozen AlmaLinux ${release ?? '8'} userland in ${glibcDir()} — not this host's ` +
       `libraries — and WITHOUT Chromium's sandbox. Pages you open are rendered unsandboxed.`,
   );
@@ -261,12 +264,12 @@ useSysroot();
 /**
  * Resolve the host's REAL Google Chrome executable — the same binary
  * STEALTH_LAUNCH starts (`channel:'chrome'`) and the attach-mode capture spawns.
- * Override with PLAYWRIGHT_MCP_CHROME_PATH. Shared so the UA below and
+ * Override with E2E_PROOF_MCP_CHROME_PATH. Shared so the UA below and
  * tools/session.ts resolve Chrome identically.
  */
 export function resolveChromePath(): string {
-  const env = process.env.PLAYWRIGHT_MCP_CHROME_PATH;
-  if (env && fs.existsSync(env)) return env;
+  const pinned = env('CHROME_PATH');
+  if (pinned && fs.existsSync(pinned)) return pinned;
   const candidates =
     process.platform === 'darwin'
       ? [
@@ -295,11 +298,11 @@ export function resolveChromePath(): string {
  * profile:'system' copies one of them so whatever that browser has earned with a
  * site (a login, a bot-wall clearance, a trusted-device cookie) carries into a
  * capture that a fresh profile would fail. Override with
- * PLAYWRIGHT_MCP_CHROME_USER_DATA_DIR.
+ * E2E_PROOF_MCP_CHROME_USER_DATA_DIR.
  */
 export function defaultChromeUserDataDir(): string {
-  const env = process.env.PLAYWRIGHT_MCP_CHROME_USER_DATA_DIR;
-  if (env) return env;
+  const pinned = env('CHROME_USER_DATA_DIR');
+  if (pinned) return pinned;
   const home = process.env.HOME || process.env.USERPROFILE || '';
   if (process.platform === 'darwin') return `${home}/Library/Application Support/Google/Chrome`;
   if (process.platform === 'win32')

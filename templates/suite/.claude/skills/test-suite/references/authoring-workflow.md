@@ -1,6 +1,6 @@
 # Authoring Workflow — creating or updating a spec
 
-<!-- origin: playwright-mcp suite_scaffold | modifiable: true -->
+<!-- origin: e2e-proof-mcp suite_scaffold | modifiable: true -->
 
 For `/test-suite author <what to cover>` and any spec edit. The core discipline:
 **discover live, then assert** — never author against remembered or assumed DOM.
@@ -12,7 +12,7 @@ For `/test-suite author <what to cover>` and any spec edit. The core discipline:
 2. Establish the environment: `KEEP_ENV=1 npx playwright test tests/auth.setup.ts`
    (runs env.up + the session guard, leaves test mode up for browsing;
    restore later with any normal run, or SKIP_ENV_GUARD honored throughout).
-3. Open the page(s) with the playwright-mcp browser tools:
+3. Open the page(s) with the e2e-proof-mcp browser tools:
    `browser_navigate` → `browser_snapshot` (accessibility tree). Verify every selector
    you will use against the LIVE snapshot and keep the evidence in your notes — a bare
    "verified" is not evidence. Check `browser_console_messages` while you're there.

@@ -1,6 +1,6 @@
 /**
  * e2e-slot.ts — one machine-wide slot for e2e suites, shared by every
- * playwright-mcp server, every shell-launched suite and every session.
+ * e2e-proof-mcp (and playwright-mcp) server, every shell-launched suite and every session.
  *
  * Why this module exists
  * ----------------------
@@ -62,6 +62,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { PLATFORM, readProc, snapshot, type ProcInfo } from './proctable.js';
+import { env, envBoth } from './env.js';
 
 // ── settings ────────────────────────────────────────────────────────────────
 
@@ -79,9 +80,20 @@ const LOG_KEEP_MS = 7 * 24 * 3_600_000;
 const TEXT_MAX = 200;
 
 /** The env marker a holder sets on its command, so a nested wrapper passes through. */
-export const HELD_ENV = 'PLAYWRIGHT_MCP_E2E_SLOT_HELD';
+export const HELD_ENV = 'E2E_PROOF_MCP_E2E_SLOT_HELD';
 /** The workers cap, exported to the command so a generated config can read it. */
-export const WORKERS_ENV = 'PLAYWRIGHT_MCP_E2E_WORKERS';
+export const WORKERS_ENV = 'E2E_PROOF_MCP_E2E_WORKERS';
+
+/**
+ * What a holder adds to its command's environment: the marker and the workers
+ * cap, under the new names AND the old ones (src/env.ts envBoth). A suite
+ * scaffolded by playwright-mcp, and playwright-mcp's own slot wrapper, read only
+ * the old names; without them a nested wrapper would queue behind its own parent.
+ */
+export const holderEnv = (ticketId: string): Record<string, string> => ({
+  ...envBoth('E2E_SLOT_HELD', ticketId),
+  ...envBoth('E2E_WORKERS', String(workersCap())),
+});
 
 /**
  * "5h", "90m", "30s", "1500ms", or a bare number of minutes. Returns undefined
@@ -98,30 +110,36 @@ export function parseDuration(raw: string | undefined): number | undefined {
 }
 
 function envPositive(name: string, fallback: number): number {
-  const raw = Number(process.env[name]);
+  const raw = Number(env(name));
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback;
 }
 
-/** Concurrent holders. PLAYWRIGHT_MCP_E2E_SLOTS, default 1. */
-export const slotCount = () => envPositive('PLAYWRIGHT_MCP_E2E_SLOTS', 1);
-/** PLAYWRIGHT_MCP_E2E_MAX_HOLD ("5h", "300m"…), default 5 h. Past it a holder is overdue, never killed. */
-export const defaultMaxHoldMs = () => parseDuration(process.env.PLAYWRIGHT_MCP_E2E_MAX_HOLD) ?? DEFAULT_MAX_HOLD_MS;
-/** PLAYWRIGHT_MCP_E2E_MAX_WAIT, default 4 h. */
-export const defaultMaxWaitMs = () => parseDuration(process.env.PLAYWRIGHT_MCP_E2E_MAX_WAIT) ?? DEFAULT_MAX_WAIT_MS;
-/** How often a waiter looks again. PLAYWRIGHT_MCP_E2E_POLL_MS (the tests make it fast). */
-export const pollMs = () => envPositive('PLAYWRIGHT_MCP_E2E_POLL_MS', DEFAULT_POLL_MS);
-/** How often a waiter says where it stands. PLAYWRIGHT_MCP_E2E_PROGRESS_MS. */
-export const progressMs = () => envPositive('PLAYWRIGHT_MCP_E2E_PROGRESS_MS', DEFAULT_PROGRESS_MS);
+/** Concurrent holders. E2E_PROOF_MCP_E2E_SLOTS, default 1. */
+export const slotCount = () => envPositive('E2E_SLOTS', 1);
+/** E2E_PROOF_MCP_E2E_MAX_HOLD ("5h", "300m"…), default 5 h. Past it a holder is overdue, never killed. */
+export const defaultMaxHoldMs = () => parseDuration(env('E2E_MAX_HOLD')) ?? DEFAULT_MAX_HOLD_MS;
+/** E2E_PROOF_MCP_E2E_MAX_WAIT, default 4 h. */
+export const defaultMaxWaitMs = () => parseDuration(env('E2E_MAX_WAIT')) ?? DEFAULT_MAX_WAIT_MS;
+/** How often a waiter looks again. E2E_PROOF_MCP_E2E_POLL_MS (the tests make it fast). */
+export const pollMs = () => envPositive('E2E_POLL_MS', DEFAULT_POLL_MS);
+/** How often a waiter says where it stands. E2E_PROOF_MCP_E2E_PROGRESS_MS. */
+export const progressMs = () => envPositive('E2E_PROGRESS_MS', DEFAULT_PROGRESS_MS);
 /** Logical cores, counted the way Playwright counts them for "50%" (os.cpus().length). */
 export const cpuCount = () => Math.max(1, os.cpus().length);
-/** Upper limit on Playwright workers inside the slot. PLAYWRIGHT_MCP_E2E_WORKERS, default half the cores. */
-export const workersCap = () => envPositive(WORKERS_ENV, Math.max(1, Math.floor(cpuCount() / 2)));
+/** Upper limit on Playwright workers inside the slot. E2E_PROOF_MCP_E2E_WORKERS, default half the cores. */
+export const workersCap = () => envPositive('E2E_WORKERS', Math.max(1, Math.floor(cpuCount() / 2)));
 
 /**
  * Where the slot lives. PLAYWRIGHT_MCP_E2E_SLOT_DIR overrides it (the tests use
  * it, so they never touch the live slot); then %LOCALAPPDATA% on Windows, and
  * XDG_STATE_HOME or ~/.local/state elsewhere. tests/e2e-slot.mjs in the
  * templates mirrors this: change both together.
+ *
+ * KEPT ON THE OLD NAME, on purpose (plan/e2e-proof-mcp.md Stage 1): the directory
+ * is still `playwright-mcp`, and the override is read under its old name only,
+ * never E2E_PROOF_MCP_E2E_SLOT_DIR. While playwright-mcp and e2e-proof-mcp are
+ * both installed they must see ONE queue; a new-name-only override would be
+ * invisible to the old server and split it in two. Moves in Stage 9.
  */
 export function slotDir(): string {
   if (process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR) return process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR;
@@ -558,7 +576,7 @@ export async function acquireSlot(opts: AcquireOptions): Promise<SlotHandle> {
       if (now - started >= maxWaitMs) {
         throw new SlotError(
           `e2e slot: gave up after ${minutes(maxWaitMs)} waiting. The slot is held by ${holdersText(v, now)}. ` +
-            'Nothing ran. Retry later, or raise --max-wait / PLAYWRIGHT_MCP_E2E_MAX_WAIT.',
+            'Nothing ran. Retry later, or raise --max-wait / E2E_PROOF_MCP_E2E_MAX_WAIT.',
           'timeout',
         );
       }
@@ -585,7 +603,7 @@ export async function acquireSlot(opts: AcquireOptions): Promise<SlotHandle> {
  * run at once, or it would queue behind its own parent forever.
  */
 export async function heldByAncestor(env: NodeJS.ProcessEnv = process.env): Promise<Ticket | undefined> {
-  const id = env[HELD_ENV];
+  const id = env[HELD_ENV] !== undefined ? env[HELD_ENV] : env['PLAYWRIGHT_MCP_E2E_SLOT_HELD'];
   if (!id || !/^[\w-]+$/.test(id)) return undefined;
   const t = readTicket(id);
   if (!t || !(await holderAlive(t))) return undefined;
@@ -726,7 +744,7 @@ export function resolveWorkers(raw: string, cpus = cpuCount()): number | undefin
  * loader), so appending the cap would RAISE a config that asks for fewer, as the
  * suite template's serial `workers: 1` does. A config that sets none gets
  * Playwright's 50%, which is the default cap; a generated config reads the cap
- * from PLAYWRIGHT_MCP_E2E_WORKERS.
+ * from E2E_PROOF_MCP_E2E_WORKERS.
  */
 export function capWorkers(
   argv: string[],

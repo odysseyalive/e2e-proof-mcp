@@ -49,7 +49,7 @@ if (!process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR) {
 }
 
 
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 const REAL_SKIP = !BROWSER_TESTS && 'opt-in: needs a real chrome (PLAYWRIGHT_MCP_TEST_BROWSER=1)';
 // The scratchpad rule is keyed on a uid, which Windows does not have; there it
 // grants nothing, and the rule tests below that need one are skipped.
@@ -60,10 +60,12 @@ const saved = {
   PWMCP_PROFILES_DIR_FOR_TEST: process.env.PWMCP_PROFILES_DIR_FOR_TEST,
   XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
   CLAUDE_CODE_TMPDIR: process.env.CLAUDE_CODE_TMPDIR,
-  PLAYWRIGHT_MCP_LOOPBACK_WAIT_MS: process.env.PLAYWRIGHT_MCP_LOOPBACK_WAIT_MS,
-  PLAYWRIGHT_MCP_PUBLIC_URL: process.env.PLAYWRIGHT_MCP_PUBLIC_URL,
+  E2E_PROOF_MCP_LOOPBACK_WAIT_MS: process.env.E2E_PROOF_MCP_LOOPBACK_WAIT_MS,
+  E2E_PROOF_MCP_PUBLIC_URL: process.env.E2E_PROOF_MCP_PUBLIC_URL,
 };
+delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
 delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+delete process.env.E2E_PROOF_MCP_LOOPBACK_WAIT_MS;
 delete process.env.PLAYWRIGHT_MCP_LOOPBACK_WAIT_MS;
 const fixtures = [];
 const startCwd = process.cwd();
@@ -307,7 +309,7 @@ async function outward(reply, trust) {
 }
 
 test('proxy: a refused non-loopback host is not retried; a refused loopback one is', async () => {
-  process.env.PLAYWRIGHT_MCP_LOOPBACK_WAIT_MS = '3000';
+  process.env.E2E_PROOF_MCP_LOOPBACK_WAIT_MS = '3000';
   try {
     const { client, upstream } = await outward((_n, args, i) => (i < 3 || !/localhost/.test(args.url) ? refused(args.url) : { content: [{ type: 'text', text: 'ok' }] }));
     const remote = await client.callTool({ name: 'browser_navigate', arguments: { url: 'https://public.test/' } });
@@ -319,7 +321,7 @@ test('proxy: a refused non-loopback host is not retried; a refused loopback one 
     assert.equal(upstream.calls.length, 3);
     assert.ok(local.content.some((b) => /waited/.test(b.text ?? '')));
   } finally {
-    delete process.env.PLAYWRIGHT_MCP_LOOPBACK_WAIT_MS;
+    delete process.env.E2E_PROOF_MCP_LOOPBACK_WAIT_MS;
   }
 });
 

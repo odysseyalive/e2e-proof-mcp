@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// merge-crush.mjs — register playwright-mcp with Crush in its global config,
+// merge-crush.mjs — register e2e-proof-mcp with Crush in its global config,
 // without disturbing anything else. Used by install.sh / install.ps1. Crush has
 // no `mcp add` CLI subcommand; its config is a file, so this edits the file.
 //
@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const NAME = 'playwright-mcp';
+const NAME = 'e2e-proof-mcp';
 const TIMEOUT = 300;
 const BEGIN = `# >>> ${NAME} (written by its installer; a re-run replaces this block) >>>`;
 const END = `# <<< ${NAME} <<<`;

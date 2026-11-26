@@ -130,7 +130,7 @@ export function scaffold({
  * The npm scripts a scaffolded suite runs through. `test:e2e` goes through the
  * machine-wide e2e slot (src/e2e-slot.ts) by way of the generated
  * tests/e2e-slot.mjs, which needs no path baked into the project; it runs
- * directly under CI or where playwright-mcp is absent. `test:e2e:direct` skips
+ * directly under CI or where e2e-proof-mcp is absent. `test:e2e:direct` skips
  * the slot outright. Added 2026-11-25 after concurrent suites from several agent
  * sessions locked up a 4-core laptop.
  */

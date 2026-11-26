@@ -47,6 +47,7 @@
 import { randomBytes } from 'node:crypto';
 
 import type { SurfaceTrust } from './index.js';
+import { env } from './env.js';
 
 /** What the queue needs from time. Defaults to the real one. */
 export interface QueueClock {
@@ -460,7 +461,7 @@ const DEFAULT_LEASE_MAX_MS = 600_000;
 const DEFAULT_QUEUE_WAIT_MS = 600_000;
 
 function envMs(name: string, fallback: number): number {
-  const raw = Number(process.env[name]);
+  const raw = Number(env(name));
   return Number.isFinite(raw) && raw > 0 ? raw : fallback;
 }
 
@@ -471,9 +472,9 @@ function envMs(name: string, fallback: number): number {
  */
 function envQueueLimits(): QueueLimits {
   return {
-    idleMs: envMs('PLAYWRIGHT_MCP_LEASE_IDLE_MS', DEFAULT_LEASE_IDLE_MS),
-    maxLeaseMs: envMs('PLAYWRIGHT_MCP_LEASE_MAX_MS', DEFAULT_LEASE_MAX_MS),
-    maxWaitMs: envMs('PLAYWRIGHT_MCP_QUEUE_WAIT_MS', DEFAULT_QUEUE_WAIT_MS),
+    idleMs: envMs('LEASE_IDLE_MS', DEFAULT_LEASE_IDLE_MS),
+    maxLeaseMs: envMs('LEASE_MAX_MS', DEFAULT_LEASE_MAX_MS),
+    maxWaitMs: envMs('QUEUE_WAIT_MS', DEFAULT_QUEUE_WAIT_MS),
   };
 }
 

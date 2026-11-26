@@ -36,6 +36,7 @@ import type { SurfaceTrust } from '../index.js';
 import {
   sessionsDir,
   sessionFilePath,
+  sessionWritePath,
   getSecret,
   ownerOnlyDir,
   ownerOnlyFile,
@@ -56,8 +57,10 @@ import {
   resolveChromePath,
   defaultChromeUserDataDir,
 } from '../stealth.js';
+import { env } from '../env.js';
+import { cacheBase, findState, statePath, stateRoots } from '../state-path.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:session]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:session]', ...args);
 
 // ── session_login ─────────────────────────────────────────────────────────────
 
@@ -77,7 +80,7 @@ export interface LoginOptions {
   // logs in, and the authenticated storageState is harvested passively.
   attach?: boolean;
   // Which Chrome profile the attach capture uses:
-  //   'dedicated' (default for a login) — playwright-mcp's OWN persistent profile
+  //   'dedicated' (default for a login) — e2e-proof-mcp's OWN persistent profile
   //              for this session name, kept between logins so the trust a site
   //              grants a browser (Akamai/hCaptcha clearances, device cookies)
   //              carries into the next login instead of starting cold every time.
@@ -512,7 +515,7 @@ function watchDrivenWindow(
 
 export async function sessionLogin(opts: LoginOptions): Promise<LoginResult> {
   const mode: 'headless' | 'headed' = opts.headed ? 'headed' : 'headless';
-  const out = sessionFilePath(opts.name);
+  const out = sessionWritePath(opts.name);
   let browser: Browser | undefined;
   let button: DoneButton | undefined;
   let tracker: BrowserHandle | undefined;
@@ -704,7 +707,7 @@ export async function sessionLogin(opts: LoginOptions): Promise<LoginResult> {
 // Chrome (a normal child process, not chromium.launch — so it carries none of
 // Playwright's automation instrumentation while the human solves the challenge),
 // let the person clear the challenge + log in, then connectOverCDP and read the
-// authenticated storageState back out. A dedicated profile (playwright-mcp's own, kept per
+// authenticated storageState back out. A dedicated profile (e2e-proof-mcp's own, kept per
 // session name for a login; throwaway for a challenge) keeps the user's real Chrome untouched.
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -780,7 +783,7 @@ async function waitForDevtools(port: number, timeout: number): Promise<void> {
     }
     await sleep(300);
   }
-  throw new Error('Chrome did not open a debugging port (is Google Chrome installed? set PLAYWRIGHT_MCP_CHROME_PATH)');
+  throw new Error('Chrome did not open a debugging port (is Google Chrome installed? set E2E_PROOF_MCP_CHROME_PATH)');
 }
 
 /** True once the human has moved off the login page (host changed, or path left it). */
@@ -1006,7 +1009,7 @@ const mkTempProfile = () => fs.mkdtempSync(path.join(os.tmpdir(), TEMP_PROFILE_M
 
 interface AttachProfile {
   dir: string; // the user-data-dir Chrome actually drives
-  dedicated?: boolean; // playwright-mcp's own per-name login profile: kept, its Chrome reaped, closed gracefully
+  dedicated?: boolean; // e2e-proof-mcp's own per-name login profile: kept, its Chrome reaped, closed gracefully
   cleanup: boolean; // rm `dir` afterwards (fresh temp + profile copies; NEVER a real profile)
   scope: boolean; // domain-scope the export (a real cookie jar is involved)
   guardDir?: string; // a running Chrome on this dir blocks the capture (SingletonLock) — driven in place only
@@ -1064,7 +1067,7 @@ export function systemProfileRefusal(
   profileDirectory: unknown,
   trust: SurfaceTrust | undefined,
 ): string | undefined {
-  // Only playwright-mcp's own profiles are safe off stdio. 'system' and an explicit
+  // Only e2e-proof-mcp's own profiles are safe off stdio. 'system' and an explicit
   // <path> both reach a real browser profile's cookies, so both need stdio.
   const ownProfile = profile === undefined || profile === 'temp' || profile === 'dedicated';
   if (ownProfile && profileDirectory == null) return undefined;
@@ -1078,7 +1081,7 @@ export function systemProfileRefusal(
 
 /**
  * Resolve which Chrome profile the attach capture drives.
- *  - 'dedicated' (a login's default) → playwright-mcp's own persistent profile for
+ *  - 'dedicated' (a login's default) → e2e-proof-mcp's own persistent profile for
  *               this session name (dedicatedProfileDir), driven in place and kept.
  *  - 'temp'   → fresh throwaway (a challenge's default).
  *  - 'system' → Chrome 136+ DISABLES --remote-debugging-port on the DEFAULT
@@ -1123,15 +1126,22 @@ function resolveAttachProfile(
 }
 
 /**
- * Where playwright-mcp keeps its OWN login profiles, one user-data-dir per session
+ * Where e2e-proof-mcp keeps its OWN login profiles, one user-data-dir per session
  * name. Never the user's Chrome: these are created here and only ever driven by
- * attach captures. PLAYWRIGHT_MCP_LOGIN_PROFILES overrides it (the tests use it).
+ * attach captures. E2E_PROOF_MCP_LOGIN_PROFILES overrides it (the tests use it).
  */
 export function loginProfilesDir(): string {
-  return (
-    process.env.PLAYWRIGHT_MCP_LOGIN_PROFILES ??
-    path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache'), 'playwright-mcp', 'login-profiles')
-  );
+  return env('LOGIN_PROFILES') ?? statePath(cacheBase(), 'login-profiles');
+}
+
+/**
+ * Both roots a dedicated login profile can live under, new first: the override
+ * alone, else e2e-proof-mcp's and playwright-mcp's. A profile made before the
+ * rename keeps the trust it earned (dedicatedProfileDir uses it in place).
+ */
+function loginProfileRoots(): string[] {
+  const override = env('LOGIN_PROFILES');
+  return override !== undefined ? [override] : stateRoots(cacheBase(), 'login-profiles');
 }
 
 /**
@@ -1152,8 +1162,9 @@ export function loginProfilesDir(): string {
 export function dedicatedProfileDir(name: string): string {
   const safe = name.replace(/[^a-zA-Z0-9._-]/g, '_');
   if (!safe || /^\.+$/.test(safe)) throw new Error(`attach: session name ${JSON.stringify(name)} cannot name a login profile`);
-  const root = loginProfilesDir();
-  const dir = path.join(root, safe);
+  // The name's profile where it already is (playwright-mcp's, used in place), else a new one.
+  const dir = env('LOGIN_PROFILES') !== undefined ? path.join(loginProfilesDir(), safe) : findState(cacheBase(), 'login-profiles', safe);
+  const root = path.dirname(dir);
   // Owner-only, re-asserted every time: the profile holds a logged-in cookie jar.
   for (const d of [root, dir]) {
     ownerOnlyDir(d);
@@ -1610,7 +1621,7 @@ function reapOrphans(): void {
   const kept: AttachRec[] = [];
   for (const r of recs) {
     // only temp spawns and our own dedicated login profiles are auto-reaped
-    const dedicated = r.keep === true && path.dirname(path.resolve(r.profile)) === path.resolve(loginProfilesDir());
+    const dedicated = r.keep === true && loginProfileRoots().some((root) => path.dirname(path.resolve(r.profile)) === path.resolve(root));
     if (!dedicated && !r.profile.includes(TEMP_PROFILE_MARK)) continue;
     if (r.owner !== undefined && processAlive(r.owner)) {
       kept.push(r); // its server is alive and will close it itself
@@ -1639,7 +1650,7 @@ function processAlive(pid: number): boolean {
 
 export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
   reapOrphans(); // clean up anything a previous interrupted run left running
-  const out = sessionFilePath(opts.name);
+  const out = sessionWritePath(opts.name);
   const prof = resolveAttachProfile(
     opts.profile,
     opts.profileDirectory,
@@ -1652,7 +1663,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
   // harvest would save at once with nobody having said yes. One flag drives both the
   // button and the wait, so the two cannot drift apart.
   // A real profile — a 'system' copy or an explicit <path> driven in place — never
-  // saves on the passive wall-cleared harvest; only playwright-mcp's own may.
+  // saves on the passive wall-cleared harvest; only e2e-proof-mcp's own may.
   const humanSaves = !opts.challenge || prof.copyFrom !== undefined || prof.guardDir !== undefined;
   const chromePath = resolveChromePath();
   let child: ReturnType<typeof spawn> | undefined;
@@ -1730,7 +1741,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
             (humanSaves ? `, then press "I'm signed in, save it" on its second tab` : '')
         : `attach login for "${opts.name}" — a real Chrome window opened; log in there (solve any ` +
             `CAPTCHA the site shows first), then press "I'm signed in, save it" on its second tab` +
-            (prof.dedicated ? ` (playwright-mcp's own profile for "${opts.name}", kept between logins)` : ''),
+            (prof.dedicated ? ` (e2e-proof-mcp's own profile for "${opts.name}", kept between logins)` : ''),
     );
 
     await waitForDevtools(port, 20_000); // startup, not a human wait — still bounded
@@ -2525,7 +2536,7 @@ const loginDefinition: Tool = {
       profile: {
         type: 'string',
         description:
-          'attach-mode Chrome profile. "dedicated" (default) = playwright-mcp\'s OWN persistent profile ' +
+          'attach-mode Chrome profile. "dedicated" (default) = e2e-proof-mcp\'s OWN persistent profile ' +
           'for this session name, kept between logins so a site that walls a cold browser (Akamai, ' +
           'hCaptcha: eBay) sees the trust earned last time instead of a brand-new browser; never the ' +
           'user\'s Chrome. "temp" = fresh throwaway, deleted afterwards. ' +

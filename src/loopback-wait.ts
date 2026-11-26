@@ -14,7 +14,7 @@
  * ERR_CONNECTION_REFUSED retries: a timeout, a DNS failure or an HTTP error is
  * an answer, not a server still binding its port.
  *
- * Budget: LOOPBACK_WAIT_MS, 10 s by default, PLAYWRIGHT_MCP_LOOPBACK_WAIT_MS to
+ * Budget: LOOPBACK_WAIT_MS, 10 s by default, E2E_PROOF_MCP_LOOPBACK_WAIT_MS to
  * tune it, 0 to turn it off. Well under the 30 s a silent tool call survives in
  * Claude Code (see callContext in src/index.ts). The retries run inside the
  * caller's one turn in the browser queue, so nobody else's call lands between
@@ -22,11 +22,12 @@
  */
 
 import net from 'node:net';
+import { env } from './env.js';
 
 const DEFAULT_WAIT_MS = 10_000;
 
 export function loopbackWaitMs(): number {
-  const raw = process.env.PLAYWRIGHT_MCP_LOOPBACK_WAIT_MS;
+  const raw = env('LOOPBACK_WAIT_MS');
   const n = raw === undefined || raw === '' ? DEFAULT_WAIT_MS : Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : DEFAULT_WAIT_MS;
 }
@@ -92,8 +93,8 @@ export async function withLoopbackWait<T extends object>(
   }
   const secs = ((Date.now() - start) / 1000).toFixed(1);
   const note = refusedConnection(result)
-    ? `[playwright-mcp] the local server refused the connection; retried ${tries} times over ${secs}s and it never started listening. Is it running, and on this port?`
-    : `[playwright-mcp] the local server was not listening yet; waited ${secs}s (${tries} tries) for it to start.`;
+    ? `[e2e-proof-mcp] the local server refused the connection; retried ${tries} times over ${secs}s and it never started listening. Is it running, and on this port?`
+    : `[e2e-proof-mcp] the local server was not listening yet; waited ${secs}s (${tries} tries) for it to start.`;
   const existing = (result as { content?: unknown }).content;
   const content = Array.isArray(existing) ? existing : [];
   return { ...result, content: [...content, { type: 'text', text: note }] } as T;

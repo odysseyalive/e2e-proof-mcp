@@ -7,7 +7,7 @@ import { test, expect } from '@playwright/test';
  * storageState, this test's browser context starts ALREADY LOGGED IN — no login
  * code here.
  *
- * This is the "freeze the flow" half of the playwright-mcp model: an agent drives
+ * This is the "freeze the flow" half of the e2e-proof-mcp model: an agent drives
  * the browser_* tools to DISCOVER a flow interactively, then you encode the
  * known-good path here as deterministic, runner-executed assertions that
  * `npx playwright test` replays with no model in the loop.

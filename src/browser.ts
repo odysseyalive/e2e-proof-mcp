@@ -4,7 +4,7 @@
  * Separate from the wrapped @playwright/mcp browser (that one drives debugging;
  * this one is disguised to pass as a real person while fetching/rendering pages).
  * One persistent lifecycle — launch once, reuse, and close after
- * PLAYWRIGHT_MCP_BROWSER_IDLE_MS with no fetch on it (src/lifetime.ts; the next
+ * E2E_PROOF_MCP_BROWSER_IDLE_MS with no fetch on it (src/lifetime.ts; the next
  * fetch relaunches). Every browser launched here is registered there.
  *
  * CONCURRENCY: the profile is drawn from a small numbered POOL, not one fixed dir.
@@ -37,7 +37,8 @@ import { chromium, type BrowserContext } from 'playwright';
 import { seedConsent } from './consent.js';
 import { keepSavedBotCookies, type Jar } from './extract.js';
 import { trackBrowser, type BrowserHandle } from './lifetime.js';
-import { humanCapturePath, ownerOnlyDir, reassertOwnerOnly } from './secrets.js';
+import { humanCapturePath, ownerOnlyDir, reassertOwnerOnly, sessionsDir } from './secrets.js';
+import { cacheBase, findState, statePath } from './state-path.js';
 import {
   BROWSER_CHANNEL,
   browserGlibcEnv,
@@ -47,8 +48,9 @@ import {
   STEALTH_LAUNCH,
   stealthContextOptions,
 } from './stealth.js';
+import { env } from './env.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:browser]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:browser]', ...args);
 
 /** How many persistent pool slots to try before the pid-keyed temp fallback. */
 const PROFILE_POOL_SIZE = 8;
@@ -77,15 +79,17 @@ export const FETCH_POOL: ProfilePool = {
    * reputation it already accumulated. Read from the environment on every call —
    * the cache root is not fixed for the life of the process.
    */
-  slot1: () =>
-    path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache'), 'playwright-mcp', 'profile'),
+  // playwright-mcp's `profile` is used IN PLACE while there is no new one, so the
+  // reputation carries over (src/state-path.ts findState); its lock arbitrates
+  // between the two servers exactly as between two of either.
+  slot1: () => findState(cacheBase(), 'profile'),
   tempMark: 'pwmcp-fetch-',
   /**
    * An explicit override wins so a SECOND instance (e.g. the krull-web-broker's
    * dedicated HTTP host instance running alongside a Claude Code stdio instance)
    * can be pinned to its own persistent profile: one dir, no pool, no fallback.
    */
-  override: () => process.env.PLAYWRIGHT_MCP_PROFILE_DIR,
+  override: () => env('PROFILE_DIR'),
 };
 
 /** The pool candidates, best first: slot 1, then its numbered siblings. */
@@ -467,7 +471,7 @@ export function dropTempProfile(pool: ProfilePool): void {
 
 /**
  * Where web_fetch({session}) and the session_status probe read a named session:
- * one persistent profile per name. PLAYWRIGHT_MCP_READ_PROFILES overrides it (the
+ * one persistent profile per name. E2E_PROOF_MCP_READ_PROFILES overrides it (the
  * tests use it).
  *
  * WHY persistent. Every such read used to cold-launch a fresh headless Chrome with
@@ -486,18 +490,16 @@ export function dropTempProfile(pool: ProfilePool): void {
  * each other's cookie store. So a sibling root, only ever driven headless.
  */
 export function readProfilesDir(): string {
-  return (
-    process.env.PLAYWRIGHT_MCP_READ_PROFILES ??
-    path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache'), 'playwright-mcp', 'read-profiles')
-  );
+  return env('READ_PROFILES') ?? statePath(cacheBase(), 'read-profiles');
 }
 
 /** The read profile for one session name, owner-only: it holds that session's logged-in jar. */
 function readProfileDir(name: string): string {
   const safe = name.replace(/[^a-zA-Z0-9._-]/g, '_');
   if (!safe || /^\.+$/.test(safe)) throw new Error(`session name ${JSON.stringify(name)} cannot name a read profile`);
-  const root = readProfilesDir();
-  const dir = path.join(root, safe);
+  // The name's profile where it already is (playwright-mcp's, used in place), else a new one.
+  const dir = env('READ_PROFILES') !== undefined ? path.join(readProfilesDir(), safe) : findState(cacheBase(), 'read-profiles', safe);
+  const root = path.dirname(dir);
   for (const d of [root, dir]) {
     ownerOnlyDir(d);
     if (process.platform !== 'win32') fs.chmodSync(d, 0o700);
@@ -656,7 +658,11 @@ export async function writeBackSessionJar(context: BrowserContext, file: string,
   } catch {
     /* a corrupt file has no cookies worth keeping */
   }
-  const human = humanCapturePath(file);
+  // Written to the NEW sessions dir even when `file` was read from playwright-mcp's,
+  // which is never rewritten (src/state-path.ts). Same name, so the next read finds this one.
+  const out = path.join(sessionsDir(), path.basename(file));
+  if (out !== file) ownerOnlyDir(sessionsDir());
+  const human = humanCapturePath(out);
   if (!fs.existsSync(human)) {
     try {
       fs.writeFileSync(human, savedText, { mode: 0o600, flag: 'wx' });
@@ -666,8 +672,8 @@ export async function writeBackSessionJar(context: BrowserContext, file: string,
     }
   }
   const text = JSON.stringify(keepSavedBotCookies(saved, refreshed));
-  fs.writeFileSync(file, text);
-  reassertOwnerOnly(file); // never throws; a failure is a stderr warning, not silence
+  fs.writeFileSync(out, text, { mode: 0o600 }); // the mode only applies to a file this creates
+  reassertOwnerOnly(out); // never throws; a failure is a stderr warning, not silence
   // This profile now holds what the file says, so the next read reseeds cookies only.
   if (profile) fs.writeFileSync(path.join(profile, SEED_STAMP), stampOf(text), { mode: 0o600 });
 }

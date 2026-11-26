@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# install.sh — Linux/macOS installer for playwright-mcp.
+# install.sh — Linux/macOS installer for e2e-proof-mcp.
 #
 # Builds the server, downloads headless Chromium, registers the server at USER
 # scope with Claude Code (so every project gets it), with Codex and with Crush
@@ -12,7 +12,7 @@
 # The routing is two entries in ~/.claude/settings.json permissions.deny:
 # WebFetch and mcp__claude-in-chrome. They take the built-in fetcher and the
 # Chrome extension out of the way so Claude uses web_fetch and browser_*
-# instead. They never block a playwright-mcp tool, and native WebSearch stays.
+# instead. They never block a e2e-proof-mcp tool, and native WebSearch stays.
 #
 # Two ways to run it, and the script tells them apart on its own:
 #
@@ -21,9 +21,9 @@
 #     contributor path, and the one that registers a dev clone.
 #
 #   One line, no clone:
-#     bash -c "$(curl -fsSL https://raw.githubusercontent.com/odysseyalive/playwright-mcp/main/install.sh)"
+#     bash -c "$(curl -fsSL https://raw.githubusercontent.com/odysseyalive/e2e-proof-mcp/main/install.sh)"
 #     Downloads the source from GitHub into a staging directory next to
-#     ${PLAYWRIGHT_MCP_HOME:-${XDG_DATA_HOME:-~/.local/share}/playwright-mcp},
+#     ${E2E_PROOF_MCP_HOME:-${XDG_DATA_HOME:-~/.local/share}/e2e-proof-mcp},
 #     builds and checks it there, and only then swaps it into place. A failure
 #     before the swap leaves the existing install exactly as it was. The same
 #     command updates; it refuses to replace a newer version with an older one
@@ -31,7 +31,7 @@
 #
 # Flags:
 #   --force      allow the one-line install to replace a newer version with an
-#                older one (or set PLAYWRIGHT_MCP_FORCE=1, since the one-liner
+#                older one (or set E2E_PROOF_MCP_FORCE=1, since the one-liner
 #                cannot easily take flags)
 #   --yes        accepted but no longer needed (back-compat no-op; nothing prompts)
 #
@@ -42,9 +42,10 @@
 #
 set -euo pipefail
 
-REPO_SLUG=odysseyalive/playwright-mcp
+REPO_SLUG=odysseyalive/e2e-proof-mcp
 FORCE=no
-case "${PLAYWRIGHT_MCP_FORCE:-}" in ''|0|no|false) ;; *) FORCE=yes ;; esac
+# E2E_PROOF_MCP_FORCE wins when set; playwright-mcp's PLAYWRIGHT_MCP_FORCE is still honoured.
+case "${E2E_PROOF_MCP_FORCE-${PLAYWRIGHT_MCP_FORCE:-}}" in ''|0|no|false) ;; *) FORCE=yes ;; esac
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=yes ;;
@@ -71,7 +72,7 @@ die()  { printf "${ERR_C}ERR${ERR_R} %s\n" "$*" >&2; exit 1; }
 # other Node project must never npm-install into that project.
 is_own_checkout() {
   [ -f "$1/package.json" ] && [ -d "$1/src" ] && [ ! -f "$1/.install.json" ] &&
-    grep -q '"name": *"@francis/playwright-mcp"' "$1/package.json"
+    grep -q '"name": *"@francis/e2e-proof-mcp"' "$1/package.json"
 }
 
 # Is dotted version $1 strictly OLDER than $2? X.Y.Z field by field in base 10
@@ -106,9 +107,9 @@ else
   HERE=
   # An install this script made, re-run from inside itself, updates itself.
   if [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/.install.json" ]; then DEFAULT_DIR="$SELF_DIR"
-  else DEFAULT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/playwright-mcp"; fi
-  INSTALL_DIR="${PLAYWRIGHT_MCP_HOME:-$DEFAULT_DIR}"
-  case "$INSTALL_DIR" in /*) ;; *) die "PLAYWRIGHT_MCP_HOME must be an absolute path; got $INSTALL_DIR" ;; esac
+  else DEFAULT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/e2e-proof-mcp"; fi
+  INSTALL_DIR="${E2E_PROOF_MCP_HOME:-$DEFAULT_DIR}"
+  case "$INSTALL_DIR" in /*) ;; *) die "E2E_PROOF_MCP_HOME must be an absolute path; got $INSTALL_DIR" ;; esac
   INSTALL_DIR="${INSTALL_DIR%/}"
   STAGE="$INSTALL_DIR.new"
   OLD="$INSTALL_DIR.old"
@@ -134,7 +135,7 @@ node_ok() {
 # Node's absolute path, so Claude Code never starts it on the system's old one.
 # Measured 2026-09-26: a host with Node 18.17.1 stopped here with only a pointer
 # to the README; this fetch is what that README section told a person to do.
-PRIVATE_NODE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/playwright-mcp/node"
+PRIVATE_NODE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/e2e-proof-mcp/node"
 NODE_CMD=node
 
 fetch() { # url -> stdout
@@ -258,7 +259,7 @@ say "Node $(node -v) OK"
 # Everything from here to the swap in step 3b happens in $STAGE. The live install
 # is not touched until the new one has built and its browser has launched.
 # Runtime state (sessions, browser profile, caches, the private Node) lives under
-# ~/.config/playwright-mcp and ~/.cache/playwright-mcp, never in the install
+# ~/.config/e2e-proof-mcp and ~/.cache/e2e-proof-mcp, never in the install
 # directory, so replacing the directory loses nothing.
 
 # The commit main points at right now, so .install.json can say exactly what was
@@ -277,7 +278,7 @@ resolve_commit() {
 
 # The install directory is replaced wholesale, so it has to be one this script
 # owns: absent, empty, or carrying .install.json. Anything else (a clone, a
-# typo'd PLAYWRIGHT_MCP_HOME pointing at $HOME) is refused, never moved aside.
+# typo'd E2E_PROOF_MCP_HOME pointing at $HOME) is refused, never moved aside.
 install_dir_is_ours() {
   [ ! -e "$1" ] || [ -f "$1/.install.json" ] ||
     { [ -d "$1" ] && [ -z "$(find "$1" -mindepth 1 -maxdepth 1 -print 2>/dev/null | head -n1)" ]; }
@@ -293,9 +294,9 @@ cleanup_stage() {
 }
 
 if [ "$MODE" = bootstrap ]; then
-  command -v tar >/dev/null 2>&1 || die "Need tar to unpack the playwright-mcp source."
+  command -v tar >/dev/null 2>&1 || die "Need tar to unpack the e2e-proof-mcp source."
   install_dir_is_ours "$INSTALL_DIR" ||
-    die "$INSTALL_DIR exists and was not made by this installer (no .install.json). Move it, or set PLAYWRIGHT_MCP_HOME to another directory, and re-run. To build a clone in place, run ./install.sh inside it."
+    die "$INSTALL_DIR exists and was not made by this installer (no .install.json). Move it, or set E2E_PROOF_MCP_HOME to another directory, and re-run. To build a clone in place, run ./install.sh inside it."
   mkdir -p "$(dirname "$INSTALL_DIR")"
   rm -rf "$STAGE" "$STAGE.tar.gz" "$OLD"
   trap cleanup_stage EXIT
@@ -304,12 +305,12 @@ if [ "$MODE" = bootstrap ]; then
   COMMIT="$(resolve_commit)"
   if [ -n "$COMMIT" ]; then SOURCE_URL="https://codeload.github.com/$REPO_SLUG/tar.gz/$COMMIT"
   else SOURCE_URL="https://codeload.github.com/$REPO_SLUG/tar.gz/refs/heads/main"; fi
-  say "Downloading playwright-mcp (main${COMMIT:+ at ${COMMIT:0:12}}) into $STAGE…"
+  say "Downloading e2e-proof-mcp (main${COMMIT:+ at ${COMMIT:0:12}}) into $STAGE…"
   fetch "$SOURCE_URL" > "$STAGE.tar.gz" || die "Download failed: $SOURCE_URL. Nothing was changed."
   mkdir -p "$STAGE"
   tar -xzf "$STAGE.tar.gz" -C "$STAGE" --strip-components=1 || die "Could not unpack the download. Nothing was changed."
   rm -f "$STAGE.tar.gz"
-  is_own_checkout "$STAGE" || die "The download does not look like playwright-mcp. Nothing was changed."
+  is_own_checkout "$STAGE" || die "The download does not look like e2e-proof-mcp. Nothing was changed."
 
   INCOMING_VERSION="$(read_version "$STAGE/package.json")"
   INSTALLED_VERSION=
@@ -318,7 +319,7 @@ if [ "$MODE" = bootstrap ]; then
     say "fresh install: ${INCOMING_VERSION:-unknown}"
   elif [ -n "$INCOMING_VERSION" ] && version_is_older "$INCOMING_VERSION" "$INSTALLED_VERSION"; then
     if [ "$FORCE" != yes ]; then
-      die "Refusing to downgrade: $INSTALL_DIR has $INSTALLED_VERSION and the download is $INCOMING_VERSION. Nothing was changed. Re-run with --force (or PLAYWRIGHT_MCP_FORCE=1) to install the older one anyway."
+      die "Refusing to downgrade: $INSTALL_DIR has $INSTALLED_VERSION and the download is $INCOMING_VERSION. Nothing was changed. Re-run with --force (or E2E_PROOF_MCP_FORCE=1) to install the older one anyway."
     fi
     warn "installed: $INSTALLED_VERSION -> $INCOMING_VERSION (downgrade, forced)"
   elif [ "$INCOMING_VERSION" = "$INSTALLED_VERSION" ]; then
@@ -367,7 +368,7 @@ say "Downloading Chromium…"
 pw_install npx playwright install chromium
 
 # Linux: if Chromium's system libraries are missing (a bare server), fetch the
-# distro's own packages and unpack them into ~/.cache/playwright-mcp/sysroot as
+# distro's own packages and unpack them into ~/.cache/e2e-proof-mcp/sysroot as
 # the user. No root. A host where that is impossible fails here, naming the libs.
 say "Checking Chromium's system libraries…"
 ( cd "$HERE" && node scripts/provision-libs.mjs ) || die "Chromium's system libraries could not be provided. See the error above."
@@ -396,22 +397,22 @@ if [ "$MODE" = bootstrap ]; then
   rm -rf "$OLD"
   trap - EXIT INT TERM
   HERE="$INSTALL_DIR"
-  say "Installed playwright-mcp ${INCOMING_VERSION:-unknown} at $HERE (recorded in $HERE/.install.json)"
+  say "Installed e2e-proof-mcp ${INCOMING_VERSION:-unknown} at $HERE (recorded in $HERE/.install.json)"
 fi
 
 # ── 4. Register at user scope (idempotent) ────────────────────────────────────
 if command -v claude >/dev/null 2>&1; then
-  say "Registering playwright-mcp at user scope with Claude Code…"
-  claude mcp remove --scope user playwright-mcp >/dev/null 2>&1 || true
-  claude mcp add --scope user playwright-mcp -- "$NODE_CMD" "$HERE/dist/index.js"
+  say "Registering e2e-proof-mcp at user scope with Claude Code…"
+  claude mcp remove --scope user e2e-proof-mcp >/dev/null 2>&1 || true
+  claude mcp add --scope user e2e-proof-mcp -- "$NODE_CMD" "$HERE/dist/index.js"
   say "Registered with Claude Code. Check with: claude mcp list"
 else
   warn "Skipped Claude Code registration. Run manually once 'claude' is installed:"
-  echo "    claude mcp add --scope user playwright-mcp -- \"$NODE_CMD\" \"$HERE/dist/index.js\""
+  echo "    claude mcp add --scope user e2e-proof-mcp -- \"$NODE_CMD\" \"$HERE/dist/index.js\""
 fi
 
 if command -v codex >/dev/null 2>&1; then
-  say "Registering playwright-mcp with Codex…"
+  say "Registering e2e-proof-mcp with Codex…"
   if CODEX_PREVIEW="$("$NODE_CMD" "$HERE/scripts/merge-codex.mjs" "$NODE_CMD" "$HERE/dist/index.js" --print)"; then
     if [ -z "$CODEX_PREVIEW" ]; then
       say "Already registered with Codex — nothing to change."
@@ -428,14 +429,14 @@ if command -v codex >/dev/null 2>&1; then
   fi
 else
   warn "Skipped Codex registration. Run manually once 'codex' is installed:"
-  echo "    codex mcp add playwright-mcp -- \"$NODE_CMD\" \"$HERE/dist/index.js\""
+  echo "    codex mcp add e2e-proof-mcp -- \"$NODE_CMD\" \"$HERE/dist/index.js\""
 fi
 
 # Crush has no `mcp add` subcommand, so merge-crush.mjs edits its global config:
 # an existing crush.json entry is updated in place, otherwise a marked block is
 # written to crushrc. A re-run changes nothing unless the install path moved.
 if command -v crush >/dev/null 2>&1; then
-  say "Registering playwright-mcp with Crush…"
+  say "Registering e2e-proof-mcp with Crush…"
   if CRUSH_PREVIEW="$("$NODE_CMD" "$HERE/scripts/merge-crush.mjs" "$NODE_CMD" "$HERE/dist/index.js" --print)"; then
     if [ -z "$CRUSH_PREVIEW" ]; then
       say "Already registered with Crush — nothing to change."
@@ -452,15 +453,15 @@ if command -v crush >/dev/null 2>&1; then
   fi
 else
   warn "Skipped Crush registration. Once 'crush' is installed, add this line to ~/.config/crush/crushrc:"
-  echo "    mcp add playwright-mcp --type stdio --command '$NODE_CMD' --args '$HERE/dist/index.js' --timeout 300"
+  echo "    mcp add e2e-proof-mcp --type stdio --command '$NODE_CMD' --args '$HERE/dist/index.js' --timeout 300"
 fi
 
-# ── 5. Route fetching + browser work to playwright-mcp ────────────────────────
+# ── 5. Route fetching + browser work to e2e-proof-mcp ────────────────────────
 # Always applied. Adds only WebFetch and mcp__claude-in-chrome to
 # permissions.deny (and drops a stale WebSearch deny from older installs);
 # every other setting is left as it is. A re-run finds both and changes nothing.
 SETTINGS="$HOME/.claude/settings.json"
-say "Routing page fetches and browser work to playwright-mcp in $SETTINGS"
+say "Routing page fetches and browser work to e2e-proof-mcp in $SETTINGS"
 mkdir -p "$HOME/.claude"
 [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
 PREVIEW="$(node "$HERE/scripts/merge-deny.mjs" "$SETTINGS" --print)" || die "could not read $SETTINGS"
@@ -472,8 +473,8 @@ else
   echo "-------------------------------------------------------------------"
   node "$HERE/scripts/merge-deny.mjs" "$SETTINGS" --write
   say "Done. Claude now fetches pages with web_fetch and drives browsers with"
-  say "playwright-mcp's browser_* tools instead of built-in WebFetch and the"
-  say "Chrome extension. No playwright-mcp tool is blocked; WebSearch stays on."
+  say "e2e-proof-mcp's browser_* tools instead of built-in WebFetch and the"
+  say "Chrome extension. No e2e-proof-mcp tool is blocked; WebSearch stays on."
 fi
 
 # ── 6. Steering directive ─────────────────────────────────────────────────────
@@ -481,22 +482,22 @@ fi
 # script just installed. Idempotence comes from the marker, not from a flag —
 # a re-run finds STEER_MARK and appends nothing.
 USER_CLAUDE_MD="$HOME/.claude/CLAUDE.md"
-STEER_MARK="playwright-mcp steering"
+STEER_MARK="e2e-proof-mcp steering"
 steer() {
   if [ -f "$USER_CLAUDE_MD" ] && grep -q "$STEER_MARK" "$USER_CLAUDE_MD" 2>/dev/null; then
     say "Steering directive already present in $USER_CLAUDE_MD"
   else
     mkdir -p "$HOME/.claude"
-    say "Adding the playwright-mcp steering directive to $USER_CLAUDE_MD"
+    say "Adding the e2e-proof-mcp steering directive to $USER_CLAUDE_MD"
     cat >> "$USER_CLAUDE_MD" <<'EOF'
 
-<!-- playwright-mcp steering -->
-Use playwright-mcp for browser work: reviewing and debugging local dev servers
+<!-- e2e-proof-mcp steering -->
+Use e2e-proof-mcp for browser work: reviewing and debugging local dev servers
 (localhost/127.0.0.1) and live sites, screenshots, and fetching/rendering pages.
 For web SEARCH, use the native WebSearch tool for discovery, then verify and cite
-the top results with playwright-mcp's web_fetch — or just run the /web-search
+the top results with e2e-proof-mcp's web_fetch — or just run the /web-search
 skill, which does that discover→verify pass for you. Use web_fetch instead of the
-built-in WebFetch, and playwright-mcp's browser_* tools instead of the
+built-in WebFetch, and e2e-proof-mcp's browser_* tools instead of the
 claude-in-chrome extension. Do NOT scrape search engines. Clean up temporary
 screenshots and files at the end of every debug session.
 EOF
@@ -505,6 +506,6 @@ EOF
 }
 steer
 
-say "Done. playwright-mcp $(read_version "$HERE/package.json") is installed at $HERE."
-say "Restart Claude Code, then run /mcp in any project to see mcp__playwright-mcp__* tools."
+say "Done. e2e-proof-mcp $(read_version "$HERE/package.json") is installed at $HERE."
+say "Restart Claude Code, then run /mcp in any project to see mcp__e2e-proof-mcp__* tools."
 say "Restart Codex to load the same tools; /mcp shows the connection."

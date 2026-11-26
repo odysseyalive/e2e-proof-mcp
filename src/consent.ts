@@ -27,7 +27,7 @@
 import type { BrowserContext, Page } from 'playwright';
 import { CONSENT_PROSE } from './extract.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:consent]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:consent]', ...args);
 
 /** Cookies known to suppress a domain's consent UI outright. */
 interface ConsentSeed {

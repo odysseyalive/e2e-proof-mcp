@@ -1,7 +1,7 @@
 # Default-ignore policy (2026-06-07 user rule): ignore build scaffolding, secrets,
 # and temporary/working files by default. Only files we INTEND to commit are tracked
 # — un-ignore them deliberately. Keep this file current as the build creates new
-# temp artifacts. The user is always the one who commits; the assistant never does.
+# temp artifacts. The assistant commits verified work on main itself and never pushes (user, 2026-11-26).
 
 # Build scaffolding — meta-tooling used to BUILD the package, not the shipped package
 /.claude/

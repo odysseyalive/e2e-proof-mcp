@@ -15,13 +15,13 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 const sessions = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-wall-'));
 // Removed on every exit, not only in the browser test's t.after: a browser-free run
 // (the gate's default) skipped that test and left one of these behind per run.
 process.on('exit', () => fs.rmSync(sessions, { recursive: true, force: true }));
-process.env.PLAYWRIGHT_MCP_SESSIONS = sessions;
-process.env.PLAYWRIGHT_MCP_READ_PROFILES = path.join(sessions, 'read-profiles');
+process.env.E2E_PROOF_MCP_SESSIONS = sessions;
+process.env.E2E_PROOF_MCP_READ_PROFILES = path.join(sessions, 'read-profiles');
 // Its own render lane (src/render-lane.ts), never the machine's live one.
 process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR = path.join(sessions, 'e2e-slot');
 const { renderStatus } = await import('../dist/render-lane.js');

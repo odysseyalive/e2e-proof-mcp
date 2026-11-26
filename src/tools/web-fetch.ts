@@ -39,7 +39,7 @@ import {
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:web_fetch]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:web_fetch]', ...args);
 import {
   classifyHealth,
   extractReadable,
@@ -473,12 +473,12 @@ export function notifyWallWindow(
     const child = (deps.execFile ?? (execFile as unknown as ExecFileLike))(
       'notify-send',
       [
-        '--app-name=playwright-mcp',
+        '--app-name=e2e-proof-mcp',
         '--urgency=critical',
         // The host comes from a URL: never let one that starts with "-" read as an option.
         '--',
         `${host} needs you: a research fetch is waiting on a bot check`,
-        'Solve it in the window playwright-mcp opened. The fetch reuses the clearance once it is cleared.',
+        'Solve it in the window e2e-proof-mcp opened. The fetch reuses the clearance once it is cleared.',
       ],
       { timeout: 5_000 },
       () => {}, // a missing notify-send or a failed send is not the fetch's business
@@ -525,7 +525,7 @@ export function sessionWallAdvice(session: string, wall: string | undefined, can
     "replays the session's bot-manager cookies from a headless browser, and the site may have flagged them. " +
     'No window opens for a named session. To recover, capture it again with ' +
     `session_login({name: ${name}, loginUrl: <the site's sign-in page>, attach: true}), which signs in from ` +
-    `playwright-mcp's own Chrome profile for that name. ${publicRead}`
+    `e2e-proof-mcp's own Chrome profile for that name. ${publicRead}`
   );
 }
 

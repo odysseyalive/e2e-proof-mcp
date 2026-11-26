@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * e2e-slot.mjs — run this project's Playwright suite inside playwright-mcp's
- * machine-wide e2e slot. Scaffolded by playwright-mcp; `npm run test:e2e` calls it.
+ * e2e-slot.mjs — run this project's Playwright suite inside e2e-proof-mcp's
+ * machine-wide e2e slot. Scaffolded by e2e-proof-mcp; `npm run test:e2e` calls it.
  *
  * Why: on 2026-11-25 several e2e suites started by different agent sessions ran
  * at once on one 4-core laptop and locked it up (load average 16). The slot lets
@@ -12,13 +12,13 @@
  *   npm run test:e2e -- --detach tests/checkout.spec.ts   (returns at once; prints the log to poll)
  *   npm run test:e2e:direct                                (no slot)
  *
- * It finds the wrapper through the pointer every playwright-mcp server writes at
+ * It finds the wrapper through the pointer every e2e-proof-mcp server writes at
  * start (<state dir>/playwright-mcp/e2e-slot/wrapper.json), so it needs no path
- * baked in. With CI set, or with no playwright-mcp on this machine, it runs
+ * baked in. With CI set, or with no e2e-proof-mcp on this machine, it runs
  * `playwright test` directly. Leading --detach / --log / --max-wait / --max-hold
  * go to the wrapper; everything else goes to `playwright test`.
  *
- * The state directory below mirrors playwright-mcp's src/e2e-slot.ts slotDir():
+ * The state directory below mirrors e2e-proof-mcp's src/e2e-slot.ts slotDir():
  * change both together.
  */
 import { spawn } from 'node:child_process';
@@ -41,7 +41,7 @@ function wrapper() {
     const p = JSON.parse(fs.readFileSync(path.join(slotDir(), 'wrapper.json'), 'utf8'));
     if (typeof p.bin === 'string' && fs.existsSync(p.bin)) return p;
   } catch {
-    /* no playwright-mcp server has run here */
+    /* no e2e-proof-mcp server has run here */
   }
   return undefined;
 }
@@ -64,7 +64,7 @@ if (w) {
   const node = typeof w.node === 'string' && fs.existsSync(w.node) ? w.node : process.execPath;
   child = spawn(node, [w.bin, ...wrapperArgs, '--', 'npx', 'playwright', 'test', ...args], { stdio: 'inherit' });
 } else {
-  if (!process.env.CI) console.error('e2e-slot: playwright-mcp not found on this machine; running without the slot');
+  if (!process.env.CI) console.error('e2e-slot: e2e-proof-mcp not found on this machine; running without the slot');
   if (wrapperArgs.length) console.error(`e2e-slot: ignoring ${wrapperArgs.join(' ')} (no slot)`);
   child = spawn(npx, ['playwright', 'test', ...args], { stdio: 'inherit', shell: process.platform === 'win32' });
 }

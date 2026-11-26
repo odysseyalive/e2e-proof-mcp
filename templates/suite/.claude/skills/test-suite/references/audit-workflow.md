@@ -1,6 +1,6 @@
 # Audit Workflow — run-driven, scripts-only maintenance
 
-<!-- origin: playwright-mcp suite_scaffold | modifiable: true -->
+<!-- origin: e2e-proof-mcp suite_scaffold | modifiable: true -->
 
 For `/test-suite audit [spec ...]`: run the suite (or named specs), give every failure
 exactly one evidence-backed verdict, and fix **e2e scripts only**.
@@ -13,7 +13,7 @@ assertion, add a skip, or widen a tolerance to make a PRODUCT-BUG failure pass.
 
 1. From the project root: `npm run test:e2e -- [specs]` (it waits for the machine-wide
    e2e slot, so suites from other sessions never overlap; add `--detach` first for a
-   long run and poll the log it prints until its last line is `done <code>`) — or call the playwright-mcp
+   long run and poll the log it prints until its last line is `done <code>`) — or call the e2e-proof-mcp
    `suite_audit` tool (`{ cwd, specs, run: true }`), which runs the suite and returns
    structured per-failure dossiers (error, location, attachments) ready to adjudicate.
    To triage the LAST run without re-running: `suite_audit({ cwd, reportPath: "test-results/last-run.json" })`.

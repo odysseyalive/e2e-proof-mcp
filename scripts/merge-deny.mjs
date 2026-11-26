@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// merge-deny.mjs — merge the playwright-mcp deny rules into a Claude Code
+// merge-deny.mjs — merge the e2e-proof-mcp deny rules into a Claude Code
 // settings.json without disturbing any other key. Used by install.sh / install.ps1.
 //
 //   node merge-deny.mjs <settings.json> --print   # preview the diff (empty = no change)
 //   node merge-deny.mjs <settings.json> --write   # apply the merge in place
 //
-// The deny list routes page fetches through playwright-mcp's web_fetch and
+// The deny list routes page fetches through e2e-proof-mcp's web_fetch and
 // blocks the claude-in-chrome extension's tools. Native WebSearch is NOT denied:
 // web search/discovery runs on Claude's server-side WebSearch, verified with
 // web_fetch by the web-search skill (DEC-2026-06-08-native-websearch-webfetch-doublecheck).

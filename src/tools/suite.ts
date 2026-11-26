@@ -27,7 +27,7 @@ import path from 'node:path';
 
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-import { HELD_ENV, SlotError, WORKERS_ENV, acquireSlot, capWorkers, heldByAncestor, workersCap, type SlotHandle } from '../e2e-slot.js';
+import { SlotError, acquireSlot, capWorkers, heldByAncestor, holderEnv, type SlotHandle } from '../e2e-slot.js';
 import { wrapUntrusted } from '../exfil.js';
 import { addE2eScripts, scaffold, SUITE_TEMPLATE_DIR, E2E_RUN_NOTE } from '../scaffold.js';
 import type { ToolContext } from '../tools.js';
@@ -140,7 +140,7 @@ const auditDefinition: Tool = {
     'audit discipline fixes e2e scripts only and never papers over product bugs. A run takes the ' +
     "machine-wide e2e slot first (one suite at a time across every session; the result says how long it waited) " +
     'and caps an explicit --workers in specs at the slot\'s workers cap. Do not run it while a run you started ' +
-    'yourself (playwright-mcp-slot) still holds the slot: it would wait behind you.',
+    'yourself (e2e-proof-mcp-slot) still holds the slot: it would wait behind you.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -300,8 +300,7 @@ function runPlaywright(
           PLAYWRIGHT_JSON_OUTPUT: reportFile,
           // Inside the slot: a project script that calls the wrapper again passes
           // through, and a generated config reads the workers cap.
-          [HELD_ENV]: ticketId,
-          [WORKERS_ENV]: String(workersCap()),
+          ...holderEnv(ticketId),
         },
       },
       (err, _stdout, stderr) => {

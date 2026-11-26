@@ -4,7 +4,7 @@
 // src/upstream.ts launchBrowser).
 //
 // Regression cover for DEC-2026-09-16-remote-egress-block-matched-nothing: with
-// PLAYWRIGHT_MCP_PUBLIC_URL set, browser_navigate reached a server on 127.0.0.1.
+// E2E_PROOF_MCP_PUBLIC_URL set, browser_navigate reached a server on 127.0.0.1.
 // Every BLOCKED_ORIGIN_PATTERNS entry was written `*://host`, which upstream's
 // originOrHostGlob turns into `*://*://host/**`, a glob no URL matches. And the
 // server had no handle on the browser_* pages to guard them itself.
@@ -37,14 +37,15 @@ import { launchBrowser } from '../dist/upstream.js';
 import { BROWSER_CHANNEL } from '../dist/stealth.js';
 
 const { iso } = createRequire(import.meta.url)('playwright-core/lib/coreBundle');
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 
 // The guard is remote-only; nothing here may leak the flag or the profile root.
 const saved = {
-  PLAYWRIGHT_MCP_PUBLIC_URL: process.env.PLAYWRIGHT_MCP_PUBLIC_URL,
+  E2E_PROOF_MCP_PUBLIC_URL: process.env.E2E_PROOF_MCP_PUBLIC_URL,
   PWMCP_PROFILES_DIR_FOR_TEST: process.env.PWMCP_PROFILES_DIR_FOR_TEST,
   XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
 };
+delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
 delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
 const fixtures = [];
 const realPersistent = chromium.launchPersistentContext;
@@ -379,7 +380,7 @@ function launchRecorder({ cdpFails = false } = {}) {
 test('launchBrowser: the local instance installs no guard (localhost debugging stays open)', async () => {
   const ctx = launchRecorder();
   stubLaunch(() => ctx);
-  delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+  delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
   await launchBrowser();
   assert.deepEqual(ctx.calls, []);
 });
@@ -387,11 +388,11 @@ test('launchBrowser: the local instance installs no guard (localhost debugging s
 test('launchBrowser: the remote instance guards the context before upstream gets it', async () => {
   const ctx = launchRecorder();
   stubLaunch(() => ctx);
-  process.env.PLAYWRIGHT_MCP_PUBLIC_URL = 'https://mcp.example.com';
+  process.env.E2E_PROOF_MCP_PUBLIC_URL = 'https://mcp.example.com';
   try {
     assert.equal(await launchBrowser(), ctx);
   } finally {
-    delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+    delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
   }
   assert.deepEqual(ctx.calls, ['newBrowserCDPSession', 'Fetch.enable', 'route', 'routeWebSocket']);
 });
@@ -399,11 +400,11 @@ test('launchBrowser: the remote instance guards the context before upstream gets
 test('launchBrowser: if the guard cannot be installed, the browser is closed and the launch fails', async () => {
   const ctx = launchRecorder({ cdpFails: true });
   stubLaunch(() => ctx);
-  process.env.PLAYWRIGHT_MCP_PUBLIC_URL = 'https://mcp.example.com';
+  process.env.E2E_PROOF_MCP_PUBLIC_URL = 'https://mcp.example.com';
   try {
     await assert.rejects(launchBrowser(), /CDP refused/);
   } finally {
-    delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+    delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
   }
   assert.equal(ctx.closed, 1, 'never handed to upstream unguarded');
   assert.equal(ctx.browser().closed, 1, 'its browser too');
@@ -431,7 +432,7 @@ test('real: on the remote instance, browser_navigate to 127.0.0.1 is refused and
   const cache = fixtureDir();
   process.env.PWMCP_PROFILES_DIR_FOR_TEST = cache;
   process.env.XDG_CACHE_HOME = cache;
-  process.env.PLAYWRIGHT_MCP_PUBLIC_URL = 'https://mcp.example.com';
+  process.env.E2E_PROOF_MCP_PUBLIC_URL = 'https://mcp.example.com';
   const target = countingServer((_q, res) => res.end('<title>internal</title>'));
   const port = await target.listen();
   const cwd = process.cwd();
@@ -447,7 +448,7 @@ test('real: on the remote instance, browser_navigate to 127.0.0.1 is refused and
   } finally {
     await closeUpstream();
     process.chdir(cwd);
-    delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+    delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
     target.server.close();
   }
 });

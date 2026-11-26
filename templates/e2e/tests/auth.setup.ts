@@ -8,7 +8,7 @@ import { SESSION_NAME, storageState } from '../playwright.config';
  *
  * Every test project depends on this `setup` project, so it runs first and fails
  * the whole suite loudly if the captured session is missing, malformed, empty, or
- * (warned) old. Capture is owned by the playwright-mcp `session_login` tool; this
+ * (warned) old. Capture is owned by the e2e-proof-mcp `session_login` tool; this
  * file deliberately holds no credentials and launches no browser. The true
  * freshness probe is the `session_status` tool — this is the cheap local check.
  */
@@ -17,7 +17,7 @@ const STALE_AFTER_DAYS = Number(process.env.SESSION_MAX_AGE_DAYS ?? 7);
 
 function recaptureHint(): string {
   return (
-    `Capture or refresh it with the playwright-mcp tools, then re-run:\n` +
+    `Capture or refresh it with the e2e-proof-mcp tools, then re-run:\n` +
     `  session_login({ name: "${SESSION_NAME}", loginUrl: "<login URL>", ` +
     `successSignal: "<post-login selector or URL>", headed: true })  // headed:true for 2FA/SSO\n` +
     `  session_status({ name: "${SESSION_NAME}", probeUrl: "<an authenticated URL>" })  // confirm still valid\n` +

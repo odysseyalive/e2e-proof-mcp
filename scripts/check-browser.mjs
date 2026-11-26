@@ -71,7 +71,7 @@ try {
   if (/shared object file|missing dependencies/i.test(msg))
     console.error(
       'Its system libraries are missing. On Linux, re-run the installer: its library step fetches ' +
-        'them into ~/.cache/playwright-mcp/sysroot without root, or names the ones it could not.',
+        'them into ~/.cache/e2e-proof-mcp/sysroot without root, or names the ones it could not.',
     );
   if (/relocation error|version `GLIBC_|GLIBCXX_/.test(msg))
     console.error(

@@ -1,4 +1,4 @@
-# E2E Suite — scaffolded by playwright-mcp `suite_scaffold`
+# E2E Suite — scaffolded by e2e-proof-mcp `suite_scaffold`
 
 An authenticated Playwright regression suite carrying a battle-tested methodology pack,
 plus a project-local skill that teaches an AI assistant how to run, author, and audit it
@@ -30,7 +30,7 @@ npx playwright install chromium
 
 Fill `e2e-suite.config.json` (`env.up`/`env.down` may stay empty if no mode switch is needed).
 
-Capture the login once with the playwright-mcp tools.
+Capture the login once with the e2e-proof-mcp tools.
 
 ```
 session_login({ name: "__SESSION_NAME__", loginUrl: "…", successSignal: "…", headed: true })
@@ -42,7 +42,7 @@ Run the suite.
 BASE_URL=https://your-app.example npm run test:e2e
 ```
 
-The `test:e2e` script runs the suite inside playwright-mcp's machine-wide e2e
+The `test:e2e` script runs the suite inside e2e-proof-mcp's machine-wide e2e
 slot: one suite at a time across every agent session on this machine, the rest
 queued in order, and an explicit `--workers` above half the cores lowered to that
 cap. A long run can detach and be polled:
@@ -54,7 +54,7 @@ npm run test:e2e -- --detach tests/checkout.spec.ts
 It prints a log path at once. The log's last line becomes `done <exit code>`
 (or `done timeout` if the slot never came free). `npm run test:e2e:direct`
 runs Playwright without the slot, and so does `test:e2e` under `CI` or on a
-machine without playwright-mcp.
+machine without e2e-proof-mcp.
 
 CI: point `STORAGE_STATE` at a file materialized from a masked secret; it overrides the
 local session path. The storageState file is a bearer credential — never commit it.

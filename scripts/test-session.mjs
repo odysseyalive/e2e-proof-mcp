@@ -16,12 +16,12 @@ import { withPlatformSync } from './fixtures/platform.mjs';
 
 // Isolate config dirs BEFORE importing the module (it reads env at call time).
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-sess-'));
-process.env.PLAYWRIGHT_MCP_SESSIONS = path.join(TMP, 'sessions');
-process.env.PLAYWRIGHT_MCP_SECRETS = path.join(TMP, 'secrets.env');
-process.env.PLAYWRIGHT_MCP_LOGIN_PROFILES = path.join(TMP, 'login-profiles');
-process.env.PLAYWRIGHT_MCP_READ_PROFILES = path.join(TMP, 'read-profiles');
+process.env.E2E_PROOF_MCP_SESSIONS = path.join(TMP, 'sessions');
+process.env.E2E_PROOF_MCP_SECRETS = path.join(TMP, 'secrets.env');
+process.env.E2E_PROOF_MCP_LOGIN_PROFILES = path.join(TMP, 'login-profiles');
+process.env.E2E_PROOF_MCP_READ_PROFILES = path.join(TMP, 'read-profiles');
 fs.writeFileSync(
-  process.env.PLAYWRIGHT_MCP_SECRETS,
+  process.env.E2E_PROOF_MCP_SECRETS,
   'DEMO_USER=demo\nDEMO_PASS=secret\nDEMO_BADPASS=wrong\n',
 );
 
@@ -360,7 +360,7 @@ test('win32 contract (faked platform): reassertOwnerOnly warns on stderr and nev
 // closed once, where claimed.
 test('capture fails LOUD when the owner-only step fails: artifact deleted, ok:false, "session not saved"', { skip: WIN32_FAILURE_PATH_SKIP }, async () => {
   const name = 'aclfail';
-  const artifact = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, `${name}.json`);
+  const artifact = path.join(process.env.E2E_PROOF_MCP_SESSIONS, `${name}.json`);
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
   const { chmodSync, rmSync } = fs;
   let opened = 0;
@@ -856,7 +856,7 @@ test('session_status: fresh for a valid saved session', async () => {
 });
 
 test('session_status: a bot wall is unreachable + walled, never fresh, and the jar is not rewritten', async () => {
-  const file = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'walled.json');
+  const file = path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'walled.json');
   const jar = JSON.stringify({
     cookies: [{ name: 'sid', value: 'ok', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
     origins: [],
@@ -884,7 +884,7 @@ const cookieValue = (state, name) => state.cookies.find((c) => c.name === name)?
 // that came back as content wrote them over the human's, and the flagged ones were
 // replayed from then on.
 test('session_status write-back: auth rolls forward, bot-manager cookies stay the human\'s, the capture is kept once', async () => {
-  const file = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'botjar.json');
+  const file = path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'botjar.json');
   const jar = JSON.stringify({ cookies: [jarCookie('sid', 'ok'), jarCookie('bm_s', 'human')], origins: [] });
   fs.writeFileSync(file, jar, { mode: 0o600 });
   const s = await sessionStatus({ name: 'botjar', probeUrl: `${base}/botapp`, loginIndicator: '/login' });
@@ -906,13 +906,13 @@ test('session_status write-back: auth rolls forward, bot-manager cookies stay th
   const visits = again.origins.find((o) => o.origin === base)?.localStorage.find((i) => i.name === 'visits')?.value;
   assert.equal(visits, '2');
   assert.ok(
-    fs.existsSync(path.join(process.env.PLAYWRIGHT_MCP_READ_PROFILES, 'botjar', '.pwmcp-session-seed')),
+    fs.existsSync(path.join(process.env.E2E_PROOF_MCP_READ_PROFILES, 'botjar', '.pwmcp-session-seed')),
     'read in its own persistent read profile',
   );
 });
 
 test('session_status: a re-capture replaces the profile\'s storage, and concurrent probes take turns', async () => {
-  const file = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'botjar.json');
+  const file = path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'botjar.json');
   // A new capture: different cookies and a localStorage of its own.
   const recaptured = {
     cookies: [jarCookie('sid', 'ok'), jarCookie('bm_s', 'human2')],
@@ -931,9 +931,9 @@ test('session_status: a re-capture replaces the profile\'s storage, and concurre
 });
 
 test('session_status: a read profile another process holds falls back to an ephemeral read', { skip: IS_WIN32 && 'POSIX SingletonLock symlink' }, async () => {
-  const file = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'held.json');
+  const file = path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'held.json');
   fs.writeFileSync(file, JSON.stringify({ cookies: [jarCookie('sid', 'ok')], origins: [] }), { mode: 0o600 });
-  const dir = path.join(process.env.PLAYWRIGHT_MCP_READ_PROFILES, 'held');
+  const dir = path.join(process.env.E2E_PROOF_MCP_READ_PROFILES, 'held');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // A live lock, as a running Chrome leaves it: "<host>-<pid>" of a process that exists.
   fs.symlinkSync(`${os.hostname()}-${process.pid}`, path.join(dir, 'SingletonLock'));
@@ -967,7 +967,7 @@ test('session_status: missing when no file exists', async () => {
 });
 
 test('session_status: stale when the saved session has no valid cookie', async () => {
-  const stalePath = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'staley.json');
+  const stalePath = path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'staley.json');
   fs.writeFileSync(stalePath, JSON.stringify({ cookies: [], origins: [] }));
   const s = await sessionStatus({ name: 'staley', probeUrl: `${base}/app`, loginIndicator: '/login' });
   assert.equal(s.state, 'stale');
@@ -980,7 +980,7 @@ test('session_status: unreachable when the probe cannot complete (not stale)', a
 });
 
 test('session_status: stale (recapture) for a corrupt storageState file', async () => {
-  const corruptPath = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'corrupt.json');
+  const corruptPath = path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'corrupt.json');
   fs.writeFileSync(corruptPath, 'not json');
   const s = await sessionStatus({ name: 'corrupt', probeUrl: `${base}/app` });
   assert.equal(s.state, 'stale');
@@ -994,7 +994,7 @@ const HOUR = 3600;
 const SOON = Math.floor(Date.now() / 1000) + HOUR; // Unix SECONDS, as storageState records it
 
 function writeArtifact(name, state) {
-  const file = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, `${name}.json`);
+  const file = path.join(process.env.E2E_PROOF_MCP_SESSIONS, `${name}.json`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(state));
   return file;
@@ -1089,7 +1089,7 @@ test('session_status offline: missing artifact is a clean verdict, not a throw',
 });
 
 test('session_status offline: corrupt artifact reads stale (recapture), echoes nothing', async () => {
-  fs.writeFileSync(path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'offline-corrupt.json'), '{ not json');
+  fs.writeFileSync(path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'offline-corrupt.json'), '{ not json');
   const s = await sessionStatus({ name: 'offline-corrupt' });
   assert.equal(s.state, 'stale');
   assert.equal(s.check, 'artifact');
@@ -1099,7 +1099,7 @@ test('session_status offline: corrupt artifact reads stale (recapture), echoes n
 test('session_status offline: coverage matches the artifact domains (sessionAllowsUrl semantics)', async () => {
   const { sessionAllowsUrl } = await import('../dist/exfil.js');
   const state = JSON.parse(
-    fs.readFileSync(path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'offline-ok.json'), 'utf8'),
+    fs.readFileSync(path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'offline-ok.json'), 'utf8'),
   );
   const s = await sessionStatus({ name: 'offline-ok' });
   // Covered: the artifact's own registrable domain, including a subdomain of it.
@@ -1146,7 +1146,7 @@ test('session_status offline: no cookie or localStorage VALUE appears in the ver
 });
 
 test('session_status offline: does NOT write the artifact back (no keepalive path)', async () => {
-  const file = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, 'offline-ok.json');
+  const file = path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'offline-ok.json');
   const before = fs.readFileSync(file);
   await sessionStatus({ name: 'offline-ok' });
   assert.deepEqual(fs.readFileSync(file), before); // byte-identical: the live keepalive never ran
@@ -1177,7 +1177,7 @@ test('session_status handler: a real probeUrl still takes the live branch', asyn
 // ── credential precedence (project .env → secrets.env → process.env) ──────────
 
 test('getSecret: project .env in cwd wins over user secrets.env', async () => {
-  fs.appendFileSync(process.env.PLAYWRIGHT_MCP_SECRETS, 'OVERRIDE_KEY=from-secrets\n');
+  fs.appendFileSync(process.env.E2E_PROOF_MCP_SECRETS, 'OVERRIDE_KEY=from-secrets\n');
   await withProjectDir({ '.env': 'OVERRIDE_KEY=from-project\n' }, (dir) => {
     const prev = process.cwd();
     try {
@@ -1394,15 +1394,15 @@ const FAKE_CHROME = fileURLToPath(new URL('./fixtures/fake-chrome.mjs', import.m
 const FAKE_LOGIN_URL = 'https://app.fake.test/login';
 
 async function withFakeChrome(mode, fn) {
-  const prevPath = process.env.PLAYWRIGHT_MCP_CHROME_PATH;
+  const prevPath = process.env.E2E_PROOF_MCP_CHROME_PATH;
   const prevMode = process.env.PWMCP_FAKE_CHROME_MODE;
-  process.env.PLAYWRIGHT_MCP_CHROME_PATH = FAKE_CHROME;
+  process.env.E2E_PROOF_MCP_CHROME_PATH = FAKE_CHROME;
   process.env.PWMCP_FAKE_CHROME_MODE = mode;
   try {
     return await fn();
   } finally {
-    if (prevPath === undefined) delete process.env.PLAYWRIGHT_MCP_CHROME_PATH;
-    else process.env.PLAYWRIGHT_MCP_CHROME_PATH = prevPath;
+    if (prevPath === undefined) delete process.env.E2E_PROOF_MCP_CHROME_PATH;
+    else process.env.E2E_PROOF_MCP_CHROME_PATH = prevPath;
     if (prevMode === undefined) delete process.env.PWMCP_FAKE_CHROME_MODE;
     else process.env.PWMCP_FAKE_CHROME_MODE = prevMode;
   }
@@ -1735,7 +1735,7 @@ test('session_status reports a COMPLETED capture, so an abandoned call is still 
 });
 
 // ── profile:'system' — which real Chrome profile is copied, and how ───────────
-// Every test here points PLAYWRIGHT_MCP_CHROME_USER_DATA_DIR at a FIXTURE user-data-
+// Every test here points E2E_PROOF_MCP_CHROME_USER_DATA_DIR at a FIXTURE user-data-
 // dir, so nothing in this block ever reads the host's real Chrome profiles.
 
 const { validateProfileDirectory, copyProfileEssentials, sqliteCopyIntact, DEFAULT_PROFILE_DIRECTORY } =
@@ -1776,13 +1776,13 @@ function fakeUserDataDir({ locked = true } = {}) {
 }
 
 async function withUserDataDir(udd, fn) {
-  const prev = process.env.PLAYWRIGHT_MCP_CHROME_USER_DATA_DIR;
-  process.env.PLAYWRIGHT_MCP_CHROME_USER_DATA_DIR = udd;
+  const prev = process.env.E2E_PROOF_MCP_CHROME_USER_DATA_DIR;
+  process.env.E2E_PROOF_MCP_CHROME_USER_DATA_DIR = udd;
   try {
     return await fn();
   } finally {
-    if (prev === undefined) delete process.env.PLAYWRIGHT_MCP_CHROME_USER_DATA_DIR;
-    else process.env.PLAYWRIGHT_MCP_CHROME_USER_DATA_DIR = prev;
+    if (prev === undefined) delete process.env.E2E_PROOF_MCP_CHROME_USER_DATA_DIR;
+    else process.env.E2E_PROOF_MCP_CHROME_USER_DATA_DIR = prev;
   }
 }
 
@@ -2253,7 +2253,7 @@ test('reaper: an orphaned dedicated-profile Chrome record is dropped, and its pr
   fs.mkdirSync(prof, { recursive: true });
   fs.writeFileSync(path.join(prof, 'keepme'), 'x');
   const outside = fs.mkdtempSync(path.join(TMP, 'not-ours-'));
-  const reg = path.join(process.env.PLAYWRIGHT_MCP_SESSIONS, '.attach-chromes.json');
+  const reg = path.join(process.env.E2E_PROOF_MCP_SESSIONS, '.attach-chromes.json');
   fs.mkdirSync(path.dirname(reg), { recursive: true });
   // Dead pids and a dead owner: both records are orphans.
   fs.writeFileSync(

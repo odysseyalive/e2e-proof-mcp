@@ -7,7 +7,7 @@
  * PRIMARY enforcement is OS/container-level egress firewalling on the VPS (see
  * the deploy docs); this module is the in-process backstop.
  *
- * Active ONLY when the process runs as a remote instance (PLAYWRIGHT_MCP_PUBLIC_URL
+ * Active ONLY when the process runs as a remote instance (E2E_PROOF_MCP_PUBLIC_URL
  * set) — a local stdio instance is unrestricted, so debugging localhost dev
  * servers keeps working. Covers web_fetch's page (installEgressGuard) and the
  * browser_* browser, whose context this server launches (installContextEgressGuard,
@@ -20,12 +20,13 @@
 import net from 'node:net';
 import dns from 'node:dns/promises';
 import type { BrowserContext, Page, Route } from 'playwright';
+import { env } from './env.js';
 
 export class EgressBlockedError extends Error {}
 
 /** True when running as a public remote instance — gates all egress restriction. */
 export function egressRestricted(): boolean {
-  return !!process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+  return !!env('PUBLIC_URL');
 }
 
 const range = (from: number, to: number): string =>
@@ -258,7 +259,7 @@ export async function installContextEgressGuard(
   let blocked: string | null = null;
   const onBlocked = (reason: string) => {
     blocked ??= reason;
-    console.error('[playwright-mcp] egress: refused', reason);
+    console.error('[e2e-proof-mcp] egress: refused', reason);
   };
 
   const browser = context.browser();
@@ -343,7 +344,7 @@ async function installDocumentGuard(
     // indistinguishable from one that was never wired, so say so on stderr
     // (never stdout: it carries the MCP stdio stream).
     console.error(
-      '[playwright-mcp] egress: per-hop redirect guard unavailable, sub-resource route guard only —',
+      '[e2e-proof-mcp] egress: per-hop redirect guard unavailable, sub-resource route guard only —',
       err instanceof Error ? err.message : String(err),
     );
   }

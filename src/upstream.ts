@@ -53,12 +53,12 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
 
 import { dropTempProfile, launchOnPool, type ProfilePool } from './browser.js';
 import { trackBrowser, type BrowserHandle } from './lifetime.js';
 import { loadSecrets, sessionFilePath } from './secrets.js';
+import { cacheBase, statePath } from './state-path.js';
 import {
   BROWSER_CHANNEL,
   browserGlibcEnv,
@@ -71,7 +71,7 @@ import { egressRestricted, installContextEgressGuard, BLOCKED_ORIGIN_PATTERNS } 
 import { browserQueue, type RunOptions } from './queue.js';
 import { fileUrlPath, pageFileAllowed } from './file-roots.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp]', ...args);
 
 type PwServer = Awaited<ReturnType<typeof createConnection>>;
 
@@ -102,8 +102,8 @@ let current: Bound | undefined;
  * Rewritten on every launch so it can never lag the source string.
  */
 function stealthInitFile(): string {
-  const base = process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache');
-  const file = path.join(base, 'playwright-mcp', 'stealth-init.js');
+  // Regenerated on every launch, so nothing to carry over: always the new root.
+  const file = statePath(cacheBase(), 'stealth-init.js');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, STEALTH_INIT);
   return file;
@@ -431,7 +431,7 @@ async function connect(session: string | null, storageState?: string): Promise<B
   const server = await createConnection(upstreamConfig(), getContext);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
-  const client = new Client({ name: 'playwright-mcp-proxy', version: '0.4.0' });
+  const client = new Client({ name: 'e2e-proof-mcp-proxy', version: '0.4.0' });
   await client.connect(clientTransport);
   return { server, client, session, storageState, closeBrowser, guardFiles, holdsFiles, isLive, touch };
 }

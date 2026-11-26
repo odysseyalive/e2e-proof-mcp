@@ -37,11 +37,12 @@ if (!process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR) {
 }
 
 
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 
 // The guard is remote-only. Nothing in this file may leave the flag set for the
 // next test file, so it is saved once and restored explicitly wherever it moves.
-const PUBLIC_URL_AT_START = process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+const PUBLIC_URL_AT_START = process.env.E2E_PROOF_MCP_PUBLIC_URL;
+delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
 delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
 
 // ── doubles ──────────────────────────────────────────────────────────────────
@@ -304,13 +305,13 @@ test('local surface: with PLAYWRIGHT_MCP_PUBLIC_URL unset, egress is not restric
   // This gate is the whole reason localhost dev-server debugging is unaffected:
   // installEgressGuard has exactly one call site, `if (egressRestricted())` in
   // fetchUrl, so a local stdio instance installs neither layer.
-  assert.equal(process.env.PLAYWRIGHT_MCP_PUBLIC_URL, undefined);
+  assert.equal(process.env.E2E_PROOF_MCP_PUBLIC_URL, undefined);
   assert.equal(egressRestricted(), false);
-  process.env.PLAYWRIGHT_MCP_PUBLIC_URL = 'https://mcp.example.com';
+  process.env.E2E_PROOF_MCP_PUBLIC_URL = 'https://mcp.example.com';
   try {
     assert.equal(egressRestricted(), true, 'and it IS restricted on the public instance');
   } finally {
-    delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+    delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
   }
 });
 
@@ -446,9 +447,9 @@ test('real chromium: refusing hop 2 PREVENTS it — server B receives nothing', 
 
 test('real chromium: on the LOCAL surface a localhost 302 chain still reaches /c', { skip: !BROWSER_TESTS }, async () => {
   // The false-positive test, end to end through the shipping entry point.
-  // PLAYWRIGHT_MCP_PUBLIC_URL is unset, so fetchUrl installs no guard at all and
+  // E2E_PROOF_MCP_PUBLIC_URL is unset, so fetchUrl installs no guard at all and
   // debugging a local dev server is byte-for-byte what it was.
-  assert.equal(process.env.PLAYWRIGHT_MCP_PUBLIC_URL, undefined);
+  assert.equal(process.env.E2E_PROOF_MCP_PUBLIC_URL, undefined);
   // Isolate the stealth profile the way test-browser-lifecycle.mjs does, so this
   // never contends for the developer's real ~/.cache/playwright-mcp SingletonLock.
   const cacheAtStart = process.env.XDG_CACHE_HOME;
@@ -477,6 +478,6 @@ test('real chromium: on the LOCAL surface a localhost 302 chain still reaches /c
 });
 
 test.after(() => {
-  if (PUBLIC_URL_AT_START === undefined) delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
-  else process.env.PLAYWRIGHT_MCP_PUBLIC_URL = PUBLIC_URL_AT_START;
+  if (PUBLIC_URL_AT_START === undefined) delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
+  else process.env.E2E_PROOF_MCP_PUBLIC_URL = PUBLIC_URL_AT_START;
 });

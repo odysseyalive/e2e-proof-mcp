@@ -6,7 +6,7 @@ import { storageState } from '../../playwright.config';
  * Shared-session opt-in rules — READ THIS BEFORE ADDING test.use({ storageState }).
  *
  * The suite reuses ONE captured login (playwright.config storageState, written
- * by playwright-mcp's session_login). Reusing it makes specs fast (no per-test
+ * by e2e-proof-mcp's session_login). Reusing it makes specs fast (no per-test
  * login) but shares the SERVER-SIDE session across every test in the file.
  *
  * MAY opt in (read/report-style work): dashboards, reports, listings, admin

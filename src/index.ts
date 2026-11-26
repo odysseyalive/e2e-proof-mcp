@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * playwright-mcp — user-scoped MCP server wrapping @playwright/mcp (headless)
+ * e2e-proof-mcp — user-scoped MCP server wrapping @playwright/mcp (headless)
  * and adding custom tools (web_fetch + session helpers). web_fetch replaces
  * Claude Code's native WebFetch; web search/discovery uses the native
  * server-side WebSearch, verified/cited with web_fetch by the session-side
@@ -57,13 +57,14 @@ import { isLoopbackUrl, loopbackWaitMs, withLoopbackWait } from './loopback-wait
 import { formatSlotStatus, slotStatus, writeWrapperPointer } from './e2e-slot.js';
 import { slotMain } from './slot-cli.js';
 import { formatRenderStatus, renderNote, renderStatus, takeRender } from './render-lane.js';
+import { env } from './env.js';
 
 // package.json is the one place the version lives. dist/index.js and
 // src/index.ts both sit one level below it, so the same relative path serves
 // the built server and the tests that import the source.
 const VERSION: string = createRequire(import.meta.url)('../package.json').version;
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp]', ...args);
 
 /**
  * Render the server `instructions` capability map from the LIVE toolset —
@@ -93,7 +94,7 @@ function buildInstructions(
   const noTimeLimit = trust === 'stdio';
   const names = new Set([...upstreamTools, ...custom].map((t) => t.name));
   const lines = [
-    'playwright-mcp provides headless Playwright browsing for web work:',
+    'e2e-proof-mcp provides headless Playwright browsing for web work:',
     'reviewing/debugging local dev servers (localhost) and live sites, screenshots, and page fetch/render.',
     '',
   ];
@@ -217,7 +218,7 @@ function buildInstructions(
  * injection can at most pop a visible window, never silently exfiltrate. That
  * human gate is exactly what makes them safe on a LOCAL trusted surface (the
  * no-auth loopback the operator explicitly opted into via
- * PLAYWRIGHT_MCP_ALLOW_NOAUTH=1) yet unsafe on the public claude.ai surface,
+ * E2E_PROOF_MCP_ALLOW_NOAUTH=1) yet unsafe on the public claude.ai surface,
  * where the client is a prompt-injectable cloud LLM behind OAuth. Denied on the
  * cloud surface only.
  *
@@ -313,8 +314,8 @@ export function withSessionBanner<T extends object>(
   const banner = {
     type: 'text' as const,
     text: remote
-      ? '[playwright-mcp] this browser is running an authenticated session.'
-      : `[playwright-mcp] browser is authenticated as session "${session}" — session_attach({name:null}) returns it to the anonymous profile.`,
+      ? '[e2e-proof-mcp] this browser is running an authenticated session.'
+      : `[e2e-proof-mcp] browser is authenticated as session "${session}" — session_attach({name:null}) returns it to the anonymous profile.`,
   };
   // callTool's compatibility result is a union (modern `content` vs legacy
   // `toolResult`), so read the field defensively and re-widen on the way out.
@@ -539,7 +540,7 @@ function outboundUrlArg(args: Record<string, unknown> | undefined): string | und
 
 /** Appended to every upstream tool's description: the queue is not upstream's, so its text cannot say so. */
 const QUEUED_NOTE =
-  '(playwright-mcp: queued — waits its turn on the shared browser, one call at a time; pass `lease` from ' +
+  '(e2e-proof-mcp: queued — waits its turn on the shared browser, one call at a time; pass `lease` from ' +
   'browser_lease_acquire to keep a multi-step turn.)';
 
 /**
@@ -552,14 +553,14 @@ function fileNote(t: { name: string; inputSchema: { properties?: Record<string, 
   const notes: string[] = [];
   const scratch = trust === 'stdio' ? ' or the Claude session scratchpad (/tmp/claude-<uid>/<project>/<session>/scratchpad)' : '';
   if ('filename' in props || 'paths' in props)
-    notes.push(`(playwright-mcp: files must resolve, symlinks followed, inside the project${scratch}.)`);
+    notes.push(`(e2e-proof-mcp: files must resolve, symlinks followed, inside the project${scratch}.)`);
   if (t.name === 'browser_navigate') {
     if (trust === 'stdio')
-      notes.push('(playwright-mcp: a file:// URL opens when the file is inside the project or the session scratchpad.)');
+      notes.push('(e2e-proof-mcp: a file:// URL opens when the file is inside the project or the session scratchpad.)');
     const wait = loopbackWaitMs();
     if (wait > 0)
       notes.push(
-        `(playwright-mcp: a refused localhost/127.0.0.1/[::1] connection is retried for up to ${wait / 1000}s ` +
+        `(e2e-proof-mcp: a refused localhost/127.0.0.1/[::1] connection is retried for up to ${wait / 1000}s ` +
           'while a just-started server comes up.)',
       );
   }
@@ -673,7 +674,7 @@ export function createOutwardServer(
   const visibleCustom = customTools.filter((t) => allow(t.name));
 
   const server = new Server(
-    { name: 'playwright-mcp', version: VERSION },
+    { name: 'e2e-proof-mcp', version: VERSION },
     {
       capabilities: { tools: {} },
       instructions: buildInstructions(visibleUpstream, visibleCustom, trust),
@@ -807,7 +808,7 @@ function remoteAuthEnv() {
     clientId: process.env.GITHUB_CLIENT_ID,
     clientSecret: process.env.GITHUB_CLIENT_SECRET,
     allowedLogin: process.env.GITHUB_ALLOWED_LOGIN,
-    allowNoAuth: process.env.PLAYWRIGHT_MCP_ALLOW_NOAUTH === '1',
+    allowNoAuth: env('ALLOW_NOAUTH') === '1',
   };
 }
 
@@ -840,7 +841,7 @@ async function main() {
   //     Remote sessions get the denylisted toolset (remote:true). stdio above is
   //     untouched whether or not this runs.
   let remote: RemoteHandle | undefined;
-  const publicUrl = process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
+  const publicUrl = env('PUBLIC_URL');
   if (publicUrl) {
     const { clientId, clientSecret, allowedLogin, allowNoAuth } = remoteAuthEnv();
     let auth: RemoteAuth | undefined;
@@ -849,13 +850,13 @@ async function main() {
       auth = buildGitHubAuth({ publicUrl, clientId, clientSecret, allowedLogin });
       log(`remote auth: GitHub proxy-OAuth (allowed login: ${allowedLogin})`);
     } else if (allowNoAuth) {
-      log('WARNING: remote transport starting WITHOUT auth (PLAYWRIGHT_MCP_ALLOW_NOAUTH=1) — localhost/dev only, never expose publicly. Serving the LOCAL trust tier (session_* handoff tools available; arbitrary-code tools still denied).');
+      log('WARNING: remote transport starting WITHOUT auth (E2E_PROOF_MCP_ALLOW_NOAUTH=1) — localhost/dev only, never expose publicly. Serving the LOCAL trust tier (session_* handoff tools available; arbitrary-code tools still denied).');
     } else {
       start = false;
-      log('remote requested (PLAYWRIGHT_MCP_PUBLIC_URL set) but GitHub OAuth is not configured — refusing to start the remote transport. Set GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET/GITHUB_ALLOWED_LOGIN, or PLAYWRIGHT_MCP_ALLOW_NOAUTH=1 for localhost dev.');
+      log('remote requested (E2E_PROOF_MCP_PUBLIC_URL set) but GitHub OAuth is not configured — refusing to start the remote transport. Set GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET/GITHUB_ALLOWED_LOGIN, or E2E_PROOF_MCP_ALLOW_NOAUTH=1 for localhost dev.');
     }
     if (start) {
-      const port = Number(process.env.PLAYWRIGHT_MCP_PORT ?? 8765);
+      const port = Number(env('PORT') ?? 8765);
       // OAuth present → public cloud surface (cloud denylist). No-auth loopback
       // opt-in → local trusted surface (keeps the human-gated session_* handoff
       // the krull-web-broker needs for inline CAPTCHA solving).
@@ -873,7 +874,7 @@ async function main() {
   // Tidy both browsers + the remote host on shutdown (best-effort).
   //
   // ONE handler covers BOTH surfaces: this is a single process that always serves
-  // stdio and additionally serves the HTTP port when PLAYWRIGHT_MCP_PUBLIC_URL is
+  // stdio and additionally serves the HTTP port when E2E_PROOF_MCP_PUBLIC_URL is
   // set, and every binding — stdio and each HTTP session — resolves the SAME
   // upstream chromium through getUpstream(). There is no port-only teardown to
   // write; closing that one upstream covers the local and served cases alike.
@@ -914,7 +915,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.stdout.write(`${VERSION}\n`);
     process.exit(0);
   }
-  // For the human: every playwright-mcp browser on this machine, with its owner,
+  // For the human: every e2e-proof-mcp (or playwright-mcp) browser on this machine, with its owner,
   // age, idle time and memory (src/lifetime.ts). Read-only; it reaps nothing.
   // The machine-wide e2e slot is listed after them (src/e2e-slot.ts): which
   // suite holds it, for how long, and who is queued.
@@ -930,7 +931,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     });
   } else if (process.argv[2] === '--slot' || process.argv[2] === '--slot-status') {
     // `--slot [options] -- <command…>` runs a command holding the slot (src/slot-cli.ts);
-    // `--slot-status` prints the holder and the queue. Same code as playwright-mcp-slot.
+    // `--slot-status` prints the holder and the queue. Same code as e2e-proof-mcp-slot.
     slotMain(process.argv[2] === '--slot' ? process.argv.slice(3) : ['--status', ...process.argv.slice(3)]).then((code) =>
       process.exit(code),
     );

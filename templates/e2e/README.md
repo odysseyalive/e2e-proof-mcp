@@ -1,14 +1,14 @@
 # Authenticated E2E tests
 
 Deterministic `npx playwright test` end-to-end tests that reuse a login captured
-once with the playwright-mcp `session_login` tool. The agent drives the browser to
+once with the e2e-proof-mcp `session_login` tool. The agent drives the browser to
 *discover* a flow; you freeze the known-good path here so a runner replays it with
 no model in the loop.
 
 ## How it fits together
 
 ```
-session_login  ──writes──▶  ~/.config/playwright-mcp/sessions/<name>.json   (mode 600, a secret)
+session_login  ──writes──▶  ~/.config/e2e-proof-mcp/sessions/<name>.json   (mode 600, a secret)
                                        │
                   playwright.config.ts │ resolves storageState from that path
                                        ▼
@@ -34,7 +34,7 @@ npx playwright install chromium
 
 ## Capture a session (once)
 
-Use the playwright-mcp tools from Claude Code:
+Use the e2e-proof-mcp tools from Claude Code:
 
 ```
 session_login({ name: "<name>", loginUrl: "<login URL>", successSignal: "<post-login selector or URL>", headed: true })
@@ -46,7 +46,7 @@ session_status({ name: "<name>", probeUrl: "<an authenticated URL>" })
 
 `headed: true` opens a real window so you can complete 2FA/SSO. The session name
 is baked into `playwright.config.ts` (`SESSION_NAME`); override it per-run with
-`PLAYWRIGHT_MCP_SESSION_NAME`.
+`E2E_PROOF_MCP_SESSION_NAME`.
 
 ## Run
 
@@ -54,7 +54,7 @@ is baked into `playwright.config.ts` (`SESSION_NAME`); override it per-run with
 BASE_URL=http://localhost:3000 npm run test:e2e
 ```
 
-The `test:e2e` script runs the suite inside playwright-mcp's machine-wide e2e
+The `test:e2e` script runs the suite inside e2e-proof-mcp's machine-wide e2e
 slot: one suite at a time across every agent session on this machine, the rest
 queued in order, and an explicit `--workers` above half the cores lowered to that
 cap. A long run can detach and be polled:
@@ -66,7 +66,7 @@ npm run test:e2e -- --detach tests/checkout.spec.ts
 It prints a log path at once. The log's last line becomes `done <exit code>`
 (or `done timeout` if the slot never came free). `npm run test:e2e:direct`
 runs Playwright without the slot, and so does `test:e2e` under `CI` or on a
-machine without playwright-mcp.
+machine without e2e-proof-mcp.
 
 `BASE_URL` defaults to `http://localhost:3000`. If the session is missing, empty,
 or unreadable, the `setup` project fails loudly and tells you which

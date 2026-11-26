@@ -28,7 +28,7 @@ if (!process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR) {
 }
 
 
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 const PDF = fs.readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'web-fetch', 'sample.pdf'),
 );

@@ -3,8 +3,10 @@
  * session helpers. Single owner of the secrets.env parser and the
  * platform-correct config/sessions directories (so nothing is duplicated).
  *
- * Layout: ~/.config/playwright-mcp/secrets.env  (Linux/macOS)
- *         %APPDATA%\playwright-mcp\secrets.env   (Windows)
+ * Layout: ~/.config/e2e-proof-mcp/secrets.env  (Linux/macOS)
+ *         %APPDATA%\e2e-proof-mcp\secrets.env   (Windows)
+ * What playwright-mcp saved under ~/.config/playwright-mcp is still read, file by
+ * file, when the new place does not have it (src/state-path.ts); never written.
  * Sessions live alongside in a sessions/ subdir; both are secrets, readable by
  * the owning account only (mode 600 on POSIX, an owner-only ACL on Windows —
  * see ownerOnlyFile / ownerOnlyDir below, the one place that is enforced).
@@ -14,29 +16,41 @@
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import { TtlCache } from './cache.js';
+import { env } from './env.js';
+import { configBase, findState, statePath, stateRoots } from './state-path.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:secrets]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:secrets]', ...args);
 
-/** The playwright-mcp config base dir (platform-correct). */
+/** The e2e-proof-mcp config base dir (platform-correct), where everything new is written. */
 export function configDir(): string {
-  const base =
-    process.platform === 'win32'
-      ? process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming')
-      : process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config');
-  return path.join(base, 'playwright-mcp');
+  return statePath(configBase());
 }
 
 export function secretsPath(): string {
-  return process.env.PLAYWRIGHT_MCP_SECRETS ?? path.join(configDir(), 'secrets.env');
+  return env('SECRETS') ?? findState(configBase(), 'secrets.env');
 }
 
-/** Directory for saved storageState session artifacts (owner-only files — see ownerOnlyFile). */
+/**
+ * Directory for saved storageState session artifacts (owner-only files — see
+ * ownerOnlyFile). Every capture is written here. E2E_PROOF_MCP_SESSIONS overrides
+ * it, else the old PLAYWRIGHT_MCP_SESSIONS (src/env.ts); then XDG_CONFIG_HOME, or
+ * APPDATA on Windows. The generated playwright.config.ts mirrors this order.
+ */
 export function sessionsDir(): string {
-  return process.env.PLAYWRIGHT_MCP_SESSIONS ?? path.join(configDir(), 'sessions');
+  return env('SESSIONS') ?? statePath(configBase(), 'sessions');
+}
+
+/**
+ * Every directory a saved session is READ from, new first: the override alone
+ * when one is set, else the new sessions dir and then playwright-mcp's, so a
+ * login captured before the rename is still found after it.
+ */
+export function sessionsDirs(): string[] {
+  const override = env('SESSIONS');
+  return override !== undefined ? [override] : stateRoots(configBase(), 'sessions');
 }
 
 /**
@@ -45,8 +59,14 @@ export function sessionsDir(): string {
  * owner of the name→path mapping so callers never re-derive the safe-name rule.
  */
 export function sessionFilePath(name: string): string {
-  const safe = name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  return path.join(sessionsDir(), `${safe}.json`);
+  const file = `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}.json`;
+  for (const dir of sessionsDirs()) if (fs.existsSync(path.join(dir, file))) return path.join(dir, file);
+  return path.join(sessionsDir(), file);
+}
+
+/** Where a capture of `name` is WRITTEN: always the new sessions dir, never playwright-mcp's. */
+export function sessionWritePath(name: string): string {
+  return path.join(sessionsDir(), path.basename(sessionFilePath(name)));
 }
 
 /**
@@ -320,8 +340,10 @@ export function secretInventory(): Record<string, string> {
   for (const [key, value] of Object.entries(projectEnv ?? {})) inventory[`.env:${key}`] = value;
   for (const [key, value] of Object.entries(loadSecrets() ?? {})) inventory[`secrets.env:${key}`] = value;
 
-  const dir = sessionsDir();
-  if (fs.existsSync(dir)) {
+  // Every dir a session is read from (sessionsDirs): a login still under
+  // playwright-mcp's dir is replayable, so its values are guarded too.
+  for (const [i, dir] of sessionsDirs().entries()) {
+    if (!fs.existsSync(dir)) continue;
     for (const file of fs.readdirSync(dir)) {
       // The human-capture backup holds live values too (humanCapturePath).
       if (!file.endsWith('.json') && !file.endsWith('.json.human')) continue;
@@ -330,8 +352,9 @@ export function secretInventory(): Record<string, string> {
           cookies?: { name?: string; value?: string }[];
         };
         const session = file.replace(/\.json$/, ''); // a backup keeps its own label, so neither shadows the other
+        const tag = i === 0 ? 'session' : 'session(playwright-mcp)'; // the old dir's copy never shadows the new one
         for (const cookie of state.cookies ?? []) {
-          if (cookie.name && cookie.value) inventory[`session:${session}/${cookie.name}`] = cookie.value;
+          if (cookie.name && cookie.value) inventory[`${tag}:${session}/${cookie.name}`] = cookie.value;
         }
       } catch {
         /* an unreadable or corrupt artifact contributes nothing; never fatal */

@@ -58,7 +58,7 @@ function lane(extra = {}) {
   return {
     dir,
     log: path.join(dir, 'markers.log'),
-    env: { ...process.env, PLAYWRIGHT_MCP_E2E_SLOT_DIR: dir, PLAYWRIGHT_MCP_RENDER_POLL_MS: '20', PLAYWRIGHT_MCP_RENDER_SLOTS: '2', ...extra },
+    env: { ...process.env, PLAYWRIGHT_MCP_E2E_SLOT_DIR: dir, E2E_PROOF_MCP_RENDER_POLL_MS: '20', E2E_PROOF_MCP_RENDER_SLOTS: '2', ...extra },
   };
 }
 
@@ -127,7 +127,7 @@ test('N renders run at once across fake servers; the N+1th waits for one to end'
 });
 
 test('while a suite holds the suite lane the limit drops to 1, and renders still flow', async () => {
-  const l = lane({ PLAYWRIGHT_MCP_E2E_POLL_MS: '50' });
+  const l = lane({ E2E_PROOF_MCP_E2E_POLL_MS: '50' });
   // A suite holding the slot: the real wrapper around a sleeping command.
   const [, release] = gate(l.dir);
   const stop = path.join(l.dir, `release-${gateN}`);
@@ -146,7 +146,7 @@ test('while a suite holds the suite lane the limit drops to 1, and renders still
 });
 
 test('round-robin: a second session is served before the first session\'s backlog', async () => {
-  const l = lane({ PLAYWRIGHT_MCP_RENDER_SLOTS: '1' });
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1' });
   const [held, release] = gate(l.dir);
   const holder = server('h', held, l, { session: 'session-hold' });
   await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
@@ -161,7 +161,7 @@ test('round-robin: a second session is served before the first session\'s backlo
 });
 
 test('a dead render holder is freed by the next waiter', { skip: !POSIX && 'POSIX signals' }, async () => {
-  const l = lane({ PLAYWRIGHT_MCP_RENDER_SLOTS: '1' });
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1' });
   const dead = server('d', 60_000, l);
   await until(() => marks(l.log).some((m) => m.name === 'd0'), 10_000, 'the holder');
   dead.kill('SIGKILL');
@@ -172,11 +172,11 @@ test('a dead render holder is freed by the next waiter', { skip: !POSIX && 'POSI
 });
 
 test('a wait past the bound goes ahead without a slot and says so', async () => {
-  const l = lane({ PLAYWRIGHT_MCP_RENDER_SLOTS: '1', PLAYWRIGHT_MCP_RENDER_MAX_WAIT_MS: '200' });
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200' });
   const [held, release] = gate(l.dir);
   const holder = server('h', held, l, { session: 'session-hold' });
   await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
-  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, PLAYWRIGHT_MCP_RENDER_SLOTS: '1', PLAYWRIGHT_MCP_RENDER_MAX_WAIT_MS: '200', PLAYWRIGHT_MCP_RENDER_POLL_MS: '20' });
+  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200', E2E_PROOF_MCP_RENDER_POLL_MS: '20' });
   const { takeRender, renderNote } = await import('../dist/render-lane.js');
   const turn = await takeRender('browser_snapshot');
   turn.release();
@@ -202,7 +202,7 @@ test('round-robin order is pure: served-longest-ago session first, FIFO within o
 
 test('uncontended overhead: taking and releasing a render slot costs a few ms', async () => {
   const l = lane();
-  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, PLAYWRIGHT_MCP_RENDER_SLOTS: '2' });
+  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '2' });
   const { takeRender } = await import('../dist/render-lane.js');
   (await takeRender('warm-up')).release();
   const N = 200;
@@ -214,7 +214,7 @@ test('uncontended overhead: taking and releasing a render slot costs a few ms', 
 });
 
 test('the status shows render holders and waiters by session', async () => {
-  const l = lane({ PLAYWRIGHT_MCP_RENDER_SLOTS: '1' });
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1' });
   const [held, release] = gate(l.dir);
   const holder = server('h', held, l, { session: 'session-hold' });
   await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');

@@ -1,6 +1,6 @@
 # E2E Suite Methodology — the portable lessons
 
-<!-- origin: playwright-mcp suite_scaffold | modifiable: true -->
+<!-- origin: e2e-proof-mcp suite_scaffold | modifiable: true -->
 
 Project-agnostic principles this suite pack encodes. Each was learned the expensive way
 on a production suite; the helpers implement them, and this file is why.
@@ -20,7 +20,7 @@ shape there is. The reload belongs INSIDE `env.up`.
 
 ## 2. Session reuse is a scalpel, not a default
 
-One captured login (playwright-mcp `session_login` → storageState) makes read-style specs
+One captured login (e2e-proof-mcp `session_login` → storageState) makes read-style specs
 fast. But a shared storageState means ONE server-side session across every test in the
 file. Session-mutating flows — carts that hold inventory, checkout, POS terminals, login
 flows, negative-auth assertions — accumulate state across tests and fail in ways that

@@ -45,7 +45,7 @@ import { BROWSER_CHANNEL } from '../dist/stealth.js';
 import { BROWSER_POOL, browserOwner, launchBrowser, upstreamConfig, upstreamLaunch, upstreamProfileDir } from '../dist/upstream.js';
 import { symlinkSkipReason } from './fixtures/platform.mjs';
 
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 /** Must match PROFILE_POOL_SIZE in src/browser.ts. */
 const POOL_SIZE = 8;
 const FIXTURE_PREFIX = 'pwmcp-upb-';
@@ -267,7 +267,7 @@ test('a LIVE lock on slot 1 routes the launch to slot 2 instead of failing', { s
 
 test('a live web_fetch profile does not occupy a browser_* slot: the pools are separate', { skip: POSIX_LOCK_SKIP }, async () => {
   const cache = freshCache();
-  liveLock(path.join(cache, 'playwright-mcp', 'profile'));
+  liveLock(path.join(cache, 'e2e-proof-mcp', 'profile'));
   const [base] = browserPool(cache);
 
   await launchBrowser();

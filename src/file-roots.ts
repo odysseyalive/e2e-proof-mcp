@@ -45,6 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 import type { SurfaceTrust } from './index.js';
 import type { TurnTrust } from './queue.js';
+import { env } from './env.js';
 
 /** Who and where, injectable so a test can stand in for another uid or tmp dir. */
 export interface RootEnv {
@@ -55,7 +56,7 @@ export interface RootEnv {
 }
 
 export function currentRootEnv(): RootEnv {
-  const extra = (process.env.PLAYWRIGHT_MCP_FILE_ROOTS ?? '')
+  const extra = (env('FILE_ROOTS') ?? '')
     .split(path.delimiter)
     .filter((p) => path.isAbsolute(p));
   const tmpBases = [process.env.CLAUDE_CODE_TMPDIR, os.tmpdir(), '/tmp'].filter(

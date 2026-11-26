@@ -7,7 +7,7 @@
  * What lives here, and why it is one module:
  *   - the per-job output folder and the saved-script store, under ONE root
  *     (moviesRoot) so a host that only lets screenshots land in one dir can
- *     point PLAYWRIGHT_MCP_MOVIES at it; every path is validated before use;
+ *     point E2E_PROOF_MCP_MOVIES at it; every path is validated before use;
  *   - a loopback static server, owned by the call, that serves a mock-up from
  *     its own directory (file:// is blocked on some hosts, and nobody should
  *     have to hand-run `python -m http.server`);
@@ -36,11 +36,13 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 
 import { configDir, ownerOnlyDir, sessionFilePath, secretInventory } from './secrets.js';
+import { configBase, stateRoots } from './state-path.js';
 import { guardOutbound, sessionAllowsUrl } from './exfil.js';
 import { STEALTH_LAUNCH, stealthContextOptions } from './stealth.js';
 import { trackBrowser, type BrowserHandle } from './lifetime.js';
+import { env } from './env.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:movie]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:movie]', ...args);
 
 /**
  * templates/movie-page/index.html: the shared-artifact house style (briefing binder, contents
@@ -72,7 +74,15 @@ const MAX_HTML_BYTES = 2 * 1024 * 1024;
  * Operator-only, never a tool argument.
  */
 export function moviesRoot(): string {
-  return process.env.PLAYWRIGHT_MCP_MOVIES ?? path.join(configDir(), 'movies');
+  return env('MOVIES') ?? path.join(configDir(), 'movies');
+}
+/**
+ * Where a saved script is READ from, new first: with no override, playwright-mcp's
+ * movies/scripts too, so a script saved before the rename still replays. Jobs and
+ * new scripts are written under moviesRoot() only.
+ */
+function scriptRoots(): string[] {
+  return env('MOVIES') !== undefined ? [scriptsRoot()] : stateRoots(configBase(), 'movies', 'scripts');
 }
 const jobsRoot = () => path.join(moviesRoot(), 'jobs');
 const scriptsRoot = () => path.join(moviesRoot(), 'scripts');
@@ -228,16 +238,18 @@ export function saveScript(name: string, steps: unknown, description?: unknown):
 }
 
 export function loadScript(name: string): SavedScript {
-  const file = path.join(scriptsRoot(), `${checkSlug('scriptName', name)}.json`);
+  const slug = `${checkSlug('scriptName', name)}.json`;
+  const file = scriptRoots().map((dir) => path.join(dir, slug)).find((f) => fs.existsSync(f)) ?? path.join(scriptsRoot(), slug);
   if (!fs.existsSync(file)) throw new Error(`no saved script "${name}" — save it with movie_script_save first`);
   const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as SavedScript;
   return { ...parsed, name, steps: parseSteps(parsed.steps) };
 }
 
 export function listScripts(): { name: string; description?: string; steps: number; savedAt?: string }[] {
-  if (!fs.existsSync(scriptsRoot())) return [];
+  const names = new Set<string>();
+  for (const dir of scriptRoots()) if (fs.existsSync(dir)) for (const f of fs.readdirSync(dir)) names.add(f);
   const out = [];
-  for (const f of fs.readdirSync(scriptsRoot()).sort()) {
+  for (const f of [...names].sort()) {
     const name = f.replace(/\.json$/, '');
     if (!f.endsWith('.json') || !SLUG.test(name)) continue;
     try {
@@ -582,20 +594,20 @@ export function parseCaps(encoders: string, filters: string): Pick<FfmpegCaps, '
 let capsMemo: Promise<FfmpegCaps> | undefined;
 
 /**
- * What the local ffmpeg can do. PLAYWRIGHT_MCP_FFMPEG / PLAYWRIGHT_MCP_FFPROBE
+ * What the local ffmpeg can do. E2E_PROOF_MCP_FFMPEG / E2E_PROOF_MCP_FFPROBE
  * override the PATH lookup (operator-only). Playwright's bundled ffmpeg is not
  * used: it is built with VP8 and PNG only (no h264, gif or hstack — probed on
  * ffmpeg-1011), so it adds nothing a recording does not already have.
  */
 export function ffmpegCaps(): Promise<FfmpegCaps> {
   return (capsMemo ??= (async () => {
-    const ffmpeg = process.env.PLAYWRIGHT_MCP_FFMPEG || whichSync('ffmpeg');
+    const ffmpeg = env('FFMPEG') || whichSync('ffmpeg');
     const ffprobe =
-      process.env.PLAYWRIGHT_MCP_FFPROBE ||
+      env('FFPROBE') ||
       (ffmpeg && whichSync('ffprobe', path.dirname(ffmpeg))) ||
       whichSync('ffprobe');
     const none = { h264: false, gif: false, hstack: false, vp8: false };
-    if (!ffmpeg) return { ...none, ffprobe, missing: 'no ffmpeg found on PATH (or PLAYWRIGHT_MCP_FFMPEG)' };
+    if (!ffmpeg) return { ...none, ffprobe, missing: 'no ffmpeg found on PATH (or E2E_PROOF_MCP_FFMPEG)' };
     try {
       const [e, f] = await Promise.all([
         run(ffmpeg, ['-hide_banner', '-encoders'], 15_000),

@@ -71,7 +71,7 @@ chromium.launchPersistentContext = async (dir) => {
 };
 
 const savedCache = process.env.XDG_CACHE_HOME;
-const savedOverride = process.env.PLAYWRIGHT_MCP_PROFILE_DIR;
+const savedOverride = process.env.E2E_PROOF_MCP_PROFILE_DIR;
 const fixtures = [];
 /** File descriptors held open to fake a live win32 lockfile; closed before cleanup. */
 const heldFds = [];
@@ -81,8 +81,8 @@ after(() => {
   chromium.launchPersistentContext = realLaunch;
   if (savedCache === undefined) delete process.env.XDG_CACHE_HOME;
   else process.env.XDG_CACHE_HOME = savedCache;
-  if (savedOverride === undefined) delete process.env.PLAYWRIGHT_MCP_PROFILE_DIR;
-  else process.env.PLAYWRIGHT_MCP_PROFILE_DIR = savedOverride;
+  if (savedOverride === undefined) delete process.env.E2E_PROOF_MCP_PROFILE_DIR;
+  else process.env.E2E_PROOF_MCP_PROFILE_DIR = savedOverride;
   for (const dir of fixtures) fs.rmSync(dir, { recursive: true, force: true });
   // The temp fallback is now created (0700) before launch; it is pid-keyed, so ours.
   fs.rmSync(path.join(os.tmpdir(), `pwmcp-fetch-${process.pid}`), { recursive: true, force: true });
@@ -100,13 +100,14 @@ function fixtureRoot() {
 function freshCache() {
   const cache = fixtureRoot();
   process.env.XDG_CACHE_HOME = cache;
-  delete process.env.PLAYWRIGHT_MCP_PROFILE_DIR; // ambient value would short-circuit selection
+  delete process.env.E2E_PROOF_MCP_PROFILE_DIR; // ambient value would short-circuit selection
+  delete process.env.PLAYWRIGHT_MCP_PROFILE_DIR;
   return cache;
 }
 
 /** The pool candidates the module will derive from `cache`, best slot first. */
 function pool(cache) {
-  const first = path.join(cache, 'playwright-mcp', 'profile');
+  const first = path.join(cache, 'e2e-proof-mcp', 'profile');
   const dirs = [first, ...Array.from({ length: POOL_SIZE - 1 }, (_, i) => `${first}-${i + 2}`)];
   assert.equal(dirs.length, POOL_SIZE, 'fixture pool must be the same size as the real one');
   return dirs;
@@ -222,7 +223,7 @@ test('PLAYWRIGHT_MCP_PROFILE_DIR pins one dir — no pool walk, no temp fallback
   const cache = freshCache(); // pool left entirely free, so a pool pick would show
   const override = path.join(fixtureRoot(), 'pinned');
   liveLock(override); // even occupied, an override is never routed around
-  process.env.PLAYWRIGHT_MCP_PROFILE_DIR = override;
+  process.env.E2E_PROOF_MCP_PROFILE_DIR = override;
 
   const tried = await attemptedDirs();
   assert.deepEqual(tried, [override], 'an override is one explicit dir and still throws');
@@ -361,7 +362,7 @@ test('win32 branch: PLAYWRIGHT_MCP_PROFILE_DIR pins one dir even when its lockfi
   const cache = freshCache();
   const override = path.join(fixtureRoot(), 'pinned');
   holdLockfile(override);
-  process.env.PLAYWRIGHT_MCP_PROFILE_DIR = override;
+  process.env.E2E_PROOF_MCP_PROFILE_DIR = override;
 
   const tried = await attemptedDirsWin32();
   assert.deepEqual(tried, [override], 'an override is one explicit dir and still throws');

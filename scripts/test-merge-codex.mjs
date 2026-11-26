@@ -24,7 +24,7 @@ test('Codex registration: CODEX_HOME, long-tool budget, private file, repeat is 
   assert.equal(s.run('--print').status, 0);
   assert.equal(fs.existsSync(s.file), false, 'preview never writes');
   assert.equal(s.run().status, 0);
-  assert.deepEqual(s.read().mcp_servers['playwright-mcp'], {
+  assert.deepEqual(s.read().mcp_servers['e2e-proof-mcp'], {
     command: process.execPath, args: ['/opt/playwright/dist/index.js'], tool_timeout_sec: 1860,
   });
   if (process.platform !== 'win32') assert.equal(fs.statSync(s.file).mode & 0o777, 0o600);
@@ -36,7 +36,7 @@ test('Codex registration: CODEX_HOME, long-tool budget, private file, repeat is 
 });
 
 test('Codex registration preserves user options, other servers and quoted/dotted TOML values', (t) => {
-  const raw = `# user comment\nmodel = "gpt-6"\n[mcp_servers."playwright-mcp"]\ncommand = 'old-node'\nargs = [\n  '/old/server.js',\n]\ntool_timeout_sec = 42\nenabled = false\ndisabled_tools = ['browser_evaluate']\nstartup_timeout_sec = 27\n[mcp_servers."playwright-mcp".env]\nTOKEN = 'secret-value'\n[mcp_servers.other]\nurl = 'https://example.com/mcp'\n[projects."/home/a.b"]\ntrust_level = 'trusted'\n`;
+  const raw = `# user comment\nmodel = "gpt-6"\n[mcp_servers."e2e-proof-mcp"]\ncommand = 'old-node'\nargs = [\n  '/old/server.js',\n]\ntool_timeout_sec = 42\nenabled = false\ndisabled_tools = ['browser_evaluate']\nstartup_timeout_sec = 27\n[mcp_servers."e2e-proof-mcp".env]\nTOKEN = 'secret-value'\n[mcp_servers.other]\nurl = 'https://example.com/mcp'\n[projects."/home/a.b"]\ntrust_level = 'trusted'\n`;
   const s = setup(t, raw);
   const preview = s.run('--print');
   assert.equal(preview.status, 0, preview.stderr);
@@ -45,8 +45,8 @@ test('Codex registration preserves user options, other servers and quoted/dotted
   const result = s.run();
   assert.equal(result.status, 0, result.stderr);
   const expected = structuredClone(parse(raw));
-  expected.mcp_servers['playwright-mcp'].command = process.execPath;
-  expected.mcp_servers['playwright-mcp'].args = ['/opt/playwright/dist/index.js'];
+  expected.mcp_servers['e2e-proof-mcp'].command = process.execPath;
+  expected.mcp_servers['e2e-proof-mcp'].args = ['/opt/playwright/dist/index.js'];
   assert.deepEqual(s.read(), expected);
   assert.equal(s.backups().length, 1);
   const backup = path.join(s.home, s.backups()[0]);
@@ -58,19 +58,19 @@ test('Codex registration preserves user options, other servers and quoted/dotted
 });
 
 test('Codex registration accepts inline TOML and Windows paths without shell expansion', (t) => {
-  const s = setup(t, `mcp_servers = { "playwright-mcp" = {command = "old", args = ["x"], env = { SAFE = "yes" }} }\n`);
+  const s = setup(t, `mcp_servers = { "e2e-proof-mcp" = {command = "old", args = ["x"], env = { SAFE = "yes" }} }\n`);
   const entry = "C:\\My Apps\\o'brien\\$HOME\\`literal`\\dist\\index.js";
   const result = s.run('--write', entry);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(s.read().mcp_servers['playwright-mcp'].args[0], entry);
-  assert.deepEqual(s.read().mcp_servers['playwright-mcp'].env, { SAFE: 'yes' });
+  assert.equal(s.read().mcp_servers['e2e-proof-mcp'].args[0], entry);
+  assert.deepEqual(s.read().mcp_servers['e2e-proof-mcp'].env, { SAFE: 'yes' });
 });
 
 for (const [label, raw] of [
   ['malformed TOML', '[mcp_servers.'],
   ['wrong table type', 'mcp_servers = 1\n'],
-  ['wrong server type', '[mcp_servers]\nplaywright-mcp = 1\n'],
-  ['existing HTTP transport', '[mcp_servers.playwright-mcp]\nurl = "https://example.com/mcp"\n'],
+  ['wrong server type', '[mcp_servers]\ne2e-proof-mcp = 1\n'],
+  ['existing HTTP transport', '[mcp_servers.e2e-proof-mcp]\nurl = "https://example.com/mcp"\n'],
 ]) test(`Codex registration refuses ${label} without changing any file`, (t) => {
   const s = setup(t, raw);
   assert.equal(s.run().status, 1);

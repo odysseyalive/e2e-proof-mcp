@@ -1,6 +1,6 @@
 /**
  * render-lane.ts — the RENDER lane of the machine-wide scheduler: every browser_*
- * call and every web_fetch page render, from every playwright-mcp server on the
+ * call and every web_fetch page render, from every e2e-proof-mcp (and playwright-mcp) server on the
  * machine, takes one of a few render slots. The SUITE lane is src/e2e-slot.ts;
  * both share its state directory, its liveness rules and its status output.
  *
@@ -49,6 +49,7 @@ import {
   ticketAlive,
   writeAtomic,
 } from './e2e-slot.js';
+import { env } from './env.js';
 
 const DEFAULT_MAX_WAIT_MS = 10 * 60_000;
 const DEFAULT_POLL_MS = 100;
@@ -62,17 +63,17 @@ const SERVED_KEEP_MS = 3_600_000;
 const NOTE_AFTER_MS = 1_000;
 
 function envPositive(name: string, fallback: number): number {
-  const raw = Number(process.env[name]);
+  const raw = Number(env(name));
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback;
 }
 
-/** Render slots while no suite runs. PLAYWRIGHT_MCP_RENDER_SLOTS, default half the cores. */
-export const renderSlots = () => envPositive('PLAYWRIGHT_MCP_RENDER_SLOTS', Math.max(1, Math.floor(cpuCount() / 2)));
-/** Render slots while a suite holds the suite lane. PLAYWRIGHT_MCP_RENDER_SLOTS_DURING_SUITE, default 1. */
-export const renderSlotsDuringSuite = () => envPositive('PLAYWRIGHT_MCP_RENDER_SLOTS_DURING_SUITE', 1);
-/** PLAYWRIGHT_MCP_RENDER_MAX_WAIT_MS: past it a render goes ahead without a slot. */
-export const renderMaxWaitMs = () => envPositive('PLAYWRIGHT_MCP_RENDER_MAX_WAIT_MS', DEFAULT_MAX_WAIT_MS);
-const pollMs = () => envPositive('PLAYWRIGHT_MCP_RENDER_POLL_MS', DEFAULT_POLL_MS);
+/** Render slots while no suite runs. E2E_PROOF_MCP_RENDER_SLOTS, default half the cores. */
+export const renderSlots = () => envPositive('RENDER_SLOTS', Math.max(1, Math.floor(cpuCount() / 2)));
+/** Render slots while a suite holds the suite lane. E2E_PROOF_MCP_RENDER_SLOTS_DURING_SUITE, default 1. */
+export const renderSlotsDuringSuite = () => envPositive('RENDER_SLOTS_DURING_SUITE', 1);
+/** E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: past it a render goes ahead without a slot. */
+export const renderMaxWaitMs = () => envPositive('RENDER_MAX_WAIT_MS', DEFAULT_MAX_WAIT_MS);
+const pollMs = () => envPositive('RENDER_POLL_MS', DEFAULT_POLL_MS);
 
 /** The round-robin key: the client session, else this server. */
 export function sessionKey(): string {

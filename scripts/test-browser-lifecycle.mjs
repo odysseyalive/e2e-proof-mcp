@@ -21,7 +21,7 @@ import { upstreamConfig, upstreamLaunch } from '../dist/upstream.js';
 import { STEALTH_ARGS, STEALTH_INIT, STEALTH_UA } from '../dist/stealth.js';
 import { symlinkSkipReason } from './fixtures/platform.mjs';
 
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 /**
  * isStaleLock parses a SingletonLock symlink; the parser is platform-neutral,
  * so these run wherever a symlink can be made and skip, with the reason, where
@@ -140,7 +140,7 @@ const STALE_RECOVERY_SKIP = !BROWSER_TESTS
 test('a stale profile lock is cleared, not fatal', { skip: STALE_RECOVERY_SKIP }, async () => {
   const cache = tmp('lockrecover');
   process.env.XDG_CACHE_HOME = cache;
-  const profile = path.join(cache, 'playwright-mcp', 'profile');
+  const profile = path.join(cache, 'e2e-proof-mcp', 'profile');
   fs.mkdirSync(profile, { recursive: true });
   fs.symlinkSync(`${os.hostname()}-2147483646`, path.join(profile, 'SingletonLock'));
 

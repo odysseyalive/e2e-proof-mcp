@@ -52,11 +52,12 @@ function lane(extra = {}) {
   const env = {
     ...process.env,
     PLAYWRIGHT_MCP_E2E_SLOT_DIR: dir,
-    PLAYWRIGHT_MCP_E2E_POLL_MS: '50',
-    PLAYWRIGHT_MCP_E2E_PROGRESS_MS: '200',
-    PLAYWRIGHT_MCP_E2E_WORKERS: '2',
+    E2E_PROOF_MCP_E2E_POLL_MS: '50',
+    E2E_PROOF_MCP_E2E_PROGRESS_MS: '200',
+    E2E_PROOF_MCP_E2E_WORKERS: '2',
     ...extra,
   };
+  delete env.E2E_PROOF_MCP_E2E_SLOT_HELD;
   delete env.PLAYWRIGHT_MCP_E2E_SLOT_HELD;
   const log = path.join(dir, 'markers.log');
   fs.mkdirSync(dir, { recursive: true });
@@ -349,7 +350,7 @@ test('`npx playwright test` runs through the wrapper, with --workers lowered and
   fs.writeFileSync(path.join(project, 'package.json'), '{"name":"npx-project","version":"0.0.0"}');
   fs.writeFileSync(
     path.join(bin, 'playwright'),
-    `#!${process.execPath}\nrequire('node:fs').writeFileSync(require('node:path').join(${JSON.stringify(project)}, 'ran.json'), JSON.stringify({ argv: process.argv.slice(2), held: process.env.PLAYWRIGHT_MCP_E2E_SLOT_HELD, cap: process.env.PLAYWRIGHT_MCP_E2E_WORKERS }));\n`,
+    `#!${process.execPath}\nrequire('node:fs').writeFileSync(require('node:path').join(${JSON.stringify(project)}, 'ran.json'), JSON.stringify({ argv: process.argv.slice(2), held: process.env.E2E_PROOF_MCP_E2E_SLOT_HELD, cap: process.env.E2E_PROOF_MCP_E2E_WORKERS }));\n`,
     { mode: 0o755 },
   );
   const r = await wrap(['--', 'npx', '--no-install', 'playwright', 'test', 'a.spec.ts', '--workers=8', '--retries=0'], env, { cwd: project }).done;
@@ -432,7 +433,7 @@ test('detached with no --log writes under the slot directory and says where', as
 test('suite_audit takes the slot around its run, waits behind a holder, and says so', async () => {
   const { dir, env, log } = lane();
   // The tool runs in THIS process: point it at the same lane.
-  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: dir, PLAYWRIGHT_MCP_E2E_POLL_MS: '50', PLAYWRIGHT_MCP_E2E_WORKERS: '2' });
+  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: dir, E2E_PROOF_MCP_E2E_POLL_MS: '50', E2E_PROOF_MCP_E2E_WORKERS: '2' });
   const project = path.join(work, 'audit-project');
   const pkg = path.join(project, 'node_modules', '@playwright', 'test');
   fs.mkdirSync(pkg, { recursive: true });
@@ -447,7 +448,7 @@ test('suite_audit takes the slot around its run, waits behind a holder, and says
     `const fs = require('node:fs'); const path = require('node:path');
 const slots = path.join(process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR, 'slots');
 const claims = fs.readdirSync(slots).filter((n) => !n.startsWith('.')).flatMap((n) => fs.readdirSync(path.join(slots, n)));
-fs.writeFileSync(path.join(process.cwd(), 'ran.json'), JSON.stringify({ claims, held: process.env.PLAYWRIGHT_MCP_E2E_SLOT_HELD, argv: process.argv.slice(2) }));
+fs.writeFileSync(path.join(process.cwd(), 'ran.json'), JSON.stringify({ claims, held: process.env.E2E_PROOF_MCP_E2E_SLOT_HELD, argv: process.argv.slice(2) }));
 fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_NAME, JSON.stringify({ suites: [] }));
 `,
   );

@@ -26,7 +26,7 @@
 //
 //   1. An EL8 glibc 2.28 (plus its libstdc++ and libgcc, because EL8 libraries
 //      want a newer GLIBCXX than gcc-4.8's 3.4.19) becomes a PRIVATE runtime in
-//      ~/.cache/playwright-mcp/glibc — only ever on a browser's library path,
+//      ~/.cache/e2e-proof-mcp/glibc — only ever on a browser's library path,
 //      never on this process's, so the server's own Node keeps the system libc.
 //   2. patchelf — a pinned static release binary, which runs on glibc 2.17 itself —
 //      repoints every Chromium executable's ELF interpreter and rpath at it.
@@ -63,10 +63,10 @@ import {
 if (process.platform !== 'linux') process.exit(0);
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const ROOT = sysrootDir();
+const ROOT = sysrootDir(true); // always the new root: nothing here rewrites or deletes playwright-mcp's
 const CACHE = path.dirname(ROOT);
 const APT = path.join(CACHE, 'apt');
-const GLIBC = glibcDir();
+const GLIBC = glibcDir(true);
 /**
  * Never unpacked into the SYSROOT, whatever a resolver says — apt names and their
  * EL8 equivalents: shadowing the C library or the C++ runtime of every process
@@ -460,7 +460,7 @@ async function stagePrivateRuntime(index) {
 
   fs.writeFileSync(path.join(staging, RELEASE_STAMP), `${EL8.release}\n`);
 
-  const loaderName = path.basename(privateLoaderPath());
+  const loaderName = path.basename(privateLoaderPath(GLIBC));
   const staged = path.join(staging, loaderName);
   if (!fs.existsSync(staged)) throw new Error(`the EL8 glibc package carried no ${loaderName}.`);
   const incoming = path.join(GLIBC, `.incoming-${loaderName}`);
@@ -485,7 +485,7 @@ async function stagePrivateRuntime(index) {
  * version GLIBC_PRIVATE` (measured on CentOS 7, 2026-09-29).
  */
 function patchBrowsers(patchelf, bins) {
-  const want = privateLoaderPath();
+  const want = privateLoaderPath(GLIBC);
   const targets = [];
   for (const bin of bins) {
     const dir = path.dirname(bin);
@@ -601,7 +601,7 @@ async function provisionOldGlibc(bins) {
   // identical either way.
   const stamp = path.join(GLIBC, RELEASE_STAMP);
   const built = fs.existsSync(stamp) ? fs.readFileSync(stamp, 'utf8').trim() : undefined;
-  let loader = privateLoaderPath();
+  let loader = privateLoaderPath(GLIBC);
   let incoming;
   if (fs.existsSync(loader) && built === EL8.release) {
     console.log(`Private glibc runtime already in ${GLIBC} (AlmaLinux ${built}).`);
@@ -649,12 +649,12 @@ async function provisionOldGlibc(bins) {
   // resolved: this rename is what makes legacyGlibc() answer true on a host whose
   // glibc is still below CHROMIUM_MIN_GLIBC — which is every host that reaches here —
   // and it now answers true of a cache that actually works.
-  if (incoming) fs.renameSync(incoming, privateLoaderPath());
+  if (incoming) fs.renameSync(incoming, privateLoaderPath(GLIBC));
 }
 
 /**
  * The host that WAS old and is not any more: someone upgraded the OS, the C1 gates
- * now read healthy, and `~/.cache/playwright-mcp/glibc` is still sitting there with
+ * now read healthy, and `~/.cache/e2e-proof-mcp/glibc (or playwright-mcp's)` is still sitting there with
  * the browser executables still pointing their PT_INTERP into it. That is not inert.
  * stealth.ts's runtime predicate keys on the private loader's presence, so a stale
  * directory would keep every `browser_*` launch unsandboxed and keep an EL8.9 libc in

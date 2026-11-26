@@ -40,13 +40,13 @@ if (!process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR) {
 
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const BROWSER_TESTS = process.env.PLAYWRIGHT_MCP_TEST_BROWSER === '1';
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 const LINUX = process.platform === 'linux';
 const DEAD_PID = 2147483646;
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-own-'));
-process.env.PLAYWRIGHT_MCP_BROWSER_REGISTRY = path.join(scratch, 'registry');
-process.env.PLAYWRIGHT_MCP_BROWSER_IDLE_MS = '1000';
+process.env.E2E_PROOF_MCP_BROWSER_REGISTRY = path.join(scratch, 'registry');
+process.env.E2E_PROOF_MCP_BROWSER_IDLE_MS = '1000';
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const lifetime = await import('../dist/lifetime.js');
@@ -340,7 +340,7 @@ test('idle: a capture or solve window is NEVER idle-closed: a human is in it, wi
 });
 
 test('cap: past PLAYWRIGHT_MCP_MAX_BROWSERS a launch closes the least recently used idle browser', async () => {
-  process.env.PLAYWRIGHT_MCP_MAX_BROWSERS = '2';
+  process.env.E2E_PROOF_MCP_MAX_BROWSERS = '2';
   const made = [];
   try {
     made.push(fakeBrowser({ kind: 'web_fetch' }));
@@ -357,7 +357,7 @@ test('cap: past PLAYWRIGHT_MCP_MAX_BROWSERS a launch closes the least recently u
     assert.equal(made[2].closes.length, 0, 'the new one stayed');
     held();
   } finally {
-    delete process.env.PLAYWRIGHT_MCP_MAX_BROWSERS;
+    delete process.env.E2E_PROOF_MCP_MAX_BROWSERS;
     for (const m of made) m.handle.done();
   }
 });
@@ -366,7 +366,7 @@ test('cap: past PLAYWRIGHT_MCP_MAX_BROWSERS a launch closes the least recently u
 // away. Registered as session.ts registers it (no idleClose given), it must never be
 // idle-closed or picked to make room, however long it sits.
 test('a bot-wall solve window, registered with the defaults, is never idle-closed or made room for', async () => {
-  process.env.PLAYWRIGHT_MCP_MAX_BROWSERS = '1';
+  process.env.E2E_PROOF_MCP_MAX_BROWSERS = '1';
   const solve = fakeBrowser({ kind: 'solve', idleClose: undefined, session: 'wall-gs1uk.test' });
   const other = fakeBrowser({ kind: 'read-profile', idleClose: false });
   try {
@@ -375,7 +375,7 @@ test('a bot-wall solve window, registered with the defaults, is never idle-close
     await lifetime.makeRoom(other.handle.id, later(5 * 3600_000));
     assert.equal(solve.closes.length, 0);
   } finally {
-    delete process.env.PLAYWRIGHT_MCP_MAX_BROWSERS;
+    delete process.env.E2E_PROOF_MCP_MAX_BROWSERS;
     solve.handle.done();
     other.handle.done();
   }
@@ -395,7 +395,7 @@ test('registry: one owner-only file per server, written atomically, listing its 
   startLifetime({ version: 'test', reap: false });
   const { handle } = fakeBrowser({ kind: 'movie', idleClose: false, userDataDir: '/nowhere/x' });
   try {
-    const dir = process.env.PLAYWRIGHT_MCP_BROWSER_REGISTRY;
+    const dir = process.env.E2E_PROOF_MCP_BROWSER_REGISTRY;
     const file = path.join(dir, `${process.pid}.json`);
     assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
@@ -503,10 +503,10 @@ function world() {
     env: {
       XDG_CACHE_HOME: path.join(dir, 'cache'),
       PWMCP_PROFILES_DIR_FOR_TEST: path.join(dir, 'msp'),
-      PLAYWRIGHT_MCP_SESSIONS: path.join(dir, 'sessions'),
-      PLAYWRIGHT_MCP_BROWSER_REGISTRY: path.join(dir, 'cache', 'playwright-mcp', 'browsers'),
-      PLAYWRIGHT_MCP_BROWSER_IDLE_MS: '600000',
-      PLAYWRIGHT_MCP_PARENT_POLL_MS: '500',
+      E2E_PROOF_MCP_SESSIONS: path.join(dir, 'sessions'),
+      E2E_PROOF_MCP_BROWSER_REGISTRY: path.join(dir, 'cache', 'playwright-mcp', 'browsers'),
+      E2E_PROOF_MCP_BROWSER_IDLE_MS: '600000',
+      E2E_PROOF_MCP_PARENT_POLL_MS: '500',
     },
   };
 }
@@ -575,7 +575,7 @@ function startServer(w, extraEnv = {}) {
 /** This server's registry entries, as it wrote them. */
 function entriesOf(w, pid) {
   try {
-    return JSON.parse(fs.readFileSync(path.join(w.env.PLAYWRIGHT_MCP_BROWSER_REGISTRY, `${pid}.json`), 'utf8')).browsers;
+    return JSON.parse(fs.readFileSync(path.join(w.env.E2E_PROOF_MCP_BROWSER_REGISTRY, `${pid}.json`), 'utf8')).browsers;
   } catch {
     return [];
   }
@@ -615,7 +615,7 @@ for (const [label, end] of [
     const { code } = await Promise.race([s.exited, new Promise((r) => setTimeout(() => r({ code: 'hung' }), 12_000))]);
     assert.equal(code, 0, `exited cleanly; stderr:\n${s.stderr().slice(-2000)}`);
     await assertAllGone(dirs);
-    assert.ok(!fs.existsSync(path.join(w.env.PLAYWRIGHT_MCP_BROWSER_REGISTRY, `${s.child.pid}.json`)), 'its registry file is gone');
+    assert.ok(!fs.existsSync(path.join(w.env.E2E_PROOF_MCP_BROWSER_REGISTRY, `${s.child.pid}.json`)), 'its registry file is gone');
   });
 }
 
@@ -681,7 +681,7 @@ setInterval(() => {}, 1 << 30);`,
 
 test('idle: both browsers close after the idle time and relaunch on the next call', { skip: E2E_SKIP, timeout: 90_000 }, async () => {
   const w = world();
-  const s = startServer(w, { PLAYWRIGHT_MCP_BROWSER_IDLE_MS: '1500' });
+  const s = startServer(w, { E2E_PROOF_MCP_BROWSER_IDLE_MS: '1500' });
   try {
     await s.init();
     const dirs = await launchBoth(s, w);
@@ -702,7 +702,7 @@ test('idle: both browsers close after the idle time and relaunch on the next cal
 
 test('idle: a held lease keeps the browser_* browser up; it closes once the lease is released', { skip: E2E_SKIP, timeout: 90_000 }, async () => {
   const w = world();
-  const s = startServer(w, { PLAYWRIGHT_MCP_BROWSER_IDLE_MS: '1500' });
+  const s = startServer(w, { E2E_PROOF_MCP_BROWSER_IDLE_MS: '1500' });
   try {
     await s.init();
     const { lease } = JSON.parse((await s.call('browser_lease_acquire', { holder: 'idle-test' })).text);
@@ -723,11 +723,11 @@ test('idle: a held lease keeps the browser_* browser up; it closes once the leas
 test('idle: a session_attach binding survives an idle close; the relaunch carries the same session', { skip: E2E_SKIP, timeout: 90_000 }, async () => {
   const w = world();
   fs.writeFileSync(
-    path.join(w.env.PLAYWRIGHT_MCP_SESSIONS, 'own.json'),
+    path.join(w.env.E2E_PROOF_MCP_SESSIONS, 'own.json'),
     JSON.stringify({ cookies: [{ name: 'sid', value: 'kept-across-idle', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }),
     { mode: 0o600 },
   );
-  const s = startServer(w, { PLAYWRIGHT_MCP_BROWSER_IDLE_MS: '1500' });
+  const s = startServer(w, { E2E_PROOF_MCP_BROWSER_IDLE_MS: '1500' });
   try {
     await s.init();
     const bound = await s.call('session_attach', { name: 'own' });
@@ -759,7 +759,7 @@ test('reaper: a server starting up kills the browser of a registry entry whose o
     const root = mine.sort((a, b) => b.start - a.start)[0];
     assert.ok(root, 'found the test\'s own Chrome');
     const dir = chromeRootDir(root);
-    const regDir = w.env.PLAYWRIGHT_MCP_BROWSER_REGISTRY;
+    const regDir = w.env.E2E_PROOF_MCP_BROWSER_REGISTRY;
     fs.mkdirSync(regDir, { recursive: true, mode: 0o700 });
     const stale = path.join(regDir, `${DEAD_PID}.json`);
     fs.writeFileSync(

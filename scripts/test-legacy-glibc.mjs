@@ -67,12 +67,12 @@ const NEWER = `${MAJOR}.${MINOR + 1}`;
 function makeCache({ loader = false, sysroot = false } = {}) {
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-glibc-'));
   if (loader) {
-    fs.mkdirSync(path.join(cache, 'playwright-mcp', 'glibc'), { recursive: true });
-    fs.writeFileSync(path.join(cache, 'playwright-mcp', 'glibc', path.basename(privateLoaderPath())), '');
+    fs.mkdirSync(path.join(cache, 'e2e-proof-mcp', 'glibc'), { recursive: true });
+    fs.writeFileSync(path.join(cache, 'e2e-proof-mcp', 'glibc', path.basename(privateLoaderPath())), '');
   }
   if (sysroot) {
-    fs.mkdirSync(path.join(cache, 'playwright-mcp', 'sysroot', 'usr', 'lib64'), { recursive: true });
-    fs.writeFileSync(path.join(cache, 'playwright-mcp', 'sysroot', 'fonts.conf'), '<fontconfig/>\n');
+    fs.mkdirSync(path.join(cache, 'e2e-proof-mcp', 'sysroot', 'usr', 'lib64'), { recursive: true });
+    fs.writeFileSync(path.join(cache, 'e2e-proof-mcp', 'sysroot', 'fonts.conf'), '<fontconfig/>\n');
   }
   return cache;
 }
@@ -203,7 +203,7 @@ test('glibcDir() and privateLoaderPath() honour XDG_CACHE_HOME, beside the sysro
   const cache = makeCache();
   try {
     withCache(cache, () => {
-      assert.equal(glibcDir(), path.join(cache, 'playwright-mcp', 'glibc'));
+      assert.equal(glibcDir(), path.join(cache, 'e2e-proof-mcp', 'glibc'));
       assert.equal(privateLoaderPath(), path.join(glibcDir(), path.basename(privateLoaderPath())));
       assert.equal(
         path.dirname(glibcDir()),

@@ -23,11 +23,11 @@
  *     (found in /proc: Playwright spawns Chrome detached, so it is a direct child
  *     of this process and its own process-group leader), its user-data-dir, kind,
  *     launch time and last use are written to one file per server,
- *     <cache>/playwright-mcp/browsers/<server pid>.json, with the client that owns
+ *     <cache>/e2e-proof-mcp/browsers/<server pid>.json (playwright-mcp's, in place, while it exists), with the client that owns
  *     the server (parent pid, CLAUDE_CODE_SESSION_ID, initialize's clientInfo).
  *     One writer per file, so there is no read-modify-write race to lose.
  *   - IDLE CLOSE. A browser whose kind allows it (web_fetch's shared profile, the
- *     browser_* browser) closes after PLAYWRIGHT_MCP_BROWSER_IDLE_MS (10 min) with
+ *     browser_* browser) closes after E2E_PROOF_MCP_BROWSER_IDLE_MS (10 min) with
  *     no use, and the next call relaunches it. Never while it is in use: a fetch
  *     holding a page, a browser_* call running, a lease held, a waiter queued.
  *     Call-scoped browsers (read profiles, movie, captures) close in their own
@@ -39,7 +39,7 @@
  *     client can leave (watchOwner).
  *   - REAPER. At start and every few minutes: browsers in another server's file
  *     whose owner is dead are killed and the file removed; an UNREGISTERED Chrome
- *     on a playwright-mcp profile is killed only when it has been orphaned
+ *     on an e2e-proof-mcp or playwright-mcp profile is killed only when it has been orphaned
  *     (its launcher is gone). See planReap for the rule.
  *
  * Linux, macOS and Windows: the process table comes from src/proctable.ts (/proc,
@@ -71,10 +71,12 @@ import {
   type Platform,
   type ProcInfo,
 } from './proctable.js';
+import { env } from './env.js';
+import { cacheBase, findState, stateRoots } from './state-path.js';
 
 export type { ProcInfo } from './proctable.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:lifetime]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:lifetime]', ...args);
 
 export type BrowserKind = 'web_fetch' | 'read-profile' | 'browser_*' | 'movie' | 'capture' | 'solve' | 'other';
 
@@ -155,20 +157,31 @@ const REAP_EVERY_MS = 5 * 60_000;
 export const CLOSE_GRACE_MS = 3_000;
 
 function envNumber(name: string, fallback: number): number {
-  const raw = Number(process.env[name]);
+  const raw = Number(env(name));
   return Number.isFinite(raw) && raw > 0 ? raw : fallback;
 }
 
-/** PLAYWRIGHT_MCP_BROWSER_IDLE_MS tunes it; read per call so a test can set it before starting. */
-export const idleMs = () => envNumber('PLAYWRIGHT_MCP_BROWSER_IDLE_MS', DEFAULT_IDLE_MS);
+/** E2E_PROOF_MCP_BROWSER_IDLE_MS tunes it; read per call so a test can set it before starting. */
+export const idleMs = () => envNumber('BROWSER_IDLE_MS', DEFAULT_IDLE_MS);
 /** Live browsers one server keeps before a new launch closes the least recently used idle one. */
-export const maxBrowsers = () => envNumber('PLAYWRIGHT_MCP_MAX_BROWSERS', DEFAULT_MAX_BROWSERS);
+export const maxBrowsers = () => envNumber('MAX_BROWSERS', DEFAULT_MAX_BROWSERS);
 
-const cacheRoot = () => process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache');
+const cacheRoot = cacheBase;
 
-/** Where every server's file lives. PLAYWRIGHT_MCP_BROWSER_REGISTRY overrides it (the tests use it). */
+/**
+ * Where this server's file lives. E2E_PROOF_MCP_BROWSER_REGISTRY overrides it (the
+ * tests use it). Else playwright-mcp's registry IN PLACE while it exists and there
+ * is no new one (src/state-path.ts findState), so on a machine running both
+ * packages every server writes to, and reaps from, the same registry as today.
+ */
 export function registryDir(): string {
-  return process.env.PLAYWRIGHT_MCP_BROWSER_REGISTRY ?? path.join(cacheRoot(), 'playwright-mcp', 'browsers');
+  return env('BROWSER_REGISTRY') ?? findState(cacheRoot(), 'browsers');
+}
+
+/** Every registry dir to READ: the override alone, else the new one and playwright-mcp's. */
+function registryDirs(): string[] {
+  const override = env('BROWSER_REGISTRY');
+  return override !== undefined ? [override] : stateRoots(cacheRoot(), 'browsers');
 }
 
 // ── the process table ──────────────────────────────────────────────────────
@@ -363,23 +376,24 @@ function removeOwnFile(): void {
 
 /** Every server file on this machine. A corrupt one is skipped, not fatal. */
 export function readRegistries(): { file: string; data: ServerFile }[] {
-  const dir = registryDir();
-  let names: string[];
-  try {
-    names = fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
   const out: { file: string; data: ServerFile }[] = [];
-  for (const name of names) {
-    if (!/^\d+\.json$/.test(name)) continue;
-    const file = path.join(dir, name);
+  for (const dir of registryDirs()) {
+    let names: string[];
     try {
-      const data = JSON.parse(fs.readFileSync(file, 'utf8')) as ServerFile;
-      if (data?.format === 1 && typeof data.server?.pid === 'number' && Array.isArray(data.browsers))
-        out.push({ file, data });
+      names = fs.readdirSync(dir);
     } catch {
-      /* mid-rename or corrupt: the next pass reads it */
+      continue;
+    }
+    for (const name of names) {
+      if (!/^\d+\.json$/.test(name)) continue;
+      const file = path.join(dir, name);
+      try {
+        const data = JSON.parse(fs.readFileSync(file, 'utf8')) as ServerFile;
+        if (data?.format === 1 && typeof data.server?.pid === 'number' && Array.isArray(data.browsers))
+          out.push({ file, data });
+      } catch {
+        /* mid-rename or corrupt: the next pass reads it */
+      }
     }
   }
   return out;
@@ -598,12 +612,14 @@ export function closeAllBrowsers(graceMs = CLOSE_GRACE_MS): Promise<void> {
 // ── the reaper ─────────────────────────────────────────────────────────────
 
 /**
- * The profiles only playwright-mcp launches Chrome on (and Playwright's generic
+ * The profiles only e2e-proof-mcp and playwright-mcp launch Chrome on (and Playwright's generic
  * temp profile, which an ephemeral launch here uses). Anchored, so the human's
  * login-profiles/<name>, their own Chrome and anything else never match.
  */
 export function profilePatterns(platform: Platform = PLATFORM): RegExp[] {
-  const cache = path.join(cacheRoot(), 'playwright-mcp');
+  // Both cache roots: a Chrome on playwright-mcp's profiles is as much ours as one on the new ones.
+  const [cache, oldCache] = stateRoots(cacheRoot());
+  const readProfiles = env('READ_PROFILES');
   let msp: string | undefined;
   try {
     const { registry } = createRequire(import.meta.url)('playwright-core/lib/coreBundle');
@@ -614,7 +630,8 @@ export function profilePatterns(platform: Platform = PLATFORM): RegExp[] {
   return buildPatterns(
     {
       cache,
-      readProfiles: process.env.PLAYWRIGHT_MCP_READ_PROFILES ?? path.join(cache, 'read-profiles'),
+      readProfiles: readProfiles ?? path.join(cache, 'read-profiles'),
+      also: [{ cache: oldCache, readProfiles: readProfiles ?? path.join(oldCache, 'read-profiles') }],
       msp,
       tmp: os.tmpdir(),
     },
@@ -624,14 +641,16 @@ export function profilePatterns(platform: Platform = PLATFORM): RegExp[] {
 
 /** The patterns from explicit roots, so a test can build another platform's set on this one. */
 export function buildPatterns(
-  roots: { cache: string; readProfiles: string; msp?: string; tmp: string },
+  roots: { cache: string; readProfiles: string; msp?: string; tmp: string; also?: { cache: string; readProfiles: string }[] },
   platform: Platform = PLATFORM,
 ): RegExp[] {
   const esc = (s: string) => normDir(s, platform).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const flags = platform === 'win32' ? 'i' : '';
   return [
-    new RegExp(`^${esc(roots.cache)}/profile(-\\d+)?$`, flags),
-    new RegExp(`^${esc(roots.readProfiles)}/[^/]+$`, flags),
+    ...[roots, ...(roots.also ?? [])].flatMap((r) => [
+      new RegExp(`^${esc(r.cache)}/profile(-\\d+)?$`, flags),
+      new RegExp(`^${esc(r.readProfiles)}/[^/]+$`, flags),
+    ]),
     ...(roots.msp ? [new RegExp(`^${esc(roots.msp)}/mcp-chrom(e|ium)-[0-9a-f]{7}(-\\d+)?$`, flags)] : []),
     new RegExp(`^${esc(roots.tmp)}/(playwright_chromiumdev_profile-[^/]+|pwmcp-(fetch|browser)-[^/]+)$`, flags),
   ];
@@ -693,13 +712,13 @@ export interface ReapPlan {
  *      on the recorded user-data-dir, and not marked unreapable (the user's real
  *      profile, driven in place by a capture). A live owner's browsers are never touched.
  *   2. An UNREGISTERED Chrome root is killed only when ALL of: it runs as this
- *      user; its user-data-dir is a playwright-mcp profile (profilePatterns); no
+ *      user; its user-data-dir is an e2e-proof-mcp or playwright-mcp profile (profilePatterns); no
  *      live server's file lists it; and it has been ORPHANED, i.e. its parent is
  *      init or a systemd subreaper, which is where Chrome lands when the process
  *      that launched it is gone (isOrphaned, per platform). A Chrome whose parent is alive is never killed,
  *      whatever that parent is: Playwright's temp profile is shared by every
  *      Playwright program, the user's own test runs included, so "the parent is
- *      not a playwright-mcp server" proves nothing about who needs it.
+ *      not an e2e-proof-mcp server" proves nothing about who needs it.
  */
 export function planReap(
   table: Map<number, ProcInfo>,
@@ -849,8 +868,8 @@ export interface StatusRow {
 }
 
 /**
- * Every browser on this machine a playwright-mcp server registered, plus Chromes
- * on playwright-mcp profiles that no file lists (a pre-0.10 server's, or an
+ * Every browser on this machine an e2e-proof-mcp or playwright-mcp server registered, plus Chromes
+ * on their profiles that no file lists (a pre-0.10 server's, or an
  * orphan the reaper will take). Read-only: it reaps nothing.
  */
 export async function browserStatus(now = Date.now()): Promise<StatusRow[]> {
@@ -899,9 +918,9 @@ export async function browserStatus(now = Date.now()): Promise<StatusRow[]> {
       profile: dir,
       rssBytes: treeRss(p.pid, table),
       note: orphaned
-        ? 'orphaned: the next reap pass of any playwright-mcp server closes it'
+        ? 'orphaned: the next reap pass of any e2e-proof-mcp or playwright-mcp server closes it'
         : `launched by pid ${p.ppid} (${parent?.comm ?? '?'}), which is still running; ` +
-          'an older playwright-mcp keeps it until that process exits',
+          'an older e2e-proof-mcp or playwright-mcp keeps it until that process exits',
     });
   }
   return rows;
@@ -913,7 +932,7 @@ const dur = (s?: number) =>
 
 /** The status as a plain table, for `node dist/index.js --browsers`. */
 export function formatStatus(rows: StatusRow[]): string {
-  if (!rows.length) return 'No playwright-mcp browsers are running.\n';
+  if (!rows.length) return 'No e2e-proof-mcp browsers are running.\n';
   const head = ['SERVER', 'CLIENT', 'KIND', 'PID', 'AGE', 'IDLE', 'RSS', 'PROFILE'];
   const body = rows.map((r) => [
     `${r.serverPid}${r.serverAlive ? '' : ' (dead)'}`,
@@ -961,7 +980,7 @@ function pidAlive(pid: number): boolean {
 /**
  * Call `onGone` once, the first time the client is gone: stdin ends or closes,
  * the stdio transport closes, SIGTERM/SIGINT/SIGHUP, or the parent process dies
- * (polled every PLAYWRIGHT_MCP_PARENT_POLL_MS, 30s by default, since a SIGKILLed
+ * (polled every E2E_PROOF_MCP_PARENT_POLL_MS, 30s by default, since a SIGKILLed
  * parent sends nothing). Returns the trigger, for a caller with one more way to
  * learn of it (the transport's onclose). `stdio: false` leaves stdin and the parent alone: a
  * server whose job is the HTTP port (Docker's CMD has no stdin at all, and its
@@ -983,7 +1002,7 @@ export function watchOwner(onGone: (why: string) => void, opts: { stdio: boolean
   if (parent <= 1) return fire; // already reparented, or pid 1 in a container: nothing to watch
   const poll = setInterval(() => {
     if (currentPpid() !== parent || !pidAlive(parent)) fire(`the client process (pid ${parent}) is gone`);
-  }, envNumber('PLAYWRIGHT_MCP_PARENT_POLL_MS', 30_000));
+  }, envNumber('PARENT_POLL_MS', 30_000));
   poll.unref();
   return fire;
 }

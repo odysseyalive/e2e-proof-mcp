@@ -45,7 +45,7 @@ import type {
   OAuthTokenRevocationRequest,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:auth]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:auth]', ...args);
 
 const GITHUB_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
 const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
@@ -309,7 +309,7 @@ class GitHubProxyOAuthProvider implements OAuthServerProvider {
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'playwright-mcp',
+        'User-Agent': 'e2e-proof-mcp',
       },
     });
     if (!resp.ok) throw new Error(`GitHub user fetch HTTP ${resp.status}`);
@@ -327,7 +327,7 @@ export function buildGitHubAuth(config: GitHubAuthConfig): RemoteAuth {
   const issuerUrl = new URL(config.publicUrl);
   const resourceServerUrl = new URL('/mcp', issuerUrl);
   const scopesSupported = ['mcp'];
-  const resourceName = 'playwright-mcp';
+  const resourceName = 'e2e-proof-mcp';
 
   // issuerUrl.href is the ONE source for the issuer identifier: createOAuthMetadata
   // publishes it as `issuer`, and the provider echoes the same string back as the

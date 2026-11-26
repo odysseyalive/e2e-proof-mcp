@@ -94,7 +94,7 @@ test('once refused, a further refusal is rethrown rather than retried forever', 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BWRAP = spawnSync('bwrap', ['--version']).status === 0;
 const REAL =
-  process.env.PLAYWRIGHT_MCP_TEST_SANDBOX_REFUSAL !== '1'
+  (process.env.E2E_PROOF_MCP_TEST_SANDBOX_REFUSAL ?? process.env.PLAYWRIGHT_MCP_TEST_SANDBOX_REFUSAL) !== '1'
     ? 'set PLAYWRIGHT_MCP_TEST_SANDBOX_REFUSAL=1 to launch a real browser (Chrome aborts on purpose: one crash record)'
     : !BWRAP
       ? 'needs bubblewrap (bwrap) to deny user namespaces'

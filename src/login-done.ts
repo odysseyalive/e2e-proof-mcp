@@ -60,7 +60,7 @@ body{font:16px/1.5 system-ui,sans-serif;max-width:34em;margin:4em auto;padding:0
 h1{font-size:1.3em}button{font:inherit;font-weight:600;padding:.7em 1.4em;border:0;border-radius:6px;background:#0a66c2;color:#fff;cursor:pointer}
 button:disabled{background:#888;cursor:default}#hint{color:#8a5a00;min-height:1.5em}.done{color:#0a7a2f;font-weight:600}
 </style></head><body>
-<h1>playwright-mcp: saving session &ldquo;${escape(name)}&rdquo;</h1>
+<h1>e2e-proof-mcp: saving session &ldquo;${escape(name)}&rdquo;</h1>
 <p>Finish signing in on the other tab, including any site it sends you to, two-factor codes and email links.
 Take as long as you need.</p>
 <p>When you are signed in and can see the site's own pages, press the button.</p>

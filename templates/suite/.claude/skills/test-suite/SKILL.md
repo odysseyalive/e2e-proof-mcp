@@ -1,18 +1,18 @@
 ---
 name: test-suite
-description: "E2E regression suite for __PROJECT_NAME__ (scaffolded by playwright-mcp suite_scaffold). Modes: run [spec|grep], author <what to cover>, audit [spec] (run e2e + fix test scripts only). Usage: /test-suite [mode] [args]"
+description: "E2E regression suite for __PROJECT_NAME__ (scaffolded by e2e-proof-mcp suite_scaffold). Modes: run [spec|grep], author <what to cover>, audit [spec] (run e2e + fix test scripts only). Usage: /test-suite [mode] [args]"
 ---
 
 # Test Suite — __PROJECT_NAME__
 
-Playwright e2e suite built on the playwright-mcp methodology pack: captured-session
+Playwright e2e suite built on the e2e-proof-mcp methodology pack: captured-session
 reuse (`__SESSION_NAME__`), an environment guard on every invocation, report-only
 error capture, and an ENFORCING page-integrity gate.
 
 This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 `.agents/skills/test-suite/` (Codex; Crush reads either). Any edit to one goes to both.
 
-<!-- origin: playwright-mcp suite_scaffold | modifiable: true -->
+<!-- origin: e2e-proof-mcp suite_scaffold | modifiable: true -->
 ## Modes
 
 | Mode | What it does |
@@ -27,7 +27,7 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
    backends, no DB rows inserted to fake a flow's outcome, no login bypass outside the
    captured-session mechanism.
 2. **One failure at a time.** Investigate each failure individually with evidence
-   (artifacts → report attachments → live page via playwright-mcp browser tools).
+   (artifacts → report attachments → live page via e2e-proof-mcp browser tools).
    Never bulk-skip, never bulk-fix.
 3. **Scripts-only audit boundary.** `audit` may edit specs, helpers, fixtures, and
    config — NEVER application code, and NEVER relax an assertion to make a product-bug
@@ -58,7 +58,7 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
   suite is built on (read before changing suite infrastructure)
 - [references/authoring-workflow.md](references/authoring-workflow.md) — before creating/updating any spec
 - [references/audit-workflow.md](references/audit-workflow.md) — before running an audit
-- playwright-mcp tools: `session_login` / `session_status` (session), `suite_audit`
+- e2e-proof-mcp tools: `session_login` / `session_status` (session), `suite_audit`
   (run + failure dossiers), `suite_methodology` (this playbook on demand),
   `browser_navigate` → `browser_snapshot` (live-page discovery)
 <!-- /origin -->

@@ -80,7 +80,7 @@ test('install.ps1 and install.sh append a byte-identical steering block', () => 
   const sh = shSteering(SH);
   // Not vacuous: both bodies are the real 10-line block, carrying its marker.
   assert.equal(sh.split('\n').length, 10, 'install.sh steering body is the 10-line block');
-  assert.match(sh, /playwright-mcp/, 'install.sh steering body carries its content');
+  assert.match(sh, /e2e-proof-mcp/, 'install.sh steering body carries its content');
   assert.equal(ps1, sh, 'the here-string in install.ps1 has drifted from the heredoc in install.sh');
 });
 

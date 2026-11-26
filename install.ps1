@@ -1,4 +1,4 @@
-﻿# install.ps1 — Windows installer for playwright-mcp (PowerShell 5.1+).
+﻿# install.ps1 — Windows installer for e2e-proof-mcp (PowerShell 5.1+).
 #
 # Builds the server, downloads Chromium, registers it at USER scope with Claude
 # Code, Codex and Crush, routes Claude's page fetching and browser work to it, and
@@ -8,18 +8,18 @@
 # The routing is two entries in ~\.claude\settings.json permissions.deny:
 # WebFetch and mcp__claude-in-chrome. They take the built-in fetcher and the
 # Chrome extension out of the way so Claude uses web_fetch and browser_*
-# instead. They never block a playwright-mcp tool, and native WebSearch stays.
+# instead. They never block a e2e-proof-mcp tool, and native WebSearch stays.
 #
 #   .\install.ps1            from a clone: build and register that checkout in place
-#   irm https://raw.githubusercontent.com/odysseyalive/playwright-mcp/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/odysseyalive/e2e-proof-mcp/main/install.ps1 | iex
 #                            one line, no clone: download into
-#                            $env:PLAYWRIGHT_MCP_HOME or %LOCALAPPDATA%\playwright-mcp,
+#                            $env:E2E_PROOF_MCP_HOME or %LOCALAPPDATA%\e2e-proof-mcp,
 #                            build in a staging folder beside it, then swap it in.
 #                            A failure before the swap leaves the existing install
 #                            as it was. The same line updates; what got installed
 #                            is recorded in .install.json there.
 #   .\install.ps1 -Force     let the one-line install replace a newer version with
-#                            an older one ($env:PLAYWRIGHT_MCP_FORCE='1' for irm | iex,
+#                            an older one ($env:E2E_PROOF_MCP_FORCE='1' for irm | iex,
 #                            which cannot take parameters)
 #   .\install.ps1 -Yes       accepted but no longer needed (back-compat no-op)
 #
@@ -46,8 +46,10 @@ $SelfDir = $PSScriptRoot
 & {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'  # 5.1's progress bar slows downloads many times over
-$RepoSlug = 'odysseyalive/playwright-mcp'
-$ForceDowngrade = $Force -or ($env:PLAYWRIGHT_MCP_FORCE -and @('0', 'no', 'false') -notcontains $env:PLAYWRIGHT_MCP_FORCE)
+$RepoSlug = 'odysseyalive/e2e-proof-mcp'
+# E2E_PROOF_MCP_FORCE wins when set; playwright-mcp's PLAYWRIGHT_MCP_FORCE is still honoured.
+$forceEnv = if ($null -ne $env:E2E_PROOF_MCP_FORCE) { $env:E2E_PROOF_MCP_FORCE } else { $env:PLAYWRIGHT_MCP_FORCE }
+$ForceDowngrade = $Force -or ($forceEnv -and @('0', 'no', 'false') -notcontains $forceEnv)
 
 # One line per leftover, on stderr, then carry on — the install.sh twin of this
 # is the `*) echo "ignoring unknown flag: $arg" >&2 ;;` arm. [Console]::Error is
@@ -63,7 +65,7 @@ function Warn ($m) { Write-Host "!   $m" -ForegroundColor Yellow }
 function Die  ($m) {
   Write-Host "ERR $m" -ForegroundColor Red
   Remove-Stage
-  if ($SelfDir) { exit 1 } else { throw "playwright-mcp install stopped: $m" }
+  if ($SelfDir) { exit 1 } else { throw "e2e-proof-mcp install stopped: $m" }
 }
 
 # ── 0. Clone or one-line install ──────────────────────────────────────────────
@@ -77,7 +79,7 @@ function Test-OwnCheckout ($dir) {
   if (-not (Test-Path -LiteralPath $pkg -PathType Leaf)) { return $false }
   if (-not (Test-Path -LiteralPath (Join-Path $dir 'src') -PathType Container)) { return $false }
   if (Test-Path -LiteralPath (Join-Path $dir '.install.json')) { return $false }
-  return [bool](Select-String -Quiet -LiteralPath $pkg -Pattern '"name": *"@francis/playwright-mcp"')
+  return [bool](Select-String -Quiet -LiteralPath $pkg -Pattern '"name": *"@francis/e2e-proof-mcp"')
 }
 
 # Is dotted version $a strictly OLDER than $b? X.Y.Z numerically, a missing or
@@ -126,10 +128,10 @@ if ($SelfDir -and (Test-OwnCheckout $SelfDir)) {
     $defaultDir = $SelfDir
   } else {
     $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
-    $defaultDir = Join-Path $localAppData 'playwright-mcp'
+    $defaultDir = Join-Path $localAppData 'e2e-proof-mcp'
   }
-  $InstallDir = if ($env:PLAYWRIGHT_MCP_HOME) { $env:PLAYWRIGHT_MCP_HOME } else { $defaultDir }
-  if (-not [System.IO.Path]::IsPathRooted($InstallDir)) { Die "PLAYWRIGHT_MCP_HOME must be an absolute path; got $InstallDir" }
+  $InstallDir = if ($env:E2E_PROOF_MCP_HOME) { $env:E2E_PROOF_MCP_HOME } else { $defaultDir }
+  if (-not [System.IO.Path]::IsPathRooted($InstallDir)) { Die "E2E_PROOF_MCP_HOME must be an absolute path; got $InstallDir" }
   $InstallDir = $InstallDir.TrimEnd('\', '/')
   $Stage = "$InstallDir.new"
   $Old = "$InstallDir.old"
@@ -191,7 +193,7 @@ function Test-InstallDirOurs ($dir) {
 
 if ($Mode -eq 'bootstrap') {
   if (-not (Test-InstallDirOurs $InstallDir)) {
-    Die "$InstallDir exists and was not made by this installer (no .install.json). Move it, or set `$env:PLAYWRIGHT_MCP_HOME to another folder, and re-run. To build a clone in place, run .\install.ps1 inside it."
+    Die "$InstallDir exists and was not made by this installer (no .install.json). Move it, or set `$env:E2E_PROOF_MCP_HOME to another folder, and re-run. To build a clone in place, run .\install.ps1 inside it."
   }
   New-Item -ItemType Directory -Force -Path (Split-Path $InstallDir) | Out-Null
   foreach ($p in @($Stage, "$Stage.zip", "$Stage.unpack", $Old)) {
@@ -202,11 +204,11 @@ if ($Mode -eq 'bootstrap') {
   $ref = if ($Commit) { $Commit } else { 'refs/heads/main' }
   $SourceUrl = "https://codeload.github.com/$RepoSlug/zip/$ref"
   $label = if ($Commit) { "main at $($Commit.Substring(0, 12))" } else { 'main' }
-  Say "Downloading playwright-mcp ($label) into $Stage…"
+  Say "Downloading e2e-proof-mcp ($label) into $Stage…"
   try {
     Invoke-WebRequest -UseBasicParsing -Uri $SourceUrl -OutFile "$Stage.zip"
     Expand-Archive -LiteralPath "$Stage.zip" -DestinationPath "$Stage.unpack" -Force
-    # The zip holds one top folder, playwright-mcp-main or playwright-mcp-<sha>.
+    # The zip holds one top folder, e2e-proof-mcp-main or e2e-proof-mcp-<sha>.
     $top = Get-ChildItem -LiteralPath "$Stage.unpack" -Directory | Select-Object -First 1
     if (-not $top) { throw 'the zip is empty' }
     Move-Item -LiteralPath $top.FullName -Destination $Stage
@@ -214,7 +216,7 @@ if ($Mode -eq 'bootstrap') {
   } catch {
     Die "Download or unpack failed ($($_.Exception.Message)): $SourceUrl. Nothing was changed."
   }
-  if (-not (Test-OwnCheckout $Stage)) { Die "The download does not look like playwright-mcp. Nothing was changed." }
+  if (-not (Test-OwnCheckout $Stage)) { Die "The download does not look like e2e-proof-mcp. Nothing was changed." }
 
   $IncomingVersion = Read-Version (Join-Path $Stage 'package.json')
   $InstalledVersion = ''
@@ -223,7 +225,7 @@ if ($Mode -eq 'bootstrap') {
     Say "fresh install: $(if ($IncomingVersion) { $IncomingVersion } else { 'unknown' })"
   } elseif ($IncomingVersion -and (Test-VersionOlder $IncomingVersion $InstalledVersion)) {
     if (-not $ForceDowngrade) {
-      Die "Refusing to downgrade: $InstallDir has $InstalledVersion and the download is $IncomingVersion. Nothing was changed. Re-run with -Force (or `$env:PLAYWRIGHT_MCP_FORCE='1') to install the older one anyway."
+      Die "Refusing to downgrade: $InstallDir has $InstalledVersion and the download is $IncomingVersion. Nothing was changed. Re-run with -Force (or `$env:E2E_PROOF_MCP_FORCE='1') to install the older one anyway."
     }
     Warn "installed: $InstalledVersion -> $IncomingVersion (downgrade, forced)"
   } elseif ($IncomingVersion -eq $InstalledVersion) {
@@ -288,23 +290,23 @@ if ($Mode -eq 'bootstrap') {
     if (Test-Path -LiteralPath $Old) { Warn "Could not delete the previous install at $Old; remove it once nothing is using it." }
   }
   $Here = $InstallDir
-  Say "Installed playwright-mcp $($record.version) at $Here (recorded in $(Join-Path $Here '.install.json'))"
+  Say "Installed e2e-proof-mcp $($record.version) at $Here (recorded in $(Join-Path $Here '.install.json'))"
 }
 
 # ── 4. Register at user scope (idempotent) ────────────────────────────────────
 $entry = Join-Path $Here "dist\index.js"
 if ($hasClaude) {
-  Say "Registering playwright-mcp at user scope with Claude Code…"
-  claude mcp remove --scope user playwright-mcp 2>$null
-  claude mcp add --scope user playwright-mcp -- node "$entry"
+  Say "Registering e2e-proof-mcp at user scope with Claude Code…"
+  claude mcp remove --scope user e2e-proof-mcp 2>$null
+  claude mcp add --scope user e2e-proof-mcp -- node "$entry"
   Say "Registered with Claude Code. Check with: claude mcp list"
 } else {
   Warn "Skipped Claude Code registration. Run manually once 'claude' is installed:"
-  Write-Host "    claude mcp add --scope user playwright-mcp -- node `"$entry`""
+  Write-Host "    claude mcp add --scope user e2e-proof-mcp -- node `"$entry`""
 }
 
 if ($hasCodex) {
-  Say "Registering playwright-mcp with Codex…"
+  Say "Registering e2e-proof-mcp with Codex…"
   $codexMerge = Join-Path $Here "scripts\merge-codex.mjs"
   $codexPreview = node "$codexMerge" node "$entry" --print
   if ($LASTEXITCODE -ne 0) {
@@ -322,14 +324,14 @@ if ($hasCodex) {
   }
 } else {
   Warn "Skipped Codex registration. Run manually once 'codex' is installed:"
-  Write-Host "    codex mcp add playwright-mcp -- node `"$entry`""
+  Write-Host "    codex mcp add e2e-proof-mcp -- node `"$entry`""
 }
 
 # Crush has no `mcp add` subcommand, so merge-crush.mjs edits its global config:
 # an existing crush.json entry is updated in place, otherwise a marked block is
 # written to crushrc. A re-run changes nothing unless the install path moved.
 if ($hasCrush) {
-  Say "Registering playwright-mcp with Crush…"
+  Say "Registering e2e-proof-mcp with Crush…"
   $mergeCrush = Join-Path $Here "scripts\merge-crush.mjs"
   $crushPreview = node $mergeCrush node "$entry" --print
   if ($LASTEXITCODE -ne 0) {
@@ -344,15 +346,15 @@ if ($hasCrush) {
   }
 } else {
   Warn "Skipped Crush registration. Once 'crush' is installed, add this line to ~\.config\crush\crushrc:"
-  Write-Host "    mcp add playwright-mcp --type stdio --command node --args '$entry' --timeout 300"
+  Write-Host "    mcp add e2e-proof-mcp --type stdio --command node --args '$entry' --timeout 300"
 }
 
-# ── 5. Route fetching + browser work to playwright-mcp ────────────────────────
+# ── 5. Route fetching + browser work to e2e-proof-mcp ────────────────────────
 # Always applied. Adds only WebFetch and mcp__claude-in-chrome to
 # permissions.deny (and drops a stale WebSearch deny from older installs);
 # every other setting is left as it is. A re-run finds both and changes nothing.
 $settings = Join-Path $env:USERPROFILE ".claude\settings.json"
-Say "Routing page fetches and browser work to playwright-mcp in $settings"
+Say "Routing page fetches and browser work to e2e-proof-mcp in $settings"
 New-Item -ItemType Directory -Force -Path (Split-Path $settings) | Out-Null
 if (-not (Test-Path $settings)) { '{}' | Set-Content -Encoding utf8 $settings }
 $preview = node (Join-Path $Here "scripts\merge-deny.mjs") "$settings" --print
@@ -365,8 +367,8 @@ if (-not $preview) {
   Write-Host "-------------------------------------------------------------------"
   node (Join-Path $Here "scripts\merge-deny.mjs") "$settings" --write
   Say "Done. Claude now fetches pages with web_fetch and drives browsers with"
-  Say "playwright-mcp's browser_* tools instead of built-in WebFetch and the"
-  Say "Chrome extension. No playwright-mcp tool is blocked; WebSearch stays on."
+  Say "e2e-proof-mcp's browser_* tools instead of built-in WebFetch and the"
+  Say "Chrome extension. No e2e-proof-mcp tool is blocked; WebSearch stays on."
 }
 
 # ── 6. Steering directive ─────────────────────────────────────────────────────
@@ -375,21 +377,21 @@ if (-not $preview) {
 # a re-run finds it and appends nothing.
 $userClaudeMd = Join-Path $env:USERPROFILE ".claude\CLAUDE.md"
 function Add-Steering {
-  $hasMark = (Test-Path $userClaudeMd) -and (Select-String -Quiet -Path $userClaudeMd -Pattern "playwright-mcp steering")
+  $hasMark = (Test-Path $userClaudeMd) -and (Select-String -Quiet -Path $userClaudeMd -Pattern "e2e-proof-mcp steering")
   if ($hasMark) {
     Say "Steering directive already present in $userClaudeMd"
   } else {
     New-Item -ItemType Directory -Force -Path (Split-Path $userClaudeMd) | Out-Null
-    Say "Adding the playwright-mcp steering directive to $userClaudeMd"
+    Say "Adding the e2e-proof-mcp steering directive to $userClaudeMd"
     $steer = @'
 
-<!-- playwright-mcp steering -->
-Use playwright-mcp for browser work: reviewing and debugging local dev servers
+<!-- e2e-proof-mcp steering -->
+Use e2e-proof-mcp for browser work: reviewing and debugging local dev servers
 (localhost/127.0.0.1) and live sites, screenshots, and fetching/rendering pages.
 For web SEARCH, use the native WebSearch tool for discovery, then verify and cite
-the top results with playwright-mcp's web_fetch — or just run the /web-search
+the top results with e2e-proof-mcp's web_fetch — or just run the /web-search
 skill, which does that discover→verify pass for you. Use web_fetch instead of the
-built-in WebFetch, and playwright-mcp's browser_* tools instead of the
+built-in WebFetch, and e2e-proof-mcp's browser_* tools instead of the
 claude-in-chrome extension. Do NOT scrape search engines. Clean up temporary
 screenshots and files at the end of every debug session.
 '@
@@ -403,7 +405,7 @@ screenshots and files at the end of every debug session.
 }
 Add-Steering
 
-Say "Done. playwright-mcp $(Read-Version (Join-Path $Here 'package.json')) is installed at $Here."
-Say "Restart Claude Code, then run /mcp in any project to see mcp__playwright-mcp__* tools."
+Say "Done. e2e-proof-mcp $(Read-Version (Join-Path $Here 'package.json')) is installed at $Here."
+Say "Restart Claude Code, then run /mcp in any project to see mcp__e2e-proof-mcp__* tools."
 Say "Restart Codex to load the same tools; /mcp shows the connection."
 }

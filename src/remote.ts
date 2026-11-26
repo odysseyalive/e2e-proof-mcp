@@ -1,6 +1,6 @@
 /**
  * Remote (claude.ai) transport — a gated Streamable-HTTP host for the outward MCP
- * server. Comes up ONLY when PLAYWRIGHT_MCP_PUBLIC_URL is set (see src/index.ts);
+ * server. Comes up ONLY when E2E_PROOF_MCP_PUBLIC_URL is set (see src/index.ts);
  * absent => the process stays stdio-only. Hosted on express so the /mcp endpoint
  * shares an app with the OAuth router (src/auth.ts, Stage 3) and uses the SDK's
  * standard initialize-request session pattern.
@@ -21,8 +21,9 @@ import express, { type Request, type Response, type RequestHandler, type Router 
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { env } from './env.js';
 
-const log = (...args: unknown[]) => console.error('[playwright-mcp:remote]', ...args);
+const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:remote]', ...args);
 
 export interface RemoteServerOptions {
   /** Factory producing a fresh remote-scoped outward Server per MCP session. */
@@ -99,10 +100,10 @@ export function startRemoteServer(opts: RemoteServerOptions): RemoteHandle {
 
   // Bind 127.0.0.1 by default (bare-metal: nginx shares the host loopback). In a
   // container the public reverse proxy is a *separate* container that reaches this
-  // one by name over the docker network, so set PLAYWRIGHT_MCP_BIND=0.0.0.0 there.
+  // one by name over the docker network, so set E2E_PROOF_MCP_BIND=0.0.0.0 there.
   // The container boundary + the OAuth gate + nginx are the access controls; the
   // process is never published to a host port directly.
-  const bindHost = process.env.PLAYWRIGHT_MCP_BIND || '127.0.0.1';
+  const bindHost = env('BIND') || '127.0.0.1';
   const httpServer: http.Server = app.listen(port, bindHost, () => {
     log(`ready on http://${bindHost}:${port}/mcp (public: ${publicUrl}, auth: ${requireAuth ? 'on' : 'OFF'})`);
   });

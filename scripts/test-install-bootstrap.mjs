@@ -73,7 +73,7 @@ function scratch(t) {
 }
 
 /** A directory that looks like a checkout: package.json with `name`, plus src/. */
-function fakeCheckout(dir, name = '@francis/playwright-mcp', { installRecord = false } = {}) {
+function fakeCheckout(dir, name = '@francis/e2e-proof-mcp', { installRecord = false } = {}) {
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, version: '0.4.0' }, null, 2) + '\n');
   if (installRecord) fs.writeFileSync(path.join(dir, '.install.json'), '{}\n');
@@ -155,16 +155,16 @@ test('bash -c (the one-liner) is bootstrap even when cwd is a checkout', (t) => 
   // there is nothing to resolve, so it must still not build here.
   const r = bash(modeHarness, { cwd: REPO, env: { HOME: home } });
   assert.equal(r.code, 0, r.err);
-  assert.equal(r.out, `bootstrap||${home}/.local/share/playwright-mcp`);
+  assert.equal(r.out, `bootstrap||${home}/.local/share/e2e-proof-mcp`);
 });
 
 test('the install dir follows XDG_DATA_HOME, then PLAYWRIGHT_MCP_HOME', (t) => {
   const home = scratch(t);
   assert.equal(bash(modeHarness, { env: { HOME: home, XDG_DATA_HOME: `${home}/data` } }).out,
-    `bootstrap||${home}/data/playwright-mcp`);
-  assert.equal(bash(modeHarness, { env: { HOME: home, PLAYWRIGHT_MCP_HOME: `${home}/pw/` } }).out,
+    `bootstrap||${home}/data/e2e-proof-mcp`);
+  assert.equal(bash(modeHarness, { env: { HOME: home, E2E_PROOF_MCP_HOME: `${home}/pw/` } }).out,
     `bootstrap||${home}/pw`, 'a trailing slash is dropped so .new/.old land beside it');
-  const rel = bash(modeHarness, { env: { HOME: home, PLAYWRIGHT_MCP_HOME: 'relative/dir' } });
+  const rel = bash(modeHarness, { env: { HOME: home, E2E_PROOF_MCP_HOME: 'relative/dir' } });
   assert.equal(rel.code, 1);
   assert.match(rel.err, /must be an absolute path/);
 });
@@ -187,13 +187,13 @@ test('install.sh saved on its own, or inside another project, is bootstrap', (t)
   const root = scratch(t);
   const downloads = path.join(root, 'Downloads');
   fs.mkdirSync(downloads);
-  assert.equal(runAsFile(downloads, { HOME: root }).out, `bootstrap||${root}/.local/share/playwright-mcp`);
+  assert.equal(runAsFile(downloads, { HOME: root }).out, `bootstrap||${root}/.local/share/e2e-proof-mcp`);
   const other = fakeCheckout(path.join(root, 'other'), 'some-app');
-  assert.equal(runAsFile(other, { HOME: root }).out, `bootstrap||${root}/.local/share/playwright-mcp`);
+  assert.equal(runAsFile(other, { HOME: root }).out, `bootstrap||${root}/.local/share/e2e-proof-mcp`);
 });
 
 test('install.sh re-run from inside an install it made updates that install', (t) => {
   const root = scratch(t);
-  const inst = fakeCheckout(path.join(root, 'elsewhere', 'playwright-mcp'), undefined, { installRecord: true });
+  const inst = fakeCheckout(path.join(root, 'elsewhere', 'e2e-proof-mcp'), undefined, { installRecord: true });
   assert.equal(runAsFile(inst, { HOME: root }).out, `bootstrap||${inst}`);
 });

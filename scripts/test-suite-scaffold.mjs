@@ -82,10 +82,10 @@ test('suite config path precedence stays in lockstep with src/secrets.ts', () =>
     suiteScaffold({ out });
     const config = fs.readFileSync(path.join(out, 'playwright.config.ts'), 'utf8');
     const secrets = fs.readFileSync(path.join(REPO, 'src', 'secrets.ts'), 'utf8');
-    for (const tok of ['PLAYWRIGHT_MCP_SESSIONS', 'XDG_CONFIG_HOME', 'APPDATA', 'STORAGE_STATE']) {
+    for (const tok of ['E2E_PROOF_MCP_SESSIONS', 'E2E_PROOF_MCP_SESSIONS', 'XDG_CONFIG_HOME', 'APPDATA', 'STORAGE_STATE']) {
       assert.ok(config.includes(tok), `suite config missing ${tok}`);
     }
-    for (const tok of ['PLAYWRIGHT_MCP_SESSIONS', 'XDG_CONFIG_HOME', 'APPDATA']) {
+    for (const tok of ['E2E_PROOF_MCP_SESSIONS', 'E2E_PROOF_MCP_SESSIONS', 'XDG_CONFIG_HOME', 'APPDATA']) {
       assert.ok(secrets.includes(tok), `precedence drift on ${tok}`);
     }
     assert.ok(!/\/home\/|\/Users\//.test(config), 'suite config hard-codes a home path');

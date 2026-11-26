@@ -1,11 +1,11 @@
 /**
- * browsers.ts — browser_status: which browsers playwright-mcp has open on this
+ * browsers.ts — browser_status: which browsers e2e-proof-mcp has open on this
  * machine, who owns each one, and how long it has sat idle.
  *
  * The 2026-11-24 incident (src/lifetime.ts) was found by another agent reading
  * `ps`: four headless Chromes, 4.4 GB, no way to tell from inside a session
  * which server or client they belonged to. This is that view, from the registry
- * every server keeps, plus the Chromes on playwright-mcp profiles that no file
+ * every server keeps, plus the Chromes on e2e-proof-mcp (or playwright-mcp) profiles that no file
  * lists (an older server's, or an orphan). `node dist/index.js --browsers` prints
  * the same thing for the human, with no client.
  *
@@ -27,7 +27,7 @@ import { pendingWalls } from './web-fetch.js';
 const definition: Tool = {
   name: 'browser_status',
   description:
-    'List the browsers playwright-mcp servers on this machine have open: owner server and client ' +
+    'List the browsers e2e-proof-mcp (and playwright-mcp) servers on this machine have open: owner server and client ' +
     '(pid, session), kind, profile, age, idle time and memory. Read-only. A browser closes on its own ' +
     `after ${Math.round(idleMs() / 60_000)} min unused and when its server exits; the next call relaunches it. ` +
     'pendingWalls lists bot-wall windows web_fetch opened that wait on the human (host, opened at, cleared, ' +
@@ -55,7 +55,7 @@ async function handler(): Promise<CallToolResult> {
             renderLane,
             note: rows.length
               ? 'serverAlive:false marks an owner that is gone; its browsers are reaped on the next pass.'
-              : 'no playwright-mcp browser is running',
+              : 'no e2e-proof-mcp browser is running',
           },
           null,
           1,

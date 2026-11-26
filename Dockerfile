@@ -1,8 +1,8 @@
-# playwright-mcp remote connector image (claude.ai custom connector).
+# e2e-proof-mcp remote connector image (claude.ai custom connector).
 #
 # Built for jstack's Docker model: the public jstack_nginx container proxies to
 # THIS container by name over the jstack_default network. The app therefore binds
-# 0.0.0.0 *inside the container* (PLAYWRIGHT_MCP_BIND, set in compose) — the port
+# 0.0.0.0 *inside the container* (E2E_PROOF_MCP_BIND, or the old PLAYWRIGHT_MCP_BIND that compose sets) — the port
 # is NOT published to any host interface, so the container network + nginx + the
 # GitHub-OAuth gate are the access controls.
 #
@@ -45,6 +45,6 @@ USER pwmcp
 
 ENV NODE_ENV=production
 
-# The remote Streamable-HTTP transport turns on when PLAYWRIGHT_MCP_PUBLIC_URL is
+# The remote Streamable-HTTP transport turns on when E2E_PROOF_MCP_PUBLIC_URL (or the old PLAYWRIGHT_MCP_PUBLIC_URL) is
 # set (done in compose). Without the GITHUB_* trio the server fails closed.
 CMD ["node", "dist/index.js"]

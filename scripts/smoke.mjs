@@ -51,7 +51,7 @@ for (const t of tools) console.log(`  - ${t.name}`);
 console.log('\nnavigating to a data: URL...');
 const result = await client.callTool({
   name: 'browser_navigate',
-  arguments: { url: 'data:text/html,<title>smoke-ok</title><h1>playwright-mcp smoke test</h1>' },
+  arguments: { url: 'data:text/html,<title>smoke-ok</title><h1>e2e-proof-mcp smoke test</h1>' },
 });
 const text = result.content?.find((c) => c.type === 'text')?.text ?? '';
 console.log(text.includes('smoke-ok') ? '\nPASS: navigation + snapshot working' : `\nFAIL: unexpected result:\n${text}`);
