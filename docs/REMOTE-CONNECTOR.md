@@ -1,7 +1,7 @@
 # Remote connector (claude.ai) — deployment runbook
 
 This server is normally **stdio-only** (Claude Code, local). Setting one env var —
-`PLAYWRIGHT_MCP_PUBLIC_URL` — additionally stands up a **remote Streamable-HTTP
+`E2E_PROOF_MCP_PUBLIC_URL` — additionally stands up a **remote Streamable-HTTP
 transport** so **claude.ai** can use it as a custom connector. The local stdio
 surface is unchanged whether or not the remote transport runs.
 
@@ -95,7 +95,7 @@ GitHub → **Settings → Developer settings → OAuth Apps → New OAuth App**:
 
 | Field | Value |
 |---|---|
-| Application name | anything, e.g. `playwright-mcp connector` |
+| Application name | anything, e.g. `e2e-proof-mcp connector` |
 | Homepage URL | `https://mcp.example.com` |
 | **Authorization callback URL** | `https://mcp.example.com/oauth/github/callback` |
 
@@ -112,21 +112,21 @@ Generate a client secret. You now have `GITHUB_CLIENT_ID` + `GITHUB_CLIENT_SECRE
 Put the remote config in a root-owned, mode-600 env file — **not** in the unit
 file, and **not** in `secrets.env` (which this host must not have):
 
-`/etc/playwright-mcp/remote.env` (`chmod 600`, `chown root:pwmcp`):
+`/etc/e2e-proof-mcp/remote.env` (`chmod 600`, `chown root:pwmcp`):
 
 ```sh
-PLAYWRIGHT_MCP_PUBLIC_URL=https://mcp.example.com
-PLAYWRIGHT_MCP_PORT=8765
+E2E_PROOF_MCP_PUBLIC_URL=https://mcp.example.com
+E2E_PROOF_MCP_PORT=8765
 GITHUB_CLIENT_ID=Iv1.xxxxxxxxxxxx
 GITHUB_CLIENT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 GITHUB_ALLOWED_LOGIN=your-github-login
 ```
 
 If the `GITHUB_*` trio is absent (and you have not set
-`PLAYWRIGHT_MCP_ALLOW_NOAUTH=1`), the server **refuses to start the remote
+`E2E_PROOF_MCP_ALLOW_NOAUTH=1`), the server **refuses to start the remote
 transport** — it fails closed rather than exposing an unauthenticated browser.
 
-`PLAYWRIGHT_MCP_ALLOW_NOAUTH=1` exists for **localhost dev only**. Never set it on
+`E2E_PROOF_MCP_ALLOW_NOAUTH=1` exists for **localhost dev only**. Never set it on
 a public host.
 
 ---
@@ -134,23 +134,23 @@ a public host.
 ## 3. systemd service (dedicated, unprivileged, secrets-free)
 
 ```sh
-useradd --system --home /opt/playwright-mcp --shell /usr/sbin/nologin pwmcp
+useradd --system --home /opt/e2e-proof-mcp --shell /usr/sbin/nologin pwmcp
 ```
 
-`/etc/systemd/system/playwright-mcp-remote.service`:
+`/etc/systemd/system/e2e-proof-mcp-remote.service`:
 
 ```ini
 [Unit]
-Description=playwright-mcp remote connector (claude.ai)
+Description=e2e-proof-mcp remote connector (claude.ai)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=pwmcp
-WorkingDirectory=/opt/playwright-mcp
-EnvironmentFile=/etc/playwright-mcp/remote.env
-ExecStart=/usr/bin/node /opt/playwright-mcp/dist/index.js
+WorkingDirectory=/opt/e2e-proof-mcp
+EnvironmentFile=/etc/e2e-proof-mcp/remote.env
+ExecStart=/usr/bin/node /opt/e2e-proof-mcp/dist/index.js
 Restart=on-failure
 RestartSec=2
 
@@ -159,9 +159,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/opt/playwright-mcp
+ReadWritePaths=/opt/e2e-proof-mcp
 # Chromium needs a cache dir; keep it under the service home (XDG_CACHE_HOME).
-Environment=XDG_CACHE_HOME=/opt/playwright-mcp/.cache
+Environment=XDG_CACHE_HOME=/opt/e2e-proof-mcp/.cache
 
 [Install]
 WantedBy=multi-user.target
@@ -172,13 +172,13 @@ systemctl daemon-reload
 ```
 
 ```sh
-systemctl enable --now playwright-mcp-remote
+systemctl enable --now e2e-proof-mcp-remote
 ```
 
 Confirm the service is up. Look for "remote ... ready ... auth: on" in the output.
 
 ```sh
-journalctl -u playwright-mcp-remote -f
+journalctl -u e2e-proof-mcp-remote -f
 ```
 
 The service binds **127.0.0.1:8765 only** — it is never directly reachable from
@@ -330,7 +330,7 @@ while still allowing it to fetch public sites and reach GitHub over TLS.
 Confirm the service shows `auth: on` and `ready`.
 
 ```sh
-journalctl -u playwright-mcp-remote
+journalctl -u e2e-proof-mcp-remote
 ```
 
 From an allowlisted IP, confirm the response includes `issuer` set to your public URL and `authorization_response_iss_parameter_supported: true` (the RFC 9207 flag from MCP spec 2026-07-28). If that field is missing, an old build is running.
