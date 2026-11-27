@@ -59,14 +59,16 @@ text alone — unrelated bugs can share one banner. Full workflow: suite_methodo
 const scaffoldDefinition: Tool = {
   name: 'suite_scaffold',
   description:
-    'Scaffold a full e2e TEST SUITE + methodology pack into a project: Playwright config ' +
-    '(captured-session reuse, setup guard), environment guard (project-defined test-mode ' +
-    'commands in e2e-suite.config.json), enforcing page-integrity gate, report-only error ' +
-    'capture, session-isolation rules, AND a project-local test-suite skill that teaches an ' +
-    'AI to run/author/audit the suite, written to both .claude/skills/ (Claude Code) and ' +
-    '.agents/skills/ (Codex; Crush reads either). Use when a project needs an e2e ' +
-    'suite built (superset of session_scaffold_tests); adds test:e2e (through the machine-wide e2e slot) and ' +
-    'test:e2e:direct npm scripts when absent. Writes only templates — no session ' +
+    'Scaffold a full e2e TEST SUITE + methodology pack into a project. The driver parameter ' +
+    'chooses what the suite drives: "browser" (the default) writes a Playwright config ' +
+    '(captured-session reuse, setup guard), enforcing page-integrity gate, report-only error ' +
+    'capture, session-isolation rules, and test:e2e / test:e2e:direct npm scripts; ' +
+    '"terminal" and "cli" write only the driver-neutral test-suite skill, the methodology ' +
+    'and audit references, and e2e-suite.config.json (their runner comes in a later release). ' +
+    'Every driver writes an environment guard (project-defined test-mode commands in ' +
+    'e2e-suite.config.json) and a project-local test-suite skill that teaches an AI to ' +
+    'run/author/audit the suite, written to both .claude/skills/ (Claude Code) and ' +
+    '.agents/skills/ (Codex; Crush reads either). Writes only templates — no session ' +
     'data, no credentials; all project specifics stay in the target repo.',
   inputSchema: {
     type: 'object',
@@ -175,7 +177,7 @@ const auditDefinition: Tool = {
     properties: {
       cwd: {
         type: 'string',
-        description: 'Project root containing the Playwright config (required).',
+        description: 'Project root (required). Run mode needs a playwright.config.* here; reportPath mode uses it only to resolve the path.',
       },
       reportPath: {
         type: 'string',
