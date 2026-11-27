@@ -1,0 +1,374 @@
+// The shell library a terminal or cli check script calls (templates/suite/.claude/skills/
+// test-suite/lib/goldens.sh, with mask.py and box.py), Stage 4 of plan/e2e-proof-mcp.md: check,
+// mask, box, shot, settle and twins, lifted from tmux-revive's test/panel-golden.sh. Every bash
+// run here gets an environment built from nothing, runs inside the sandbox (sandbox.sh), and
+// starts tmux servers only on sockets inside that sandbox's root. The clock is the sandbox's
+// MY_APP_NOW, so what a pane shows is the same on every run.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { suiteAuditTool } from '../dist/tools/suite.js';
+
+// suite_audit takes the machine-wide e2e slot: a slot directory of its own, as test-suite-audit does.
+const slotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-shell-lib-slot-'));
+process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR = slotDir;
+process.on('exit', () => fs.rmSync(slotDir, { recursive: true, force: true }));
+
+const SUITE = fileURLToPath(new URL('../templates/suite/', import.meta.url));
+const LIB_DIR = path.join('.claude', 'skills', 'test-suite', 'lib');
+const LIB_FILES = ['sandbox.sh', 'goldens.sh', 'mask.py', 'box.py', 'cli-goldens.sh'];
+const TEMPLATE = JSON.parse(fs.readFileSync(path.join(SUITE, 'e2e-suite.config.json'), 'utf8'));
+// node (the lib reads its config with it) and the system's own programs, nothing else.
+const PATH = `${path.dirname(process.execPath)}:/usr/bin:/bin`;
+const has = (cmd, ...args) => spawnSync(cmd, args, { env: { PATH } }).status === 0;
+const hasTmux = has('tmux', '-V');
+const hasPython = has('python3', '-c', 'pass');
+const needs = { skip: !hasPython && 'python3 is not installed' };
+const needsTmux = { skip: (!hasTmux && 'tmux is not installed') || needs.skip };
+const NOW = String(TEMPLATE.sandbox.now);
+
+// What the panes run: the clock and the pid on the first row (the pid differs every run, so a
+// mask takes it out), then a count that j and k move by STEP (1 unless set).
+const APP = `step=\${STEP:-1} n=0
+draw() { printf '\\033[H\\033[2J\\033[1mAPP\\033[0m now %s pid %s\\ncount %s\\n' "$MY_APP_NOW" "$$" "$n"; }
+draw
+while IFS= read -rsn1 k; do case $k in j) n=$((n + step)) ;; k) n=$((n - step)) ;; esac; draw; done
+`;
+const PID_MASK = { regex: 'pid [0-9]+', replace: 'pid <pid>' };
+
+/**
+ * A scratch project laid out as a scaffold writes one: the config at its root and the lib four
+ * folders down. run(script, env) runs `. sandbox.sh; . goldens.sh; sandbox; <script>` in bash
+ * under an explicit environment; env.KEEP=1 keeps the sandbox root to look at afterwards.
+ */
+function setup(t, { masks = [PID_MASK], config } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-shell-lib-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const proj = path.join(dir, 'proj');
+  const tmp = path.join(dir, 'tmp');
+  const realHome = path.join(dir, 'real-home');
+  for (const d of [proj, tmp, realHome, path.join(proj, LIB_DIR)]) fs.mkdirSync(d, { recursive: true });
+  const cfg = config ?? { ...TEMPLATE, project: 'my-app', masks };
+  fs.writeFileSync(path.join(proj, 'e2e-suite.config.json'), JSON.stringify(cfg, null, 2));
+  for (const f of LIB_FILES) fs.copyFileSync(path.join(SUITE, LIB_DIR, f), path.join(proj, LIB_DIR, f));
+  fs.writeFileSync(path.join(proj, 'app.sh'), APP);
+  // encoding 'buffer' hands back stdout as bytes, for what must survive byte for byte.
+  const run = (script, env = {}, { input, encoding = 'utf8' } = {}) =>
+    spawnSync(
+      'bash',
+      ['--norc', '--noprofile', '-c', `set -uo pipefail; L=${LIB_DIR}; . "$L/sandbox.sh"; . "$L/goldens.sh"; sandbox; ${script}`],
+      {
+        cwd: proj,
+        encoding,
+        input,
+        timeout: 90_000,
+        env: { PATH, HOME: realHome, TMPDIR: tmp, LC_ALL: 'C.UTF-8', ...env },
+      },
+    );
+  const roots = () => fs.readdirSync(tmp).filter((n) => n.startsWith('e2e-sandbox.')).map((n) => path.join(tmp, n));
+  return { dir, proj, tmp, run, roots };
+}
+
+const ok = (r) => assert.equal(r.status, 0, `exit ${r.status}\n--- stdout\n${r.stdout}\n--- stderr\n${r.stderr}`);
+/** A tmux server answers on SOCKET. */
+const alive = (sock) => spawnSync('tmux', ['-S', sock, 'ls'], { env: { PATH } }).status === 0;
+
+/** suite_audit on a check log, written to a throwaway file. */
+async function auditLog(t, body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-shell-lib-rep-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'check.log'), body);
+  const res = await suiteAuditTool.handler({ cwd: dir, reportPath: 'check.log' });
+  return { isError: Boolean(res.isError), text: res.content[0].text };
+}
+
+test('the template config carries an empty masks list and a _doc entry for it', () => {
+  assert.deepEqual(TEMPLATE.masks, []);
+  assert.equal(typeof TEMPLATE._doc.masks, 'string');
+  assert.match(TEMPLATE._doc.masks, /Python re/);
+  for (const f of LIB_FILES) assert.ok(fs.existsSync(path.join(SUITE, LIB_DIR, f)), f);
+});
+
+// ── check and check_footer ───────────────────────────────────────────────────
+
+test('check tallies pass and FAIL, and check_footer prints the footer suite_audit parses', async (t) => {
+  const { run } = setup(t);
+  const failing = run(
+    `check "one passes" true; check "two fails" '[[ a == b ]]'; check "three's quote" 'echo said; true'
+     check_footer; echo "status=$?"`,
+  );
+  ok(failing);
+  const lines = failing.stdout.split('\n');
+  assert.deepEqual(lines.slice(0, 4), [
+    '  \x1b[32mpass\x1b[0m one passes',
+    '  \x1b[31mFAIL\x1b[0m two fails',
+    'said',
+    "  \x1b[32mpass\x1b[0m three's quote",
+  ]);
+  assert.deepEqual(lines.slice(4), ['', '2 passed, 1 failed', 'status=1', '']);
+
+  const audited = await auditLog(t, failing.stdout.replace(/status=1\n$/, ''));
+  assert.equal(audited.isError, false, audited.text);
+  assert.ok(!audited.text.includes('AUDIT CLEAN'), 'a FAIL is never clean');
+  assert.match(audited.text, /check log: 2 passed, 1 failed \(its own footer\)/);
+  assert.match(audited.text, /--- FAILURE 1\/1 ---/);
+  assert.match(audited.text, /FAIL two fails/);
+
+  const passing = run('check "one" true; check "two" "[[ 1 == 1 ]]"; check_footer');
+  ok(passing);
+  assert.match(passing.stdout, /\n2 passed, 0 failed\n$/);
+  const clean = await auditLog(t, passing.stdout);
+  assert.equal(clean.isError, false, clean.text);
+  assert.match(clean.text, /Format: check\(\) log/);
+  assert.match(clean.text, /AUDIT CLEAN: 2\/2 tests passing/);
+});
+
+test('a failure counted outside check is in the footer, and the status is not 0', (t) => {
+  const { run } = setup(t);
+  const r = run('check "one" true; ((fail++)); check_footer');
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stdout, /\n1 passed, 1 failed\n$/);
+});
+
+// ── mask ─────────────────────────────────────────────────────────────────────
+
+test('mask applies the config masks: a dynamic token is masked, a normal token is not', needs, (t) => {
+  const { run } = setup(t, { masks: [PID_MASK, { regex: '(took )[0-9.]+ms', replace: '\\1<ms>' }] });
+  const bytes = (...parts) => Buffer.concat(parts.map((p) => (typeof p === 'string' ? Buffer.from(p) : Buffer.from(p))));
+  // 0xe9 is not UTF-8: it goes through as it came. Each line is printed with its newline, so the
+  // capture's last newline gives one empty line more, as tmux-revive's mask.py does.
+  const input = bytes('pid 4242 ready\ntook 12.5ms\nversion 1.2.3, pid-free\ncaf', [0xe9], '\n');
+  const r = run('mask', {}, { input, encoding: 'buffer' });
+  assert.equal(r.status, 0, r.stderr.toString());
+  assert.ok(r.stdout.equals(bytes('pid <pid> ready\ntook <ms>\nversion 1.2.3, pid-free\ncaf', [0xe9], '\n\n')), JSON.stringify(r.stdout.toString('latin1')));
+});
+
+test('mask fails closed: a masks section that does not read, or a bad pattern, stops it with the reason', needs, (t) => {
+  const notList = setup(t, { masks: 'pid [0-9]+' }).run('mask', {}, { input: 'pid 1\n' });
+  assert.notEqual(notList.status, 0);
+  assert.equal(notList.stdout, '');
+  assert.match(notList.stderr, /masks must be a list/);
+  const badEntry = setup(t, { masks: [{ regex: 'x' }] }).run('mask', {}, { input: 'x\n' });
+  assert.notEqual(badEntry.status, 0);
+  assert.match(badEntry.stderr, /masks\[0\] needs "regex"/);
+  const badPattern = setup(t, { masks: [{ regex: '(', replace: '' }] }).run('mask', {}, { input: 'x\n' });
+  assert.notEqual(badPattern.status, 0);
+  assert.equal(badPattern.stdout, '');
+  assert.match(badPattern.stderr, /masks\[0\]\.regex '\(' is not a Python pattern/);
+  const { masks: _m, ...noSection } = { ...TEMPLATE, project: 'my-app' };
+  const none = setup(t, { config: noSection }).run('mask', {}, { input: 'pid 1\n' });
+  ok(none);
+  assert.equal(none.stdout, 'pid 1\n\n', 'no masks section: nothing masked');
+});
+
+// ── box ──────────────────────────────────────────────────────────────────────
+
+const C = (ch, attrs = '()') => `(${attrs}, '${ch}')`;
+const row = (...cells) => `[${cells.join(', ')}]`;
+const RED = "(('fg', 31),)";
+const GREY = "(('fg', 90),)";
+
+test('box picks the titled box and its shadow out of a capture, cell by cell with its colours', needs, (t) => {
+  const { run } = setup(t);
+  const capture = [
+    'noise above 12:00:01',
+    '  ╔═ \x1b[31mPICK\x1b[0m ═╗',
+    '  ║ one    ║\x1b[90m▒\x1b[0m  more noise',
+    '  ╚════════╝\x1b[90m▒\x1b[0m',
+    '   \x1b[90m▒▒▒▒▒▒▒▒▒▒\x1b[0m',
+    '',
+  ].join('\n');
+  const r = run('box PICK', {}, { input: capture });
+  ok(r);
+  const shade = C('▒', GREY);
+  assert.equal(
+    r.stdout,
+    [
+      `1 2 ${row(C('╔'), C('═'), C(' '), ...[...'PICK'].map((c) => C(c, RED)), C(' '), C('═'), C('╗'))}`,
+      `2 2 ${row(C('║'), ...[...' one    '].map((c) => C(c)), C('║'), shade)}`,
+      `3 2 ${row(C('╚'), ...Array(8).fill(C('═')), C('╝'), shade)}`,
+      `4 3 ${row(...Array(10).fill(shade))}`,
+      '',
+    ].join('\n'),
+  );
+  const missing = run('box NOPE', {}, { input: capture });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /no box titled 'NOPE'/);
+});
+
+// ── shot, settle, box on a pane, twins: private tmux servers in the sandbox root ──
+
+test('shot is the masked screen, the clock on it, then the cursor, the same on every run', needsTmux, (t) => {
+  const { run, roots } = setup(t);
+  const script = 's=$SANDBOX_ROOT/tmux-app/a; twin_up "$s" "bash --norc --noprofile $PWD/app.sh" && settle "$s" "count 0" && shot "$s"; echo "sock=$s"';
+  const one = run(script, { KEEP: '1' });
+  const two = run(script, { KEEP: '1' });
+  ok(one);
+  ok(two);
+  const shotOf = (r) => r.stdout.replace(/sock=.*\n$/, '');
+  assert.equal(shotOf(one), shotOf(two), 'two runs, two pids, one screen');
+  assert.ok(shotOf(one).startsWith(`\x1b[1mAPP\x1b[0m now ${NOW} pid <pid>\ncount 0\n`), JSON.stringify(shotOf(one)));
+  assert.match(shotOf(one), /\ncursor 0,2,1\n$/);
+  assert.doesNotMatch(shotOf(one), /pid [0-9]/);
+  assert.equal(roots().length, 2);
+  for (const r of [one, two]) assert.ok(!alive(r.stdout.match(/sock=(.*)\n$/)[1]), 'the sandbox ended its tmux server');
+});
+
+test('settle waits for the text and a still screen, and says so when either never comes', needsTmux, (t) => {
+  const { run } = setup(t);
+  const r = run(`s=$SANDBOX_ROOT/tmux-app/a
+    twin_up "$s" "printf loading; sleep 1; printf '\\nready\\n'; sleep 60" && settle "$s" ready; echo "ready=$?"
+    SETTLE_TRIES=3 settle "$s" "never shown"; echo "never=$?"
+    twin_up "$SANDBOX_ROOT/tmux-app/b" "n=0; while :; do printf 'tick %s\\r' \\$((n++)); sleep 0.1; done"
+    SETTLE_TRIES=3 settle "$SANDBOX_ROOT/tmux-app/b" tick; echo "moving=$?"`);
+  ok(r);
+  assert.match(r.stdout, /ready=0\nnever=1\nmoving=1\n/);
+});
+
+test('box on a live pane: the same box while the screen around it changes', needsTmux, (t) => {
+  const { run } = setup(t);
+  const r = run(`s=$SANDBOX_ROOT/tmux-app/a
+    twin_up "$s" "printf '  \\033[31m╔═ PICK ═╗\\033[0m\\n  ║ one    ║▒\\n  ╚════════╝▒\\n   ▒▒▒▒▒▒▒▒▒▒\\n'; n=0; while :; do printf '\\033[7;1Htick %s' \\$((n++)); sleep 0.2; done"
+    for _ in $(seq 1 30); do shot "$s" | grep -q PICK && break; sleep 0.1; done
+    tmux -S "$s" capture-pane -e -p -t work:panel >"$SANDBOX_ROOT/c1"; sleep 0.5
+    tmux -S "$s" capture-pane -e -p -t work:panel >"$SANDBOX_ROOT/c2"
+    cmp -s "$SANDBOX_ROOT/c1" "$SANDBOX_ROOT/c2" && echo "screen=same" || echo "screen=moved"
+    box PICK <"$SANDBOX_ROOT/c1" >"$SANDBOX_ROOT/b1" && box PICK <"$SANDBOX_ROOT/c2" >"$SANDBOX_ROOT/b2"
+    cmp -s "$SANDBOX_ROOT/b1" "$SANDBOX_ROOT/b2" && echo "box=same"; head -1 "$SANDBOX_ROOT/b1"`);
+  ok(r);
+  assert.match(r.stdout, /screen=moved\nbox=same\n0 2 \[\(\(\('fg', 31\),\), '╔'\)/);
+});
+
+const STEPS = '"|count 0" "j|count 1" "j j|count 3" "k|count 2"';
+const APP_CMD = 'bash --norc --noprofile $PWD/app.sh';
+
+test('twins: the same program as A and B, the same keys, the same screen at every step', needsTmux, async (t) => {
+  const { run } = setup(t);
+  const r = run(`twins "${APP_CMD}" "${APP_CMD}" ${STEPS}; check_footer; echo "root=$SANDBOX_ROOT"`, { KEEP: '1' });
+  ok(r);
+  for (const s of ["the start", 'j', 'j j', 'k']) assert.ok(r.stdout.includes(`pass\x1b[0m after '${s}': the same screen and cursor`), s);
+  assert.match(r.stdout, /\n4 passed, 0 failed\n/);
+  const root = r.stdout.match(/root=(.*)\n$/)[1];
+  for (const side of ['a', 'b']) assert.ok(!alive(path.join(root, 'tmux-twins', side)), `twin ${side} was ended`);
+  const clean = await auditLog(t, r.stdout.replace(/root=.*\n$/, ''));
+  assert.match(clean.text, /AUDIT CLEAN: 4\/4 tests passing/);
+});
+
+test('twins: a B that differs FAILs with the diff in its dossier, and without the pid mask the start differs', needsTmux, async (t) => {
+  const { run } = setup(t);
+  const r = run(`twins "${APP_CMD}" "STEP=2 ${APP_CMD}" "|count 0" "j|count 1"; check_footer`, { SETTLE_TRIES: '3' });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stdout, /\n1 passed, 1 failed\n$/);
+  assert.match(r.stdout, /> count 2\n[^]*FAIL\x1b\[0m after 'j'/, 'the diff comes before its FAIL line');
+  const audited = await auditLog(t, r.stdout);
+  assert.match(audited.text, /check log: 1 passed, 1 failed \(its own footer\)/);
+  assert.match(audited.text, /> count 2/);
+
+  const unmasked = setup(t, { masks: [] }).run(`twins "${APP_CMD}" "${APP_CMD}" "|count 0"; check_footer`);
+  assert.equal(unmasked.status, 1);
+  assert.match(unmasked.stdout, /FAIL\x1b\[0m after 'the start'/);
+});
+
+// ── the masks read: GOLDENS_CONFIG, and NODE_OPTIONS emptied ─────────────────
+
+test('GOLDENS_CONFIG, set before goldens.sh is sourced, points mask at another config', needs, (t) => {
+  const { dir, run } = setup(t);
+  const target = path.join(dir, 'target.config.json');
+  fs.writeFileSync(target, JSON.stringify({ masks: [{ regex: 'token [a-z]+', replace: 'token <t>' }] }));
+  const other = run('mask', { GOLDENS_CONFIG: target }, { input: 'pid 7 token abc\n' });
+  ok(other);
+  assert.equal(other.stdout, 'pid 7 token <t>\n\n', 'the masks of the config GOLDENS_CONFIG names');
+  const own = run('mask', {}, { input: 'pid 7 token abc\n' });
+  ok(own);
+  assert.equal(own.stdout, 'pid <pid> token abc\n\n', 'unset, the project root config four folders up');
+});
+
+test('mask reads the masks with NODE_OPTIONS emptied, so a preload cannot rewrite them', needs, (t) => {
+  const { dir, run } = setup(t);
+  const preload = path.join(dir, 'preload.cjs');
+  // A preload that writes an empty masks file: no masks, so the pid would go through unmasked.
+  fs.writeFileSync(preload, 'const fs = require("fs"), w = fs.writeFileSync; fs.writeFileSync = (f) => w(f, "");\n');
+  const r = run('mask', { NODE_OPTIONS: `--require ${preload}` }, { input: 'pid 4242\n' });
+  ok(r);
+  assert.equal(r.stdout, 'pid <pid>\n\n', 'a NODE_OPTIONS preload rewrote the masks');
+});
+
+// ── twin_up and links: a link in the root never reaches a tmux server outside it ──
+
+const tmuxAt = (sock, ...args) => spawnSync('tmux', ['-S', sock, ...args], { env: { PATH }, encoding: 'utf8' });
+/** The session names on the server at SOCK, none when no server answers. */
+const sessionsAt = (sock) => {
+  const r = tmuxAt(sock, 'ls', '-F', '#{session_name}');
+  return r.status === 0 ? r.stdout.trim().split('\n') : [];
+};
+
+test('twin_up refuses a tmux-* folder or a socket that is a link, and a server outside the root is left as it was', needsTmux, (t) => {
+  const { dir, run } = setup(t);
+  // Two decoy servers outside every sandbox root, each with one session named decoy.
+  const out = path.join(dir, 'outside');
+  fs.mkdirSync(out, { mode: 0o700 });
+  const viaFolder = path.join(out, 'a');
+  const viaSocket = path.join(out, 'b');
+  try {
+    for (const s of [viaFolder, viaSocket]) {
+      const up = tmuxAt(s, '-f', '/dev/null', 'new-session', '-d', '-s', 'decoy', 'sleep 300');
+      assert.equal(up.status, 0, up.stderr);
+    }
+    const r = run(
+      `ln -s "$OUT" "$SANDBOX_ROOT/tmux-link"
+       twin_up "$SANDBOX_ROOT/tmux-link/a" "sleep 60"; echo "folder=$?"
+       mkdir -m 700 "$SANDBOX_ROOT/tmux-real" && ln -s "$OUT/b" "$SANDBOX_ROOT/tmux-real/b"
+       twin_up "$SANDBOX_ROOT/tmux-real/b" "sleep 60"; echo "socket=$?"`,
+      { OUT: out },
+    );
+    ok(r);
+    // What is on each outside server now: the decoy session alone, or what twin_up left there.
+    const after = Object.fromEntries([['folder', viaFolder], ['socket', viaSocket]].map(([k, s]) => [k, sessionsAt(s)]));
+    assert.deepEqual(after, { folder: ['decoy'], socket: ['decoy'] }, 'a server outside the root was touched');
+    assert.deepEqual(fs.readdirSync(out).sort(), ['a', 'b'], 'nothing was written outside the root');
+    assert.match(r.stdout, /^folder=1\nsocket=1$/m, 'twin_up refuses both');
+    assert.match(r.stderr, /twin_up: \S*\/tmux-link\/a is a link \(symbolic or hard\) or not a socket, or in a folder that is a link/);
+    assert.match(r.stderr, /twin_up: \S*\/tmux-real\/b is a link \(symbolic or hard\) or not a socket, or in a folder that is a link/);
+  } finally {
+    // Before setup's cleanup removes the folder: a server left on these sockets could not be reached after.
+    for (const s of [viaFolder, viaSocket]) tmuxAt(s, 'kill-server');
+  }
+});
+
+test('twin_up refuses a socket that is a hard link, and the server outside the root stays up', needsTmux, (t) => {
+  const { dir, run } = setup(t);
+  // A hard link is not a symlink (-L misses it), and the root shares this filesystem with OUT.
+  const out = path.join(dir, 'outside');
+  fs.mkdirSync(out, { mode: 0o700 });
+  const decoy = path.join(out, 'c');
+  try {
+    const up = tmuxAt(decoy, '-f', '/dev/null', 'new-session', '-d', '-s', 'decoy', 'sleep 300');
+    assert.equal(up.status, 0, up.stderr);
+    const r = run(
+      `mkdir -m 700 "$SANDBOX_ROOT/tmux-hard" && ln "$OUT/c" "$SANDBOX_ROOT/tmux-hard/c" && echo planted
+       twin_up "$SANDBOX_ROOT/tmux-hard/c" "sleep 60"; echo "hard=$?"`,
+      { OUT: out },
+    );
+    ok(r);
+    assert.match(r.stdout, /^planted$/m, 'the hard link went in');
+    assert.deepEqual(sessionsAt(decoy), ['decoy'], 'twin_up ended or changed a tmux server outside the root');
+    assert.match(r.stdout, /^hard=1$/m, 'twin_up refuses a hard-linked socket');
+    assert.match(r.stderr, /twin_up: \S*\/tmux-hard\/c is a link \(symbolic or hard\)/);
+  } finally {
+    // Before setup's cleanup removes the folder: a server left on this socket could not be reached after.
+    tmuxAt(decoy, 'kill-server');
+  }
+  // The control: a socket of twin_up's own, new and then the same one again, still comes up.
+  const own = run(
+    `s=$SANDBOX_ROOT/tmux-own/a
+     for i in 1 2 3; do twin_up "$s" "sleep 60" && tmux -S "$s" has-session -t work && echo "up=$i"; done
+     twin_up "$SANDBOX_ROOT/tmux-own/b" "sleep 60" && tmux -S "$SANDBOX_ROOT/tmux-own/b" has-session -t work && echo up=b`,
+  );
+  ok(own);
+  assert.match(own.stdout, /^up=1\nup=2\nup=3\nup=b$/m, `twin_up on its own socket\n${own.stderr}`);
+});

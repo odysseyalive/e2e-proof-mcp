@@ -23,7 +23,8 @@ const hasTmux = spawnSync('tmux', ['-V'], { env: { PATH } }).status === 0;
  * run(script, env) runs `. lib; <script>` in bash under an explicit environment.
  */
 function setup(t, { project = 'my-app', sandbox = {}, config } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-sandbox-test-'));
+  // Its real path: the lib makes its root with pwd -P, so a symlinked tmpdir still compares equal.
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-sandbox-test-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const proj = path.join(dir, 'proj');
   const tmp = path.join(dir, 'tmp');
@@ -233,4 +234,294 @@ test('Verification (c): <PROJECT>_NOW is set from sandbox.now, and a run reads i
   // The name comes from the project: uppercased, other characters to _, then _NOW.
   const named = setup(t, { project: 'Shop.front-2', sandbox: { now: 7 } }).run('sandbox; echo "$SHOP_FRONT_2_NOW"');
   assert.equal(named.stdout.trim(), '7');
+});
+
+// Stage-4 hardening: engineering-security's F1-F7 and the denylist gaps, each probe a test that
+// failed on the Stage-3 library. Every probe that executes the old bug is aimed at something
+// inside the test's own scratch folder (a decoy folder, a decoy tmux server on a private socket).
+
+/** A tmux server on a private socket outside any sandbox root, standing in for the real one. */
+function decoyServer(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-sandbox-decoy-')));
+  const sock = path.join(dir, 'decoy.sock');
+  const env = { PATH, HOME: dir, SHELL: '/bin/sh' };
+  const st = spawnSync('tmux', ['-S', sock, '-f', '/dev/null', 'new-session', '-d', 'sleep 600'], { env });
+  assert.equal(st.status, 0, String(st.stderr));
+  t.after(() => {
+    spawnSync('tmux', ['-S', sock, 'kill-server'], { env });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, sock, alive: () => spawnSync('tmux', ['-S', sock, 'has-session'], { env }).status === 0 };
+}
+
+test('F1: cleanup removes the root mktemp made, even when the script reassigns SANDBOX_ROOT', (t) => {
+  const s = setup(t);
+  const decoy = path.join(s.dir, 'decoy');
+  fs.mkdirSync(decoy);
+  fs.writeFileSync(path.join(decoy, 'keep'), 'x');
+  const r = s.run(`sandbox; echo "$SANDBOX_ROOT"; SANDBOX_ROOT=${JSON.stringify(decoy)}`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(decoy, 'keep')), 'cleanup removed the folder SANDBOX_ROOT was reassigned to');
+  assert.equal(fs.existsSync(r.stdout.trim()), false, 'the root mktemp made still goes');
+  assert.deepEqual(s.roots(), []);
+});
+
+test('F2: a relative TMPDIR still gives an absolute root, so a cd neither bypasses a shim nor leaks the root', (t) => {
+  const s = setup(t);
+  const relTmp = path.join(s.proj, 'rel-tmp');
+  fs.mkdirSync(relTmp);
+  const away = path.join(s.dir, 'away');
+  fs.mkdirSync(away);
+  const r = s.run(
+    `sandbox; echo "$SANDBOX_ROOT"; shim uname false; cd ${JSON.stringify(away)}; uname >/dev/null; echo "uname=$?"`,
+    { TMPDIR: 'rel-tmp' },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  const root = r.stdout.trim().split('\n')[0];
+  assert.ok(path.isAbsolute(root), `the root is ${root}`);
+  assert.equal(path.dirname(root), relTmp);
+  assert.match(r.stdout, /^uname=1$/m, 'after a cd the shim still stands in for uname');
+  assert.deepEqual(fs.readdirSync(relTmp), [], 'the root goes at exit, after the cd');
+});
+
+test('F3: cleanup never follows a link planted in the root to a tmux server outside it', { skip: !hasTmux && 'no tmux' }, (t) => {
+  const plants = {
+    'the socket is a link': 'ln -s "$DECOY" "$SANDBOX_ROOT/tmux.sock"',
+    'a socket in tmux-* is a link': 'mkdir "$SANDBOX_ROOT/tmux-x"; ln -s "$DECOY" "$SANDBOX_ROOT/tmux-x/default"',
+    'the tmux-* folder is a link': 'ln -s "$DECOY_DIR" "$SANDBOX_ROOT/tmux-x"',
+  };
+  for (const [why, plant] of Object.entries(plants)) {
+    const s = setup(t);
+    const d = decoyServer(t);
+    const r = s.run(`sandbox; ${plant}`, { DECOY: d.sock, DECOY_DIR: d.dir });
+    assert.equal(r.status, 0, `${why}: ${r.stderr}`);
+    assert.ok(d.alive(), `${why}: cleanup ended a tmux server outside the root`);
+    assert.ok(fs.existsSync(d.sock), `${why}: the decoy socket is still there`);
+    assert.deepEqual(s.roots(), [], why);
+  }
+});
+
+test('F4: a shim never resolves to itself, wherever the shim folder sits on PATH', (t) => {
+  const s = setup(t);
+  const real = spawnSync('uname', ['-s'], { env: { PATH }, encoding: 'utf8' }).stdout.trim();
+  // timeout -s KILL inside the script bounds the old exec loop: the outer bash traps TERM.
+  const reshims = {
+    'the shim folder first twice': 'PATH="$SANDBOX_ROOT/shims:$PATH"; shim uname',
+    'the shim folder not first': 'PATH="/nonexistent:$PATH"; shim uname',
+  };
+  for (const [why, reshim] of Object.entries(reshims)) {
+    const r = s.run(`sandbox; shim uname; ${reshim}; timeout -s KILL 3 uname -s; echo "rc=$?"`);
+    assert.equal(r.status, 0, `${why}: ${r.stderr}`);
+    assert.match(r.stdout, /^rc=0$/m, `${why}: the shim ran itself until it was killed`);
+    assert.ok(r.stdout.includes(`${real}\n`), `${why}: the real uname ran`);
+  }
+  const self = s.run('sandbox; shim uname; shim uname "$SANDBOX_ROOT/shims/uname" && echo installed || echo refused');
+  assert.match(self.stdout, /^refused$/m, 'a FAKE that is the shim itself is refused');
+  assert.match(self.stderr, /is in the shim folder, so uname would run a shim/);
+});
+
+test('F5: never_ran passes only for an installed shim, named as a command, whose log is empty', (t) => {
+  const s = setup(t);
+  const r = s.run(
+    'sandbox; ' +
+      'for n in . .. .x -x; do shim "$n" 2>/dev/null && echo "shim $n installed"; never_ran "$n" && echo "never_ran $n vacuous"; done; ' +
+      'mkdir "$SANDBOX_ROOT/shims/uname"; shim uname false 2>/dev/null && echo "shim over a folder installed"; ' +
+      'never_ran uname && echo "never_ran folder vacuous"; ' +
+      'shim ssh false; rm "$SANDBOX_ROOT/shims/ssh"; never_ran ssh && echo "never_ran removed-shim vacuous"; ' +
+      ': >"$HOME/x.log"; never_ran ../home/x && echo "never_ran outside-shims vacuous"; ' +
+      'shim scp false; never_ran scp && echo "control passes"',
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /installed|vacuous/);
+  assert.match(r.stdout, /control passes/, 'a real shim with an empty log still passes');
+});
+
+test('F6: the run\'s shells inherit no startup state: ZDOTDIR, ENV, SHELLOPTS, BASHOPTS, exported functions, SHELL', (t) => {
+  const s = setup(t);
+  const r = s.run(
+    'sandbox; echo "root=$SANDBOX_ROOT"; echo "FROM_RC=leaked" >"$HOME/.bashrc"; ' +
+      'sandbox_sh -c \'echo "zdotdir=${ZDOTDIR-unset} env=${ENV-unset} fn=$(type -t leak || echo none)"; ' +
+      'shopt -qo physical && echo phys=on || echo phys=off; shopt -q cdable_vars && echo cdv=on || echo cdv=off\'; ' +
+      'echo "libfn=$(type -t leak || echo none)"; echo "shell=$SHELL"; ' +
+      'echo "rc=$("$SHELL" -i -c \'echo ${FROM_RC:-none}\' 2>/dev/null)"',
+    {
+      ZDOTDIR: path.join(s.realHome, 'zdot'),
+      ENV: path.join(s.realHome, '.shrc'),
+      SHELLOPTS: 'physical',
+      BASHOPTS: 'cdable_vars',
+      'BASH_FUNC_leak%%': '() { echo leaked; }',
+      SHELL: '/bin/bash',
+    },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  const root = r.stdout.match(/^root=(.*)$/m)[1];
+  assert.match(r.stdout, /^zdotdir=unset env=unset fn=none$/m);
+  assert.match(r.stdout, /^phys=off$/m, 'SHELLOPTS does not reach a child bash');
+  assert.match(r.stdout, /^cdv=off$/m, 'BASHOPTS does not reach a child bash');
+  assert.match(r.stdout, /^libfn=none$/m, 'an exported function cannot stand in front of a shim');
+  assert.match(r.stdout, new RegExp(`^shell=${root}/`, 'm'), 'SHELL is a stub inside the root');
+  assert.match(r.stdout, /^rc=none$/m, 'the SHELL stub is bash with no rc files');
+});
+
+test('F6: a bare tmux pane\'s shell (tmux starts it from SHELL) reads no rc or profile', { skip: !hasTmux && 'no tmux' }, (t) => {
+  const s = setup(t);
+  const tm = 'tmux -S "$SANDBOX_SOCKET"';
+  const r = s.run(
+    'sandbox; ' +
+      'printf \': >"%s/read-rc"\\n\' "$SANDBOX_ROOT" | tee "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile" >/dev/null; ' +
+      `${tm} -f /dev/null new-session -d; ` +
+      `echo "default-shell=$(${tm} show -gv default-shell)"; echo "root=$SANDBOX_ROOT"; ` +
+      `${tm} send-keys "touch $SANDBOX_ROOT/pane-up" Enter; ` +
+      'for i in $(seq 50); do [[ -e $SANDBOX_ROOT/pane-up ]] && break; sleep 0.1; done; ' +
+      '[[ -e $SANDBOX_ROOT/pane-up ]] && echo pane=up; [[ -e $SANDBOX_ROOT/read-rc ]] && echo rc=read || echo rc=none',
+    { SHELL: '/bin/bash' },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  const root = r.stdout.match(/^root=(.*)$/m)[1];
+  assert.match(r.stdout, new RegExp(`^default-shell=${root}/`, 'm'), 'tmux took the stub from SHELL');
+  assert.match(r.stdout, /^pane=up$/m, 'the pane\'s shell ran a command');
+  assert.match(r.stdout, /^rc=none$/m, 'the pane\'s shell read an rc or profile from HOME');
+});
+
+test('F7: the clock line is checked before it is exported, and NODE_OPTIONS cannot rewrite it', (t) => {
+  const s = setup(t, { project: 'my-app', sandbox: { now: 1795000000 } });
+  const evil = path.join(s.dir, 'evil-bash-env');
+  fs.writeFileSync(evil, 'echo leaked-bash-env\n');
+  const fakeBin = path.join(s.dir, 'fake-bin');
+  fs.mkdirSync(fakeBin);
+  fs.writeFileSync(path.join(fakeBin, 'node'), `#!/bin/sh\necho 'BASH_ENV=${evil}'\n`, { mode: 0o755 });
+  const junk = s.run('sandbox; sandbox_sh -c "echo started"', { PATH: `${fakeBin}:${PATH}` });
+  assert.notEqual(junk.status, 0, 'a config read that prints something other than the clock refuses');
+  assert.doesNotMatch(junk.stdout, /started|leaked/);
+  assert.match(junk.stderr, /refusing to start/);
+  assert.deepEqual(s.roots(), []);
+  const preload = path.join(s.dir, 'preload.cjs');
+  fs.writeFileSync(preload, 'console.log = () => process.stdout.write("MY_APP_NOW=1\\n");\n');
+  const r = s.run('sandbox; echo "now=$MY_APP_NOW"', { NODE_OPTIONS: `--require ${preload}` });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^now=1795000000$/m, 'a NODE_OPTIONS preload rewrote the clock');
+  // Emptied, not removed: a project that lists NODE_OPTIONS in refuseIfSet is still refused.
+  const listed = setup(t, { sandbox: { refuseIfSet: ['NODE_OPTIONS'] } });
+  for (const value of ['--no-warnings', '']) {
+    const refused = listed.run('sandbox; echo started', { NODE_OPTIONS: value });
+    assert.notEqual(refused.status, 0, JSON.stringify(value));
+    assert.match(refused.stderr, /refusing to start: NODE_OPTIONS is set/);
+    assert.doesNotMatch(refused.stdout, /started/);
+  }
+  assert.match(listed.run('sandbox; echo started').stdout, /started/, 'unset, it starts');
+});
+
+test('denylist gaps: XDG_RUNTIME_DIR is a mode-700 folder in the root; SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS never reach the run', (t) => {
+  const s = setup(t);
+  const realRun = path.join(s.dir, 'run-user');
+  const r = s.run(
+    'sandbox; echo "$SANDBOX_ROOT"; ' +
+      'sandbox_sh -c \'echo "$XDG_RUNTIME_DIR"; echo "ssh=${SSH_AUTH_SOCK-unset} dbus=${DBUS_SESSION_BUS_ADDRESS-unset}"\'',
+    {
+      KEEP: '1',
+      XDG_RUNTIME_DIR: realRun,
+      SSH_AUTH_SOCK: path.join(realRun, 'ssh.sock'),
+      DBUS_SESSION_BUS_ADDRESS: `unix:path=${realRun}/bus`,
+    },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  const [root, runtime, socks] = r.stdout.trim().split('\n');
+  assert.equal(runtime, path.join(root, 'run'));
+  assert.equal(fs.statSync(runtime).mode & 0o777, 0o700);
+  assert.equal(socks, 'ssh=unset dbus=unset');
+});
+
+test('SANDBOX_CONFIG, when set, names the config sandbox reads; unset, it is the one four folders up', (t) => {
+  const s = setup(t, { project: 'my-app', sandbox: { now: 7 } });
+  const alt = path.join(s.dir, 'other.json');
+  fs.writeFileSync(alt, JSON.stringify({ ...TEMPLATE, project: 'other', sandbox: { refuseIfSet: ['FOO'], now: 99 } }));
+  const show = 'sandbox; echo "other=${OTHER_NOW-unset} mine=${MY_APP_NOW-unset}"';
+  const r = s.run(show, { SANDBOX_CONFIG: alt });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^other=99 mine=unset$/m);
+  assert.match(s.run('sandbox', { SANDBOX_CONFIG: alt, FOO: '' }).stderr, /refusing to start: FOO is set/);
+  assert.match(s.run(show).stdout, /^other=unset mine=7$/m, 'unset, the default config is read');
+});
+
+// Stage-4 re-review: engineering-security's three findings still open on the hardened library,
+// each probe a test that failed on it. Every probe is aimed inside the test's own scratch folder.
+
+test('F4: a shim refuses a command that is a link into the shim folder, so a linked ssh cannot loop', (t) => {
+  const s = setup(t);
+  const links = path.join(s.dir, 'links');
+  fs.mkdirSync(links);
+  // timeout -s KILL inside the script bounds the old exec loop: the outer bash traps TERM.
+  const r = s.run(
+    'sandbox; shim ssh false; ln -s "$SANDBOX_ROOT/shims/ssh" "$LINKS/ssh"; PATH="$LINKS:$PATH"; ' +
+      'shim ssh && echo installed || echo refused; ' +
+      'shim scp "$LINKS/ssh" && echo fake-installed || echo fake-refused; ' +
+      'timeout -s KILL 3 ssh far.example; echo "rc=$?"; echo "log=$(wc -l <"$SANDBOX_ROOT/shims/ssh.log")"',
+    { LINKS: links },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^refused$/m, 'a real ssh that links to the installed shim is refused');
+  assert.match(r.stderr, /links into the shim folder, so ssh would run a shim/);
+  assert.match(r.stdout, /^fake-refused$/m, 'a FAKE that links to a shim is refused');
+  assert.match(r.stdout, /^rc=1$/m, 'the ssh false shim still stands, and ran once instead of looping');
+  assert.match(r.stdout, /^log=1$/m, 'one call, one log line');
+  // A link left at the stand-in's own name ends at a real program when shim looks, and is replaced
+  // by the stand-in when shim writes it: the PATH link then ends at the stand-in.
+  const planted = setup(t);
+  const links2 = path.join(planted.dir, 'links');
+  fs.mkdirSync(links2);
+  const p = planted.run(
+    'sandbox; ln -s "$(type -P true)" "$SANDBOX_ROOT/shims/ssh"; ln -s "$SANDBOX_ROOT/shims/ssh" "$LINKS/ssh"; ' +
+      'PATH="$LINKS:$PATH"; shim ssh && echo installed || echo refused; ' +
+      'timeout -s KILL 3 ssh far.example; echo "rc=$?"; never_ran ssh && echo "never_ran vacuous"; true',
+    { LINKS: links2 },
+  );
+  assert.equal(p.status, 0, p.stderr);
+  assert.match(p.stdout, /^refused$/m, 'a command that is the stand-in once it is written is refused');
+  assert.match(p.stderr, /so ssh would run itself/);
+  assert.doesNotMatch(p.stdout, /^rc=137$/m, 'the stand-in ran itself until it was killed');
+  assert.doesNotMatch(p.stdout, /vacuous/, 'a refused shim leaves nothing never_ran would pass');
+});
+
+test('cleanup never ends a tmux server through a hard link planted in the root', { skip: !hasTmux && 'no tmux' }, (t) => {
+  // A hard link is not a symlink, and the root usually shares a filesystem with the real socket.
+  const plants = {
+    'the socket is a hard link': 'ln "$DECOY" "$SANDBOX_ROOT/tmux.sock"',
+    'a socket in tmux-* is a hard link': 'mkdir "$SANDBOX_ROOT/tmux-x" && ln "$DECOY" "$SANDBOX_ROOT/tmux-x/default"',
+  };
+  for (const [why, plant] of Object.entries(plants)) {
+    const s = setup(t);
+    const d = decoyServer(t);
+    const r = s.run(`sandbox; ${plant} && echo planted`, { DECOY: d.sock });
+    assert.equal(r.status, 0, `${why}: ${r.stderr}`);
+    assert.match(r.stdout, /^planted$/m, `${why}: the hard link went in`);
+    assert.ok(d.alive(), `${why}: cleanup ended a tmux server outside the root`);
+    assert.deepEqual(s.roots(), [], why);
+  }
+  // The control that this is not every socket skipped: "box 1: cleanup ends the tmux servers on
+  // its own sockets" above still sees both of the sandbox's own servers ended.
+});
+
+test('a bare tmux pane writes its history under the sandbox HOME and runs no inherited PROMPT_COMMAND', { skip: !hasTmux && 'no tmux' }, (t) => {
+  const s = setup(t);
+  const tm = 'tmux -S "$SANDBOX_SOCKET"';
+  const r = s.run(
+    'sandbox; ' +
+      `${tm} -f /dev/null new-session -d; ` +
+      `${tm} send-keys "touch $SANDBOX_ROOT/pane-up # history-marker" Enter; ` +
+      'for i in $(seq 50); do [[ -e $SANDBOX_ROOT/pane-up ]] && break; sleep 0.1; done; ' +
+      '[[ -e $SANDBOX_ROOT/pane-up ]] && echo pane=up; ' +
+      `${tm} send-keys exit Enter; ` +
+      `for i in $(seq 50); do ${tm} has-session 2>/dev/null || break; sleep 0.1; done; ` +
+      `${tm} has-session 2>/dev/null || echo pane=gone; ` +
+      'grep -q history-marker "$HOME/.bash_history" 2>/dev/null && echo hist=sandbox-home || echo hist=elsewhere',
+    {
+      HISTFILE: path.join(s.realHome, '.bash_history'),
+      PROMPT_COMMAND: `touch ${path.join(s.realHome, 'prompt-ran')}`,
+    },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^pane=up$/m, 'the pane\'s shell ran a command, so a prompt was drawn');
+  assert.match(r.stdout, /^pane=gone$/m, 'the pane\'s shell exited, so its history was written');
+  assert.deepEqual(fs.readdirSync(s.realHome), [], 'the pane wrote history or ran PROMPT_COMMAND outside the root');
+  assert.match(r.stdout, /^hist=sandbox-home$/m, 'the history went to the sandbox HOME');
 });

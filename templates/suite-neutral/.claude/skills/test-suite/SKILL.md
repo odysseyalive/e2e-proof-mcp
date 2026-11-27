@@ -11,8 +11,13 @@ up before every run, evidence-first failure adjudication, and a scripts-only aud
 
 The sandbox that keeps a run off the real home directory and config ships with this
 suite: a check script sources `lib/sandbox.sh` (its header shows how, and
-references/methodology.md § 8 covers the clock it sets). The `__DRIVER__` driver's
-runner and shell helper library ship in a later e2e-proof-mcp release. Until then,
+references/methodology.md § 8 covers the clock it sets). The shell helper library
+ships with it too: `lib/goldens.sh` (`check`/`check_footer`, `settle`, `shot`, `mask`,
+`box`, `twins`) and `lib/cli-goldens.sh` (`golden`). `mask` and `box` need python3, and
+so does everything built on `mask` (`shot`, `settle`, `twins`, `golden`). A check
+script sources `sandbox.sh`, then `goldens.sh`, then `cli-goldens.sh`, and calls
+`sandbox` first; each file's header shows how. The `__DRIVER__` driver's runner, the
+`term_*` tools, ships in a later e2e-proof-mcp release. Until then,
 write checks with the project's own test runner
 (`node --test`, or a script that prints `pass`/`FAIL` lines ending `N passed, M failed`),
 run `env.up` / `env.down` from `e2e-suite.config.json` yourself around each run, and hand

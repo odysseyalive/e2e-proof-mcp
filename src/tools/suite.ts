@@ -124,10 +124,12 @@ async function scaffoldHandler(args: Record<string, unknown>): Promise<CallToolR
         written.map((rel) => `  ${rel}`).join('\n') +
         `\n\nNext steps:\n` +
         `  1. Fill e2e-suite.config.json (env.up/down = what "test mode" means for this project; may stay empty).\n` +
-        `  2. The ${driver} driver's runner, sandbox and shell library come in a later e2e-proof-mcp release;\n` +
-        `     no runner, test files or npm scripts were written. Until then, run checks with the project's\n` +
-        `     own test runner and hand its report (TAP, or "pass"/"FAIL" lines ending "N passed, M failed")\n` +
-        `     to suite_audit({ reportPath }).\n` +
+        `  2. The sandbox and the shell helper library ship with the suite: a check script sources\n` +
+        `     .claude/skills/test-suite/lib/sandbox.sh, then lib/goldens.sh, then lib/cli-goldens.sh, and\n` +
+        `     calls sandbox first (mask, box and golden need python3). Only the ${driver} driver's runner,\n` +
+        `     the term_* MCP tools, comes in a later e2e-proof-mcp release; no test files or npm scripts\n` +
+        `     were written. Until then, run checks with the project's own test runner and hand its report\n` +
+        `     (TAP, or "pass"/"FAIL" lines ending "N passed, M failed") to suite_audit({ reportPath }).\n` +
         `  3. The generated test-suite skill documents the run/author/audit discipline —\n` +
         `     fill its "Project blanks" section with this project's fixtures and conventions.\n` +
         `     It is written twice, .claude/skills/test-suite/ (Claude Code) and .agents/skills/test-suite/\n` +
