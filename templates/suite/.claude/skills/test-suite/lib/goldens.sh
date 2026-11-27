@@ -95,7 +95,9 @@ shot() {
 
 # settle SOCKET TEXT [TARGET]: until TARGET shows TEXT and holds still for half a second. It
 # tries SETTLE_TRIES times (60 unless set), a third of a second apart, and its status says
-# whether the screen settled.
+# whether the screen settled. When it never does, it prints "settle: waited for TEXT", so the
+# text a failing check waited for is in that check's dossier (suite_audit greps the product
+# source for it).
 settle() {
 	local a b i
 	for i in $(seq 1 "${SETTLE_TRIES:-60}"); do
@@ -103,6 +105,7 @@ settle() {
 		if [[ $a == *"$2"* ]]; then sleep 0.5; b=$(shot "$1" "${3:-}"); [[ $a == "$b" ]] && return 0; fi
 		sleep 0.3
 	done
+	printf 'settle: waited for %s\n' "$2"
 	return 1
 }
 

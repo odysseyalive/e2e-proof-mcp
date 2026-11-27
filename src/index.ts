@@ -434,8 +434,9 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
     'The two site-authored spans are fenced by wrapUntrusted at their interpolation points in ' +
     'auditHandler (src/tools/suite.ts): stderrTail on the no-report throw, and each failure’s ' +
     'f.error inside its dossier, immediately ahead of ADJUDICATION_RUBRIC. The dossier fields left ' +
-    'unfenced (test, location, status, attachments) come from the Playwright reporter and the ' +
-    'project’s own spec files, not from the site under test. The e2e slot line (src/e2e-slot.ts) is ' +
+    'unfenced (test, location, status, attachments, hint) come from the Playwright reporter and the ' +
+    'project’s own spec files, not from the site under test; hint is a fixed server sentence that ' +
+    'quotes nothing. The e2e slot line (src/e2e-slot.ts) is ' +
     'this server’s own sentence around ticket fields other local processes wrote (a session id, a cwd ' +
     'and command clamped to 200 printable characters), never page content.',
   suite_methodology:
@@ -500,7 +501,7 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
     'and the needs-adjudication list of fail ids it generated. Each per-failure dossier the model ' +
     'adjudicates is built by dossierBlock (src/proof.ts): the suite-authored failure text is cut to ' +
     'DOSSIER_MAX and then handed to wrapUntrusted, and a model-written verdict reason is fenced the same ' +
-    'way. The header lines left unfenced (test, location, status, attachments) are kept by readAudit only ' +
+    'way. The header lines left unfenced (test, location, status, attachments, hint) are kept by readAudit only ' +
     'from suite_audit\'s server-authored lines outside its fences, after plain strips control characters ' +
     'and markup.',
 };

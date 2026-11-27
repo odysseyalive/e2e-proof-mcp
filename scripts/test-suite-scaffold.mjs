@@ -35,6 +35,11 @@ const KEY_FILES = [
   path.join('.claude', 'skills', 'test-suite', 'references', 'authoring-workflow.md'),
   path.join('.claude', 'skills', 'test-suite', 'references', 'audit-workflow.md'),
   path.join('.claude', 'skills', 'steward', 'SKILL.md'),
+  path.join('.claude', 'skills', 'test-suite', 'lib', 'gate.mjs'),
+  path.join('.claude', 'skills', 'test-suite', 'hooks', 'commit-msg.sample'),
+  path.join('.claude', 'skills', 'test-suite', 'hooks', 'ci-gate.yml.sample'),
+  path.join('.claude', 'skills', 'test-suite', 'hooks', 'stop-notice.mjs'),
+  path.join('.claude', 'skills', 'test-suite', 'hooks', 'stop-notice.json.sample'),
   // Codex reads project skills only from .agents/skills, so the skill is mirrored there.
   path.join('.agents', 'skills', 'test-suite', 'SKILL.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'methodology.md'),
@@ -42,6 +47,11 @@ const KEY_FILES = [
   path.join('.agents', 'skills', 'test-suite', 'references', 'authoring-workflow.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'audit-workflow.md'),
   path.join('.agents', 'skills', 'steward', 'SKILL.md'),
+  path.join('.agents', 'skills', 'test-suite', 'lib', 'gate.mjs'),
+  path.join('.agents', 'skills', 'test-suite', 'hooks', 'commit-msg.sample'),
+  path.join('.agents', 'skills', 'test-suite', 'hooks', 'ci-gate.yml.sample'),
+  path.join('.agents', 'skills', 'test-suite', 'hooks', 'stop-notice.mjs'),
+  path.join('.agents', 'skills', 'test-suite', 'hooks', 'stop-notice.json.sample'),
   '.gitignore',
 ];
 
@@ -190,6 +200,11 @@ const NEUTRAL_FILES = ['e2e-suite.config.json', '.gitignore', path.join('.claude
       path.join('lib', 'cli-goldens.sh'),
       path.join('lib', 'mask.py'),
       path.join('lib', 'box.py'),
+      path.join('lib', 'gate.mjs'),
+      path.join('hooks', 'commit-msg.sample'),
+      path.join('hooks', 'ci-gate.yml.sample'),
+      path.join('hooks', 'stop-notice.mjs'),
+      path.join('hooks', 'stop-notice.json.sample'),
     ].map((f) => path.join(root, SKILL, f)),
   ),
 );

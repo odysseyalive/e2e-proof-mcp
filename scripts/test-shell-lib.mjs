@@ -227,7 +227,7 @@ test('settle waits for the text and a still screen, and says so when either neve
     twin_up "$SANDBOX_ROOT/tmux-app/b" "n=0; while :; do printf 'tick %s\\r' \\$((n++)); sleep 0.1; done"
     SETTLE_TRIES=3 settle "$SANDBOX_ROOT/tmux-app/b" tick; echo "moving=$?"`);
   ok(r);
-  assert.match(r.stdout, /ready=0\nnever=1\nmoving=1\n/);
+  assert.match(r.stdout, /ready=0\nsettle: waited for never shown\nnever=1\nsettle: waited for tick\nmoving=1\n/);
 });
 
 test('box on a live pane: the same box while the screen around it changes', needsTmux, (t) => {

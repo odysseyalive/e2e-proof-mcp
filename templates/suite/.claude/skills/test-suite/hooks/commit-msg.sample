@@ -1,0 +1,42 @@
+#!/bin/sh
+# commit-msg hook: the anti-loosening gate and the coverage check (lib/gate.mjs), on what is
+# being committed. A SAMPLE: e2e-proof-mcp never installs it. To turn it on in a project:
+#
+#   cp .claude/skills/test-suite/hooks/commit-msg.sample .git/hooks/commit-msg
+#   chmod +x .git/hooks/commit-msg
+#
+# It compares HEAD with the tree being committed (git write-tree reads the index this commit
+# uses, so `git commit -a` and `git commit -- PATHS` are both checked as committed). A finding
+# blocks the commit unless the message carries the trailer that waives it:
+#   Test-Loosening-OK: <why>   a weaker test (dropped check, wider regex, new mask, longer timeout)
+#   No-Test-Needed: <why>      a user-visible surface changed with no test file changed
+# A waived finding is still printed. An internal error (exit 2) lets the commit through: a
+# hook is a guardrail (git commit --no-verify skips it), and the CI check (ci-gate.yml.sample)
+# is the one a repo makes required.
+
+GATE=.claude/skills/test-suite/lib/gate.mjs
+[ -f "$GATE" ] || exit 0
+command -v node >/dev/null 2>&1 || { echo "test gate: node not found; commit allowed" >&2; exit 0; }
+BASE=$(git rev-parse -q --verify HEAD) || BASE=$(git hash-object -t tree /dev/null)
+TREE=$(git write-tree) || { echo "test gate: could not read the index; commit allowed" >&2; exit 0; }
+block=0
+for sub in loosen coverage; do
+	out=$(node "$GATE" "$sub" "$BASE" "$TREE" --message-file "$1")
+	rc=$?
+	[ -n "$out" ] && printf '%s\n' "$out" | sed "s/^/test gate ($sub): /" >&2
+	case $rc in
+	0) ;;
+	1) block=1 ;;
+	*) echo "test gate ($sub): internal error (exit $rc); commit allowed" >&2 ;;
+	esac
+done
+if [ "$block" = 1 ]; then
+	cat >&2 <<'EOF'
+test gate: commit blocked.
+- loosen: a test got weaker with no product change in this commit. Restore it, commit the
+  product change that explains it with it, or add a "Test-Loosening-OK: <why>" trailer.
+- coverage: a user-visible surface changed and no test file did. Write the test, or add a
+  "No-Test-Needed: <why>" trailer.
+EOF
+fi
+exit "$block"

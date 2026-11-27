@@ -1,0 +1,41 @@
+{
+  "_comment": [
+    "A SAMPLE: e2e-proof-mcp never writes hook settings. To get the Stop notice (stop-notice.mjs), add the",
+    "matching block below by hand. Claude Code: the \"hooks\" object goes in .claude/settings.json (or",
+    ".claude/settings.local.json). Codex: the \"hooks\" object goes in .codex/hooks.json. Both run the",
+    "script when the agent finishes a turn; it prints at most one {\"systemMessage\": ...} line, a notice",
+    "that neither blocks nor continues the turn. timeout is in seconds: keep it at 5, since the script",
+    "reads file names only (its own git call is cut at 4 s). Check the hook fields against your Codex",
+    "version's hooks documentation before relying on them."
+  ],
+  "claude_code_settings_json": {
+    "hooks": {
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"$CLAUDE_PROJECT_DIR/.claude/skills/test-suite/hooks/stop-notice.mjs\"",
+              "timeout": 5
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "codex_hooks_json": {
+    "hooks": {
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"$(git rev-parse --show-toplevel)/.claude/skills/test-suite/hooks/stop-notice.mjs\"",
+              "timeout": 5
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

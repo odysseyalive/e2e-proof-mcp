@@ -21,8 +21,11 @@
  *   - PRODUCT_BUG goes to the run report (the only route built). The two other
  *     routes, a GitHub issue and an agent-say message, are config switches that
  *     default off; one turned on is a FAILED step, "not built in this version".
- *   - TEST_DEFECT is REPORT-AND-STOP: the loop never edits a test. The gate that
- *     would check a fix against loosening is Stage 6.
+ *   - TEST_DEFECT is REPORT-AND-STOP: the loop never edits a test: fix the script,
+ *     then start a new run. Every round first runs the anti-loosening gate (the
+ *     package's own templates/suite/.claude/skills/test-suite/lib/gate.mjs, `loosen`,
+ *     HEAD against the working tree, no product-change escape), so a fix that
+ *     weakens a test is a FAILED step and the suite does not run.
  *   - FLAKE means "rerun unchanged". It is recorded as a flake only when that
  *     rerun passes as a whole, and a flaky run earns no proof record.
  * So the only path to a proof record is a round with no failure at all in a run
@@ -31,10 +34,12 @@
  * THE PROOF RECORD IS EVIDENCE, NOT ATTESTATION. It holds the commit, the tested
  * tree's git tree id, the suite files' git blob ids, the counts, the duration and
  * whether the tree was clean, and no output text. A model running as the same
- * user can write that file by hand, so a record proves nothing on its own: the
- * Stage 6 hook and CI must recompute the tree id (git write-tree of the tree,
- * `.e2e-proof/` excluded; for a clean tree it equals HEAD^{tree}) and re-run the
- * suite. Signing is out of scope.
+ * user can write that file by hand, so a record proves nothing on its own, and
+ * nothing in this package re-checks one. To rely on a record, recompute the tree
+ * id (git write-tree of the tree, `.e2e-proof/` excluded; for a clean tree it
+ * equals HEAD^{tree}) and re-run the suite. The Stage 6 commit-msg hook and CI
+ * sample judge test diffs for loosening; they do not read proof records. Signing
+ * is out of scope.
  *
  * WHERE FILES GO. Only under <project>/.e2e-proof/: runs/<run-id>/report.md, the
  * run's logs and reports, state.json (the CLI's pending run), and
@@ -64,12 +69,15 @@ import path from 'node:path';
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { SlotError, acquireSlot, heldByAncestor, type SlotHandle } from './e2e-slot.js';
+import { DEFAULT_SUITE } from './change-paths.js';
 import { assertEgressAllowed, egressRestricted } from './egress.js';
-import { env, ENV_PREFIX, OLD_ENV_PREFIX } from './env.js';
+import { env } from './env.js';
 import { guardOutbound, wrapUntrusted } from './exfil.js';
 import { pathRefusal, realLanding } from './file-roots.js';
+import { SUITE_TEMPLATE_DIR } from './scaffold.js';
 import { taskkillTree } from './proctable.js';
-import { loadSecrets, secretInventory } from './secrets.js';
+import { runEnv } from './run-env.js';
+import { secretInventory } from './secrets.js';
 import { suiteAuditTool } from './tools/suite.js';
 import type { ToolContext } from './tools.js';
 
@@ -109,6 +117,13 @@ const VERIFY_TIMEOUT_MS = 15_000;
 const VERIFY_BODY_MAX = 1024 * 1024;
 const KILL_GRACE_MS = 3_000;
 const HEARTBEAT_MS = 8_000; // under the client's 30 s idle cut, as suite_audit's slot wait
+/**
+ * The anti-loosening gate a round runs before the suite: the PACKAGE's copy, resolved from this
+ * module as SUITE_TEMPLATE_DIR is, never the project's editable copy of it.
+ */
+export const LOOSEN_GATE = path.join(SUITE_TEMPLATE_DIR, '.claude', 'skills', 'test-suite', 'lib', 'gate.mjs');
+const GATE_TIMEOUT_MS = 60_000;
+const GATE_OUT_MAX = 64 * 1024;
 
 /** A number from THIS process's environment (E2E_PROOF_MCP_<name>), never from a tool argument. */
 function envNumber(name: string, fallback: number): number {
@@ -393,32 +408,9 @@ function configReportPath(project: string, rel: string): string {
 /* the run environment                                                 */
 /* ------------------------------------------------------------------ */
 
-/**
- * The environment of every command the loop runs (the suite, env.up, env.down,
- * git): this process's, minus this server's own variables under both prefixes,
- * minus every secrets.env key and every variable whose value EQUALS a secrets.env
- * value (whole-value match, values of 8+ characters). A variable that merely embeds
- * a secret inside a longer string is NOT stripped: this is defence in depth, since
- * secrets.env values do not normally reach process.env at all. suite_audit's run mode passes `...process.env` plus the report variables and the
- * slot's holder marker; this is that, minus those.
- */
-export function runEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const secrets = loadSecrets() ?? {};
-  const keys = new Set(Object.keys(secrets));
-  const values = new Set(Object.values(secrets).filter((v) => v && v.length >= 8));
-  const out: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    if (k.startsWith(ENV_PREFIX) || k.startsWith(OLD_ENV_PREFIX)) continue;
-    if (keys.has(k) || values.has(v)) continue;
-    out[k] = v;
-  }
-  for (const [k, v] of Object.entries(extra)) {
-    if (k.startsWith(ENV_PREFIX) || k.startsWith(OLD_ENV_PREFIX)) continue;
-    out[k] = v;
-  }
-  return out;
-}
+// runEnv(), the environment of every command the loop runs, lives in src/run-env.ts (a leaf
+// module, so src/change-paths.ts can use it too) and is re-exported here.
+export { runEnv };
 
 /* ------------------------------------------------------------------ */
 /* running a command: argv, its own process group, a deadline          */
@@ -588,10 +580,10 @@ interface TreeFacts {
   suiteFiles: Record<string, string>;
 }
 
-/** Paths a test suite lives in, when the config names none. */
-const DEFAULT_SUITE = /(^|\/)(tests?|e2e|specs?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+// DEFAULT_SUITE (paths a suite lives in when the config names none) is single-sourced in
+// src/change-paths.ts.
 
-function git(project: string, args: string[], extraEnv: Record<string, string> = {}): string {
+export function git(project: string, args: string[], extraEnv: Record<string, string> = {}): string {
   const r = spawnSync('git', ['-c', 'core.fsmonitor=false', ...args], {
     cwd: project,
     env: runEnv({ GIT_OPTIONAL_LOCKS: '0', ...extraEnv }),
@@ -706,7 +698,7 @@ function readAudit(result: CallToolResult): AuditRead {
       dossiers.push(cur);
       continue;
     }
-    if (cur && /^(test|location|status|attachments):\s/.test(line)) cur.header.push(plain(line));
+    if (cur && /^(test|location|status|attachments|hint):\s/.test(line)) cur.header.push(plain(line));
   }
   if (fence) return { dossiers: [], problem: 'suite_audit returned an unclosed quarantine fence.' };
 
@@ -988,6 +980,57 @@ interface RoundOut {
   auditError?: string;
 }
 
+/**
+ * The anti-loosening gate for one round: `gate.mjs loosen HEAD^{tree} <the tree on disk>
+ * --no-product-escape`, run as an argv under runEnv() with a deadline, its output in
+ * runs/<id>/round-<n>.gate. HEAD is the baseline, so only UNCOMMITTED loosening stops the
+ * loop; a committed one is the commit-msg hook's and CI's to judge (with its trailer).
+ * Returns why the suite may not run, or null. Anything but a clean pass is a reason: a
+ * finding, an internal error, a timeout (fail closed).
+ */
+async function loosenGate(project: string, dir: string, runId: string, n: number, tree: string, signal?: AbortSignal): Promise<string | null> {
+  const name = `round-${n}.gate`;
+  const where = path.posix.join(PROOF_DIR, 'runs', runId, name);
+  const gfd = openNewFile(dir, name);
+  let r: ProcResult;
+  try {
+    r = await runProc(
+      { argv: [process.execPath, LOOSEN_GATE, 'loosen', 'HEAD^{tree}', tree, '--no-product-escape'] },
+      { cwd: project, env: runEnv({ GIT_OPTIONAL_LOCKS: '0' }), out: gfd, timeoutMs: GATE_TIMEOUT_MS, signal },
+    );
+  } finally {
+    fs.closeSync(gfd);
+  }
+  if (r.code === 0 && !r.timedOut && !r.aborted && !r.error) return null;
+  if (r.code !== 1 || r.timedOut || r.aborted || r.error) return `the gate ${procText(r)} (fail closed; see ${where}).`;
+  const buf = Buffer.alloc(GATE_OUT_MAX);
+  let got = 0;
+  try {
+    const fd = fs.openSync(path.join(dir, name), fs.constants.O_RDONLY | NOFOLLOW);
+    try {
+      got = fs.readSync(fd, buf, 0, GATE_OUT_MAX, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    /* the reason below still stops the round */
+  }
+  const found: string[] = [];
+  for (const line of buf.subarray(0, got).toString('utf8').split('\n')) {
+    let f: { kind?: unknown; path?: unknown; line?: unknown; waived?: unknown };
+    try {
+      f = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (f && typeof f.kind === 'string' && !f.waived) found.push(`${clip(f.kind, 40)} at ${clip(String(f.path), 200)}:${Number(f.line) || 0}`);
+  }
+  return (
+    `the working tree weakens a test against HEAD (${found.slice(0, 10).join('; ') || `see ${where}`}). ` +
+    'Restore the check, or commit the change with the product change that explains it (or a Test-Loosening-OK trailer) and run again.'
+  );
+}
+
 async function runRound(
   project: string,
   cfg: ProofConfig,
@@ -995,6 +1038,7 @@ async function runRound(
   deadline: number,
   signal: AbortSignal | undefined,
   progress: (phase: string) => void,
+  skipLoosenGate = false,
 ): Promise<RoundOut> {
   const n = s.rounds.length + 1;
   const segs = [PROOF_DIR, 'runs', s.runId];
@@ -1037,6 +1081,16 @@ async function runRound(
   const started = Date.now();
   let spawnAt = 0;
   try {
+    // Before the slot: a round whose working tree weakens a test against HEAD does not
+    // run. No HEAD (or no tree): no baseline, so no gate.
+    if (!skipLoosenGate && out.before?.commit) {
+      progress('the anti-loosening gate');
+      const why = await loosenGate(project, dir, s.runId, n, out.before.tree, signal);
+      if (why) {
+        round.problems.push(`FAILED step: loosening gate: ${why} The suite did not run.`);
+        return out;
+      }
+    }
     const parent = await heldByAncestor();
     if (!parent) {
       progress('waiting for the machine-wide e2e slot');
@@ -1157,6 +1211,12 @@ export interface LoopOptions {
   store: RunStore;
   signal?: AbortSignal;
   progress?: (phase: string) => void;
+  /**
+   * INTERNAL: only the proof rule (src/proof-rule.ts) sets it, for the PARENT side, whose
+   * working tree is the parent commit with the new tests laid over it on purpose. No CLI
+   * flag or MCP argument reaches it.
+   */
+  skipLoosenGate?: boolean;
 }
 
 /**
@@ -1246,7 +1306,7 @@ export async function proofLoop(o: LoopOptions): Promise<RunState> {
 
   const deadline = s.createdAt + totalTimeMs();
   if (!o.verdicts) {
-    const out = await runRound(project, cfg, s, deadline, o.signal, progress);
+    const out = await runRound(project, cfg, s, deadline, o.signal, progress, o.skipLoosenGate);
     absorbRound(s, out);
     const r = out.round;
     if (r.problems.length || !r.counts) {
@@ -1290,7 +1350,7 @@ export async function proofLoop(o: LoopOptions): Promise<RunState> {
     s.summary =
       [
         pb && `${pb} product bug(s) routed to the run report`,
-        td && `${td} test defect(s) reported; the loop does not edit tests, so it stops here`,
+        td && `${td} test defect(s) reported; the loop does not edit tests: fix the script, then start a new run`,
         last.unnamed && `${last.unnamed} failure(s) with no dossier`,
       ]
         .filter(Boolean)
@@ -1311,7 +1371,7 @@ export async function proofLoop(o: LoopOptions): Promise<RunState> {
     return finish(s, o.store);
   }
   const prev = last.counts!;
-  const out = await runRound(project, cfg, s, deadline, o.signal, progress);
+  const out = await runRound(project, cfg, s, deadline, o.signal, progress, o.skipLoosenGate);
   absorbRound(s, out);
   const r = out.round;
   const wholeClean =
@@ -1386,7 +1446,7 @@ export function renderReport(s: RunState): string {
     `- started: ${new Date(s.createdAt).toISOString()}; updated: ${new Date(s.updatedAt).toISOString()}`,
     `- routes: run report (on, the only route built); GitHub issue (proof.routes.githubIssue): ${s.routes.githubIssue ? 'ON — not built in this version (FAILED step)' : 'off'}; agent-say message (proof.routes.agentSay): ${s.routes.agentSay ? 'ON — not built in this version (FAILED step)' : 'off'}`,
     `- env guard: ${skipEnvGuard() ? 'SKIPPED (SKIP_ENV_GUARD=1)' : keepEnv() ? 'env.up on, env.down skipped (KEEP_ENV=1)' : 'env.up and env.down on'}`,
-    s.record ? `- proof record: ${s.record} (evidence, not attestation: CI recomputes the tree id and re-runs)` : '- proof record: none',
+    s.record ? `- proof record: ${s.record} (evidence, not attestation: nothing re-checks it; to rely on it, recompute the tree id and re-run the suite)` : '- proof record: none',
     '',
     '## Rounds',
   ];
@@ -1408,7 +1468,7 @@ export function renderReport(s: RunState): string {
   section('Product bugs (routed here: the run report)', 'The loop never touches these. The spec stays byte-for-byte as it is.', byVerdict('PRODUCT_BUG'));
   section(
     'Test defects (reported; the loop stopped)',
-    'The loop never edits a test. Fix the script by hand; the anti-loosening gate that checks such a fix is Stage 6.',
+    'The loop never edits a test: fix the script, then start a new run. That run\'s anti-loosening gate checks the fix against HEAD before the suite runs.',
     byVerdict('TEST_DEFECT'),
   );
   section('Called FLAKE', s.flakes.length ? 'Confirmed: the unchanged rerun passed.' : 'NOT confirmed as flakes.', byVerdict('FLAKE'));
@@ -1447,7 +1507,7 @@ export function renderResult(s: RunState, how: 'mcp' | 'cli'): string {
     ids.forEach((id, i) => lines.push(dossierBlock(id, s.failures[id], undefined, i < DOSSIERS_SHOWN), ''));
     lines.push(
       'A verdict only routes: it never changes a count, never edits a test, and can never make this run green.',
-      '- TEST_DEFECT: reported, and the run stops (the loop does not edit tests).',
+      '- TEST_DEFECT: reported, and the run stops (the loop does not edit tests): fix the script, then start a new run.',
       '- PRODUCT_BUG: written to the run report for a human.',
       '- FLAKE: the suite is rerun unchanged, once; it is a flake only if that rerun passes, and a flaky run earns no proof record.',
       'Classify by evidence (suite_methodology { topic: "audit" }), never by error text alone.',

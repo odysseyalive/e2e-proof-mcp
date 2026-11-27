@@ -5,6 +5,10 @@
  *
  *   e2e-proof [--project DIR]                    run the suite; stop at failures with ids
  *   e2e-proof [--project DIR] --verdicts FILE    route the verdicts for that run
+ *   e2e-proof [--project DIR] --prove-tests [--commit REV]
+ *                                                the proof rule (src/proof-rule.ts): the tests
+ *                                                REV (default HEAD) adds or changes fail on its
+ *                                                parent and pass on REV; exit 0 PROVEN, 1 NOT PROVEN
  *
  * The verdict file is the person's own: exactly { "run": "<run id>", "verdicts":
  * { "<fail id>": "TEST_DEFECT" | "PRODUCT_BUG" | "FLAKE" | { "verdict": …,
@@ -24,23 +28,30 @@ import fs from 'node:fs';
 import os from 'node:os';
 
 import { FileStore, VERDICT_FILE_MAX_BYTES, parseVerdictFile, proofLoop, renderResult, resolveProject } from './proof.js';
+import { proveTests } from './proof-rule.js';
 
 const USAGE = `usage:
   e2e-proof [--project DIR]                   run the project's e2e suite (e2e-suite.config.json proof.run) to an end
   e2e-proof [--project DIR] --verdicts FILE   route the verdicts for the run that stopped at "needs adjudication"
+  e2e-proof [--project DIR] --prove-tests [--commit REV]
+                                              the proof rule: the tests REV (default HEAD) adds or changes must fail
+                                              on its parent and pass on REV, each side in a temporary git worktree
 
 verdict file: { "run": "<run id>", "verdicts": { "<fail id>": "TEST_DEFECT" | "PRODUCT_BUG" | "FLAKE" } }
 exit: 0 green with a proof record; 1 not green; 3 needs a verdict; 2 usage, config or refusal; 128+n a signal.
+--prove-tests exit: 0 PROVEN; 1 NOT PROVEN; 2 usage, config or refusal.
 `;
 
 interface CliOptions {
   project?: string;
   verdicts?: string;
+  proveTests: boolean;
+  commit?: string;
   help: boolean;
 }
 
 export function parseProofArgs(argv: string[]): CliOptions {
-  const o: CliOptions = { help: false };
+  const o: CliOptions = { help: false, proveTests: false };
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     const [flag, inline] = tok.includes('=') ? [tok.slice(0, tok.indexOf('=')), tok.slice(tok.indexOf('=') + 1)] : [tok, undefined];
@@ -51,9 +62,13 @@ export function parseProofArgs(argv: string[]): CliOptions {
     };
     if (flag === '--project') o.project = value();
     else if (flag === '--verdicts') o.verdicts = value();
+    else if (flag === '--prove-tests' && inline === undefined) o.proveTests = true;
+    else if (flag === '--commit') o.commit = value();
     else if (flag === '-h' || flag === '--help') o.help = true;
     else throw new Error(`unknown argument ${tok}`);
   }
+  if (o.commit !== undefined && !o.proveTests) throw new Error('--commit goes with --prove-tests');
+  if (o.proveTests && o.verdicts !== undefined) throw new Error('--prove-tests and --verdicts do not go together');
   return o;
 }
 
@@ -98,6 +113,12 @@ export async function proofMain(argv: string[]): Promise<number> {
   const signalCode = () => (got ? 128 + (os.constants.signals[got] ?? 0) : 1);
   try {
     const project = resolveProject(o.project);
+    if (o.proveTests) {
+      const res = await proveTests(project, o.commit ?? 'HEAD', ac.signal, say);
+      process.stdout.write(`${res.lines.join('\n')}\n`);
+      if (got) return signalCode();
+      return res.proven ? 0 : 1;
+    }
     const verdicts = o.verdicts ? parseVerdictFile(readVerdictFile(o.verdicts)) : undefined;
     const s = await proofLoop({ project, verdicts, store: new FileStore(), signal: ac.signal, progress: say });
     process.stdout.write(`${renderResult(s, 'cli')}\n`);

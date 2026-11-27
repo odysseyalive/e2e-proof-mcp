@@ -28,6 +28,7 @@ import path from 'node:path';
 
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
+import { productHasLiteral, readSuiteFilesLenient } from '../change-paths.js';
 import { SlotError, acquireSlot, capWorkers, heldByAncestor, holderEnv, type SlotHandle } from '../e2e-slot.js';
 import { wrapUntrusted } from '../exfil.js';
 import { addE2eScripts, DRIVERS, scaffold, SUITE_TEMPLATE_DIR, E2E_RUN_NOTE, type Driver } from '../scaffold.js';
@@ -815,6 +816,63 @@ function runPlaywright(
   });
 }
 
+/*
+ * The stale-literal hint (plan Stage 6, box 5). A failing step that waited for a literal
+ * text, when no product file has that text, most likely waits for something the product no
+ * longer says: tmux-revive's twins tier waited two days for "be folded" after the panel
+ * stopped printing it. The hint is a HEADER line on that failing dossier only. It is never a
+ * verdict and never changes a count: the caller still adjudicates.
+ *
+ * Where a literal is read from, in the suite-authored failure text (fixed, narrow). Every
+ * pattern is anchored to a WHOLE LINE that the spec's own assertion prints, so text a page
+ * puts in the call log ("locator resolved to <…>", which quotes the page's HTML) never
+ * matches:
+ *   - `settle: waited for TEXT`             lib/goldens.sh settle, when it times out
+ *   - `Expected string: "TEXT"`             Playwright toHaveText / toContainText
+ *   - `Expected substring: "TEXT"`
+ *   - `Locator: getByText('TEXT')`          Playwright's locator line, or its call-log line
+ *   - `- waiting for getByText('TEXT')`     (an options object after the text is allowed)
+ * The literal is untrusted. productHasLiteral (src/change-paths.ts) greps for it as one
+ * fixed-string argv item after -e, and the hint NEVER quotes it: the header line is a fixed
+ * server sentence, and the literal stays in the fenced error body below it.
+ */
+const AWAITED = [
+  /^[ \t]*settle: waited for (.+)$/gm,
+  /^[ \t]*Expected (?:string|substring): "((?:[^"\\\n]|\\.)*)"[ \t]*$/gm,
+  /^[ \t]*(?:Locator:[ \t]+|-[ \t]+waiting for[ \t]+)getByText\((['"])((?:(?!\1)[^\\\n]|\\.)*)\1(?:,[ \t]*\{[^}\n]*\})?\)[ \t]*$/gm,
+];
+const AWAITED_MAX = 3;
+/** Failures given a hint, and the time all their greps may take together: synchronous work, bounded. */
+const HINT_FAILURES_MAX = 20;
+const HINT_BUDGET_MS = 15_000;
+const STALE_LITERAL_HINT =
+  'TEST-DEFECT HINT (not a verdict): this step waits for text that no product file has (tracked files ' +
+  'outside the test set; the text is in the error below). The test may wait for text the product no longer shows.';
+
+function awaitedLiterals(error: string): string[] {
+  const out = new Set<string>();
+  for (const re of AWAITED) {
+    for (const m of error.matchAll(re)) {
+      const raw = m[m.length - 1] ?? '';
+      out.add(re === AWAITED[0] ? raw : raw.replace(/\\(["'\\])/g, '$1'));
+    }
+  }
+  return [...out].slice(0, AWAITED_MAX);
+}
+
+/**
+ * The header hint for one failing dossier, or '' (no literal, all present, not a repository,
+ * or past the deadline). A fixed sentence: it never carries the suite's text.
+ */
+function staleLiteralHint(cwd: string, error: string, suiteFiles: string[] | undefined, deadline: number): string {
+  for (const lit of awaitedLiterals(error)) {
+    const left = deadline - Date.now();
+    if (left <= 0) return '';
+    if (productHasLiteral(cwd, lit, suiteFiles, left) === false) return STALE_LITERAL_HINT;
+  }
+  return '';
+}
+
 const SLOT_WAIT_DEFAULT_MS = 30 * 60_000;
 const SLOT_WAIT_MAX_MS = 4 * 3_600_000;
 const SLOT_HEARTBEAT_MS = 8_000; // under the client's 30 s idle cut (see startHeartbeat, src/tools/session.ts)
@@ -947,6 +1005,9 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
       };
     }
 
+    const suiteFiles = readSuiteFilesLenient(cwd);
+    const hintDeadline = Date.now() + HINT_BUDGET_MS;
+    const hints = failures.map((f, i) => (i < HINT_FAILURES_MAX ? staleLiteralHint(cwd, f.error, suiteFiles, hintDeadline) : ''));
     const dossiers = failures
       .map(
         (f, i) =>
@@ -955,6 +1016,8 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
           `location:    ${f.location}\n` +
           `status:      ${f.status}${f.retries === undefined ? '' : ` (retries: ${f.retries}, ${Math.round(f.durationMs ?? 0)}ms)`}\n` +
           `attachments: ${f.attachments.map((a) => `${a.name} → ${a.path}`).join('; ') || '(none)'}\n` +
+          // Only when it fires, so a dossier without a hint is byte-identical to before.
+          (hints[i] ? `hint:        ${hints[i]}\n` : '') +
           // The dossier headers above are one line each and carry no markup. For TAP
           // and check() logs they are this server's own words. For Playwright the
           // values come from the report, so parseReport neutralized them first:

@@ -28,6 +28,10 @@
 
   "masks": [],
 
+  "changes": {
+    "surfaces": []
+  },
+
   "proof": {
     "run": [],
     "report": "",
@@ -39,6 +43,7 @@
   },
 
   "_doc": {
+    "changes.surfaces": "Git pathspecs (for example \":(glob)src/cli/**\") naming the user-visible surface. .claude/skills/test-suite/lib/gate.mjs coverage reports a change to a matching path when no test file changed in the same change. Empty: the coverage check does nothing. Removing an entry is reported by gate.mjs loosen.",
     "env.up": "Shell command that puts the SITE into test mode before a run (e.g. flip a flag + reload the app server). Leave empty if the site needs no mode switch. Must be idempotent. If your app caches config per worker process, the command MUST include the reload (stale-worker lesson).",
     "env.down": "Shell command that restores normal mode after the run. Skipped when KEEP_ENV=1; both are skipped when SKIP_ENV_GUARD=1.",
     "env.verifyUrl": "Optional URL fetched after env.up; the run aborts if it is unreachable.",
