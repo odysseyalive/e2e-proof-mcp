@@ -172,12 +172,15 @@ function listTree(dir, base = dir) {
 }
 
 const SKILL = path.join('skills', 'test-suite');
-// The whole terminal/cli file set: the neutral skill (both copies) and the config.
+// The whole terminal/cli file set: the neutral skill and its sandbox library (both copies) and the config.
 const NEUTRAL_FILES = ['e2e-suite.config.json'].concat(
   ...['.claude', '.agents'].map((root) =>
-    ['SKILL.md', path.join('references', 'methodology.md'), path.join('references', 'audit-workflow.md')].map((f) =>
-      path.join(root, SKILL, f),
-    ),
+    [
+      'SKILL.md',
+      path.join('references', 'methodology.md'),
+      path.join('references', 'audit-workflow.md'),
+      path.join('lib', 'sandbox.sh'),
+    ].map((f) => path.join(root, SKILL, f)),
   ),
 );
 
@@ -201,7 +204,7 @@ test('driver browser (default and explicit) writes the whole template tree, byte
 });
 
 for (const driver of ['terminal', 'cli']) {
-  test(`driver ${driver} writes only the neutral skill + config, mirrored, with no web terms or npm scripts`, async () => {
+  test(`driver ${driver} writes only the neutral skill, sandbox library + config, mirrored, with no web terms or npm scripts`, async () => {
     await withTmpAsync(async (out) => {
       const pkg = '{\n  "name": "x",\n  "version": "1.0.0"\n}\n';
       fs.writeFileSync(path.join(out, 'package.json'), pkg);

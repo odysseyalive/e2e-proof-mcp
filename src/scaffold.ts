@@ -42,8 +42,8 @@ const NEUTRAL_SKILL_TEMPLATE_DIR = path.resolve(
 
 /**
  * What a suite drives. `browser` is the Playwright suite. `terminal` and `cli`
- * get only the driver-neutral suite, skill and config for now; their runner,
- * sandbox and shell library come in a later stage.
+ * get the driver-neutral suite, skill and config, and the sandbox library; their
+ * runner and shell helper library come in a later stage.
  */
 export const DRIVERS = ['browser', 'terminal', 'cli'] as const;
 export type Driver = (typeof DRIVERS)[number];
@@ -59,6 +59,7 @@ const NEUTRAL_MANIFEST: ReadonlyArray<{ dir: string; rel: string }> = [
   { dir: NEUTRAL_SKILL_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'SKILL.md') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'references', 'methodology.md') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'references', 'audit-workflow.md') },
+  { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'sandbox.sh') },
 ];
 
 /**

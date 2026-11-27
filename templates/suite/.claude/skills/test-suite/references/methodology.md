@@ -73,4 +73,17 @@ suspecting product code.
 - Serial workers by default when tests reconcile against a shared backend.
 - After any suite-infrastructure change, re-run a known-green slice before trusting new
   results.
+
+## 8. One clock for every run
+
+Output that shows the time (an age, a "last seen", a date line) differs on every run
+unless the time is fixed. So the sandbox (`lib/sandbox.sh`, for terminal and cli suites)
+exports a clock of the project's own: `<PROJECT>_NOW`, where `<PROJECT>` is the config's
+`project` field uppercased, with every character other than A-Z, 0-9 and `_` turned into
+`_` (`my-app` gives `MY_APP_NOW`). Its value is `sandbox.now` in `e2e-suite.config.json`,
+whole seconds since 1970.
+
+A terminal or cli check, and anything it runs that shows a time, MUST read the current
+time from `<PROJECT>_NOW`, never from the system clock. Then every run sees the same time
+and the same output. The pattern is tmux-revive's `REVIVE_PANEL_NOW`.
 <!-- /origin -->

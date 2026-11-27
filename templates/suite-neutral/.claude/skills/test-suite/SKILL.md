@@ -9,9 +9,11 @@ End-to-end checks that drive the real __PROJECT_NAME__ program through the
 `__DRIVER__` driver, built on the e2e-proof-mcp methodology pack: the environment set
 up before every run, evidence-first failure adjudication, and a scripts-only audit boundary.
 
-The `__DRIVER__` driver's own tooling (its runner, the sandbox that keeps a run off the
-real home directory and config, and the shell helper library) ships in a later
-e2e-proof-mcp release. Until then, write checks with the project's own test runner
+The sandbox that keeps a run off the real home directory and config ships with this
+suite: a check script sources `lib/sandbox.sh` (its header shows how, and
+references/methodology.md § 8 covers the clock it sets). The `__DRIVER__` driver's
+runner and shell helper library ship in a later e2e-proof-mcp release. Until then,
+write checks with the project's own test runner
 (`node --test`, or a script that prints `pass`/`FAIL` lines ending `N passed, M failed`),
 run `env.up` / `env.down` from `e2e-suite.config.json` yourself around each run, and hand
 the report to `suite_audit({ reportPath })`.

@@ -120,8 +120,18 @@ export function isLocalTarget(host: string): boolean {
 // ── provenance framing ────────────────────────────────────────────────────────
 
 const CLOSE_TAG = '</untrusted-content>';
-// Any spelling a reader could take for CLOSE_TAG: case and inner whitespace vary.
-const CLOSE_TAG_ANY = /<\s*\/\s*untrusted-content\s*>/i;
+// Matches the PREFIX `</untrusted-content`, in any case, with whitespace after
+// `<` and `/`, whatever follows it: attributes (`</untrusted-content x="1">`),
+// `</untrusted-content/>`, junk before the `>`, or no `>` at all. An HTML parser
+// ends the element at the attribute, self-closing and junk forms; the spaced
+// and `>`-less ones are caught because a model may read them as a close
+// anyway. Text after the prefix stays in the body,
+// and the replacement holds no `<` or `>`, so joining cannot make a new tag.
+// It does NOT catch look-alike characters: a zero-width space inside the name,
+// a long s (U+017F; `i` without `u` does not fold it to `s`), or fullwidth
+// `＜／＞`. Those are not the ASCII CLOSE_TAG, but a model may still read them
+// as one.
+const CLOSE_TAG_ANY = /<\s*\/\s*untrusted-content/i;
 
 /**
  * The one-line form, appended to upstream `browser_*` results. Those return

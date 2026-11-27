@@ -21,6 +21,11 @@
     "fail4xx": false
   },
 
+  "sandbox": {
+    "refuseIfSet": ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "TMUX", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"],
+    "now": 1795000000
+  },
+
   "_doc": {
     "env.up": "Shell command that puts the SITE into test mode before a run (e.g. flip a flag + reload the app server). Leave empty if the site needs no mode switch. Must be idempotent. If your app caches config per worker process, the command MUST include the reload (stale-worker lesson).",
     "env.down": "Shell command that restores normal mode after the run. Skipped when KEEP_ENV=1; both are skipped when SKIP_ENV_GUARD=1.",
@@ -28,6 +33,8 @@
     "env.verifyAbsent": "Optional substring that must NOT appear in the verifyUrl response body once test mode is up (e.g. the text of your login gate). Catches a mode switch that silently did not take effect.",
     "integrity.mode": "enforce | report | off — default for the page-integrity gate (per-spec override: test.use({ pageIntegrity })).",
     "integrity.allow": "Regex strings matched against '<kind> <detail>' of an integrity finding to suppress it. Grandfather known-latent artifacts here — and track each entry somewhere reviewable so the list shrinks.",
-    "errorCapture.*": "Regex strings for third-party noise (analytics beacons etc.); capture is report-only and never fails tests."
+    "errorCapture.*": "Regex strings for third-party noise (analytics beacons etc.); capture is report-only and never fails tests.",
+    "sandbox.refuseIfSet": "Variables that make the sandbox (.claude/skills/test-suite/lib/sandbox.sh, for terminal and cli suites) refuse to start when any of them is set, even empty: each can point a run at the real config, state or tmux server. Run the suite with them unset (env -u NAME ...). Taking a name out is this project's decision; note why where it can be reviewed.",
+    "sandbox.now": "The injected clock, in whole seconds since 1970. The sandbox exports it as <PROJECT>_NOW: the project field uppercased, every character other than A-Z, 0-9 and _ turned into _, then _NOW (project my-app gives MY_APP_NOW). Code under test reads the time from that variable, so every run sees the same time."
   }
 }
