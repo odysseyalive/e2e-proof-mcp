@@ -215,7 +215,13 @@ const auditDefinition: Tool = {
 };
 
 interface FailureDossier {
-  /** Server-authored for TAP and check logs; the suite's own name for the test rides in `error`. */
+  /**
+   * The header fields (test, location, project, status, attachments) are printed
+   * OUTSIDE the fence. TAP and check logs fill them with server-authored text and
+   * put the suite's own name for the test in `error`. The Playwright parser fills
+   * them from the report, so it passes each value through headerText(), finite()
+   * or playwrightStatus() first.
+   */
   test: string;
   location: string;
   project: string;
@@ -225,7 +231,11 @@ interface FailureDossier {
   durationMs?: number;
   /** Suite-authored text, ANSI-stripped and already truncated. Quarantined when it is rendered. */
   error: string;
-  /** The `source` label of the quarantine fence. Server-authored only. */
+  /**
+   * The `source` label of the quarantine fence. Server-authored for TAP and check
+   * logs. For Playwright it carries the spec's file, line and column, neutralized as
+   * the header's `location` is.
+   */
   fence: string;
   attachments: { name: string; path: string }[];
 }
@@ -256,6 +266,39 @@ const stripAnsi = (s: string) =>
 /** The cap on one failure's quarantined text, applied BEFORE the fence (see auditHandler). */
 const ERROR_MAX = 1200;
 
+/** The cap on one report-derived header value. */
+const HEADER_MAX = 300;
+
+/**
+ * A report-derived value for a dossier HEADER, which is printed outside the fence.
+ * Control characters, line separators and bidi overrides become spaces, so a value
+ * cannot start a line of its own and forge a `--- FAILURE` marker or a rubric line.
+ * `<` and `>` are entity-encoded, so no spelling of the fence delimiter survives.
+ */
+const headerText = (v: unknown): string => {
+  const s = stripAnsi(String(v ?? ''))
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  // A cut value says so: a silently shortened attachment path names a file that is not there.
+  return s.length > HEADER_MAX ? `${s.slice(0, HEADER_MAX)}\u2026 (cut)` : s;
+};
+
+/** A report-derived number: anything that is not a finite number is 0. */
+const finite = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/** Every status a Playwright JSON report gives a test or a result. */
+const PLAYWRIGHT_STATUSES = new Set([
+  'expected', 'unexpected', 'flaky', 'skipped', 'passed', 'failed', 'timedOut', 'interrupted',
+]);
+
+/** A report-derived status, kept only when it is one Playwright writes. */
+const playwrightStatus = (s: unknown): string =>
+  typeof s === 'string' && PLAYWRIGHT_STATUSES.has(s) ? s : 'unknown';
+
 /** Recursively collect failure dossiers + totals from a Playwright JSON report. */
 function parseReport(report: unknown): { total: number; passed: number; failures: FailureDossier[] } {
   let total = 0;
@@ -268,24 +311,33 @@ function parseReport(report: unknown): { total: number; passed: number; failures
       for (const spec of suite.specs ?? []) {
         for (const t of spec.tests ?? []) {
           total++;
-          const last = t.results?.[t.results.length - 1];
+          const results: any[] = Array.isArray(t.results) ? t.results : [];
+          const last = results[results.length - 1];
           // Passed means a result that ran: no results, or a skipped last result, is not a pass.
           if (last && last.status !== 'skipped' && (last.status === 'passed' || t.status === 'expected')) passed++;
           const ok = t.status === 'expected' || t.status === 'skipped' || last?.status === 'passed';
-          if (ok || !last) continue;
-          const err = last.errors?.[0] ?? last.error;
+          // Fail closed: a test that is not positively ok is a failure even with no
+          // result to quote. Skipping it counted it in `total` and nowhere else.
+          if (ok) continue;
+          const err = last?.errors?.[0] ?? last?.error;
+          // Every header value is report-derived here: headerText() keeps each one
+          // a single line with no markup, before it reaches the dossier header.
+          const location = `${headerText(spec.file)}:${finite(spec.line)}:${finite(spec.column)}`;
           failures.push({
-            test: [suite.title, spec.title].filter(Boolean).join(' › ') || spec.title,
-            location: `${spec.file}:${spec.line}:${spec.column}`,
-            project: t.projectName ?? '',
-            status: last.status ?? t.status,
-            retries: (t.results?.length ?? 1) - 1,
-            durationMs: last.duration ?? 0,
-            error: stripAnsi(String(err?.message ?? err?.value ?? 'unknown error')).slice(0, ERROR_MAX),
-            fence: `playwright failure: ${spec.file}:${spec.line}:${spec.column}`,
-            attachments: (last.attachments ?? [])
-              .filter((a: any) => a.path)
-              .map((a: any) => ({ name: a.name, path: a.path })),
+            test: headerText([suite.title, spec.title].filter(Boolean).join(' › ') || spec.title),
+            location,
+            project: headerText(t.projectName),
+            status: playwrightStatus(last?.status ?? t.status),
+            retries: Math.max(0, results.length - 1),
+            durationMs: finite(last?.duration),
+            error: last
+              ? stripAnsi(String(err?.message ?? err?.value ?? 'unknown error')).slice(0, ERROR_MAX)
+              : 'The report records no result for this test, so there is no failure message to quote. ' +
+                'It was interrupted, never ran, or the report was cut. It is not a pass.',
+            fence: `playwright failure: ${location}`,
+            attachments: (Array.isArray(last?.attachments) ? last.attachments : [])
+              .filter((a: any) => a?.path)
+              .map((a: any) => ({ name: headerText(a.name), path: headerText(a.path) })),
           });
         }
       }
@@ -898,7 +950,12 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
           `location:    ${f.location}\n` +
           `status:      ${f.status}${f.retries === undefined ? '' : ` (retries: ${f.retries}, ${Math.round(f.durationMs ?? 0)}ms)`}\n` +
           `attachments: ${f.attachments.map((a) => `${a.name} → ${a.path}`).join('; ') || '(none)'}\n` +
-          // The dossier headers above are this server's own words. `f.error` is
+          // The dossier headers above are one line each and carry no markup. For TAP
+          // and check() logs they are this server's own words. For Playwright the
+          // values come from the report, so parseReport neutralized them first:
+          // headerText() for text, finite() for numbers, an allow-list for status.
+          // A value can say anything, but it cannot end its line, forge a marker,
+          // or close a fence. `f.error` is
           // a Playwright failure message (page content, DOM fragments and
           // selectors that the site under test chose), or a TAP point with its
           // YAML diagnostics, or a check() FAIL line with the output before it:
@@ -911,7 +968,8 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
           // Wrapped HERE and not at the `error:` assignment in each parser: the
           // stripAnsi().slice() there must stay the outermost operation, so a
           // truncation can never cut a delimiter in half. `f.fence` is the
-          // parser's server-authored label, never report text.
+          // parser's label: server-authored for TAP and check, and for Playwright
+          // the spec's location, neutralized as the header's location is.
           `error:\n` +
           wrapUntrusted(f.error, f.fence),
       )
