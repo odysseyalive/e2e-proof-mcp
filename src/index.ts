@@ -172,15 +172,15 @@ function buildInstructions(
         'desktop/phone, light/dark clips into one job folder (.webm + .png poster; .mp4/.gif/before-after with ' +
         'ffmpeg). movie_script_save keeps steps for re-runs; movie_list shows paths and sizes. ' +
         'Own browser, NOT queued. A job ends once its clips are delivered and verified, then movie_clean: with ' +
-        'Artifact tools, add them to this work\'s Artifact and confirm its files list shows them; ' +
-        'else publish elsewhere or keep durable copies outside the job folder. ' +
+        'Artifact tools, add them to the claude.ai Artifact this work already has and confirm its files list shows them; ' +
+        'else publish elsewhere or keep durable local copies outside the job folder. ' +
         'movie_record\'s share line has the steps.',
     );
   }
   if (names.has('term_start')) {
     lines.push(
       '',
-      'TERMINAL: term_start/term_keys/term_shot/term_settle/term_stop drive a program in a sandboxed tmux pane (stdio only).',
+      'TERMINAL: the term_* tools drive a program in a sandboxed tmux pane (stdio only).',
     );
   }
   lines.push(
@@ -268,6 +268,12 @@ const ALWAYS_DENIED = new Set([
   'term_shot',
   'term_settle',
   'term_stop',
+  // proof_run runs the project's own commands (e2e-suite.config.json proof.run,
+  // env.up, env.down) through the e2e slot, as the user (src/proof.ts): code
+  // execution with no human gate, the browser_run_code_unsafe / term_* class.
+  // Local stdio only; proofRunHandler also refuses any ctx.trust but 'stdio', so
+  // this entry is defence in depth. scripts/test-remote.mjs anchors it on both tiers.
+  'proof_run',
 ]);
 const CLOUD_DENIED = new Set([
   'session_login',
@@ -487,6 +493,16 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
   term_stop:
     'stopHandler (src/tools/term.ts) returns a fixed stopped/not-running/identity-check sentence about ' +
     'the caller\'s own session id; paths go to the server log, never the result. Nothing is read from the pane.',
+  proof_run:
+    'proofRunHandler returns renderResult(s, \'mcp\') (src/proof.ts), a SERVER-authored envelope: the run ' +
+    'status and summary, the run-report and proof-record paths this server chose, its own failed-step ' +
+    'sentences (a child\'s error text and a config value inside them go through clip, which applies plain), ' +
+    'and the needs-adjudication list of fail ids it generated. Each per-failure dossier the model ' +
+    'adjudicates is built by dossierBlock (src/proof.ts): the suite-authored failure text is cut to ' +
+    'DOSSIER_MAX and then handed to wrapUntrusted, and a model-written verdict reason is fenced the same ' +
+    'way. The header lines left unfenced (test, location, status, attachments) are kept by readAudit only ' +
+    'from suite_audit\'s server-authored lines outside its fences, after plain strips control characters ' +
+    'and markup.',
 };
 
 /**

@@ -162,7 +162,7 @@ function ensureDirs(): void {
 
 // ── tickets ─────────────────────────────────────────────────────────────────
 
-export type SlotVia = 'cli' | 'detached' | 'suite_audit';
+export type SlotVia = 'cli' | 'detached' | 'suite_audit' | 'proof_run';
 
 export interface Ticket {
   id: string;

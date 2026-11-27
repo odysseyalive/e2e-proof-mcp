@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { scaffold, SUITE_TEMPLATE_DIR } from '../dist/scaffold.js';
+import { loadConfig } from '../dist/proof.js';
 import { suiteMethodologyTool, suiteScaffoldTool } from '../dist/tools/suite.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -33,12 +34,15 @@ const KEY_FILES = [
   path.join('.claude', 'skills', 'test-suite', 'references', 'web-driver.md'),
   path.join('.claude', 'skills', 'test-suite', 'references', 'authoring-workflow.md'),
   path.join('.claude', 'skills', 'test-suite', 'references', 'audit-workflow.md'),
+  path.join('.claude', 'skills', 'steward', 'SKILL.md'),
   // Codex reads project skills only from .agents/skills, so the skill is mirrored there.
   path.join('.agents', 'skills', 'test-suite', 'SKILL.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'methodology.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'web-driver.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'authoring-workflow.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'audit-workflow.md'),
+  path.join('.agents', 'skills', 'steward', 'SKILL.md'),
+  '.gitignore',
 ];
 
 function withTmp(fn) {
@@ -172,9 +176,10 @@ function listTree(dir, base = dir) {
 }
 
 const SKILL = path.join('skills', 'test-suite');
-// The whole terminal/cli file set: the neutral skill, its sandbox and shell helper library (both
-// copies) and the config.
-const NEUTRAL_FILES = ['e2e-suite.config.json'].concat(
+// The whole terminal/cli file set: the neutral skill, its sandbox and shell helper library, the
+// steward skill (both copies of each), the config, and the .gitignore that names .e2e-proof/runs/.
+const STEWARD = path.join('skills', 'steward', 'SKILL.md');
+const NEUTRAL_FILES = ['e2e-suite.config.json', '.gitignore', path.join('.claude', STEWARD), path.join('.agents', STEWARD)].concat(
   ...['.claude', '.agents'].map((root) =>
     [
       'SKILL.md',
@@ -194,11 +199,13 @@ test('driver browser (default and explicit) writes the whole template tree, byte
     withTmp((b) => {
       const byDefault = suiteScaffold({ session: 'acme', project: 'shopfront', out: a });
       const explicit = suiteScaffold({ session: 'acme', project: 'shopfront', out: b, driver: 'browser' });
-      const expected = listTree(SUITE_TEMPLATE_DIR).flatMap((rel) =>
-        rel.startsWith(path.join('.claude', 'skills') + path.sep)
-          ? [rel, path.join('.agents', rel.slice('.claude'.length + 1))]
-          : [rel],
-      );
+      const expected = listTree(SUITE_TEMPLATE_DIR)
+        .flatMap((rel) =>
+          rel.startsWith(path.join('.claude', 'skills') + path.sep)
+            ? [rel, path.join('.agents', rel.slice('.claude'.length + 1))]
+            : [rel],
+        )
+        .concat('.gitignore');
       assert.deepEqual([...byDefault].sort(), [...expected].sort());
       assert.deepEqual(explicit, byDefault);
       for (const rel of byDefault) {
@@ -271,3 +278,119 @@ async function withTmpAsync(fn) {
     fs.rmSync(out, { recursive: true, force: true });
   }
 }
+
+/* ---- the proof loop's side of the scaffold (Stage 5 Part B2) ---------- */
+
+const ALL_DRIVERS = ['browser', 'terminal', 'cli'];
+const RUNS_LINE = '.e2e-proof/runs/';
+const count = (body, line) => body.split('\n').filter((l) => l === line).length;
+
+test('every driver writes the steward skill, mirrored, telling a watch to run e2e-proof and read its report', () => {
+  for (const driver of ALL_DRIVERS) {
+    withTmp((out) => {
+      const written = suiteScaffold({ project: 'shopfront', out, driver });
+      for (const root of ['.claude', '.agents']) assert.ok(written.includes(path.join(root, STEWARD)), `${driver}: no ${root}/${STEWARD}`);
+      const body = fs.readFileSync(path.join(out, '.claude', STEWARD), 'utf8');
+      assert.equal(fs.readFileSync(path.join(out, '.agents', STEWARD), 'utf8'), body, `${driver}: steward mirror differs`);
+      assert.match(body, /^---\nname: steward\ndescription: /, `${driver}: steward frontmatter`);
+      for (const tok of ['shopfront', '    e2e-proof\n', 'Any other exit is not proven', '.e2e-proof/runs/<run-id>/report.md', '.e2e-proof/proof/<run-id>.json', 'not an attestation']) {
+        assert.ok(body.includes(tok), `${driver}: steward skill missing ${JSON.stringify(tok)}`);
+      }
+      assert.ok(!/npx e2e-proof/.test(body), 'steward must name the bare e2e-proof command');
+      const hit = body.match(WEB_TERMS);
+      assert.equal(hit, null, `steward skill carries the browser term ${hit?.[0]}`);
+    });
+  }
+});
+
+test('the config proof section is exactly what src/proof.ts loadConfig reads, routes off, run empty until set', () => {
+  const cwd = process.cwd();
+  for (const driver of ALL_DRIVERS) {
+    withTmp((out) => {
+      suiteScaffold({ out, driver });
+      const file = path.join(out, 'e2e-suite.config.json');
+      const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.deepEqual(Object.keys(cfg.proof).sort(), ['report', 'routes', 'run', 'suiteFiles']);
+      assert.deepEqual(cfg.proof.routes, { githubIssue: false, agentSay: false });
+      assert.deepEqual(cfg.proof.run, []);
+      for (const k of ['proof.run', 'proof.report', 'proof.suiteFiles', 'proof.routes']) assert.ok(cfg._doc[k], `_doc has no ${k}`);
+      assert.match(cfg._doc['proof.run'], /BARE/);
+      assert.match(cfg._doc['proof.run'], /do NOT wrap it in the slot/);
+      assert.match(cfg._doc['proof.run'], /self-deadlock/);
+      assert.match(cfg._doc['proof.routes'], /default OFF/);
+      assert.match(cfg._doc['proof.routes'], /human decision \(G4\)/);
+      assert.match(cfg._doc['proof.routes'], /not built in this version/);
+      // file-roots: the cwd is the root a project must be inside.
+      process.chdir(out);
+      try {
+        // Empty run fails closed with the loader's own message, for every driver.
+        assert.throws(() => loadConfig(out), /proof\.run must be a non-empty argv array/);
+        cfg.proof.run = ['node', 'check.mjs'];
+        fs.writeFileSync(file, JSON.stringify(cfg));
+        const loaded = loadConfig(out);
+        assert.deepEqual(loaded.run, ['node', 'check.mjs']);
+        assert.deepEqual(loaded.routes, { githubIssue: false, agentSay: false });
+        assert.equal(loaded.report, undefined, 'an empty proof.report means the loop picks the report path');
+        assert.deepEqual(loaded.suiteFiles, ['tests']);
+      } finally {
+        process.chdir(cwd);
+      }
+    });
+  }
+});
+
+test('the scaffold creates .gitignore with .e2e-proof/runs/ when there is none', () => {
+  for (const driver of ALL_DRIVERS) {
+    withTmp((out) => {
+      const written = suiteScaffold({ out, driver });
+      assert.ok(written.includes('.gitignore'), `${driver}: .gitignore not reported as written`);
+      assert.equal(count(fs.readFileSync(path.join(out, '.gitignore'), 'utf8'), RUNS_LINE), 1);
+    });
+  }
+});
+
+test('an existing .gitignore is appended to once, after its own last line, and never rewritten', () => {
+  withTmp((out) => {
+    fs.writeFileSync(path.join(out, '.gitignore'), 'node_modules/\ndist'); // no trailing newline
+    const written = suiteScaffold({ out });
+    const body = fs.readFileSync(path.join(out, '.gitignore'), 'utf8');
+    assert.ok(body.startsWith('node_modules/\ndist\n'), `own lines changed: ${JSON.stringify(body)}`);
+    assert.equal(count(body, RUNS_LINE), 1);
+    assert.ok(written.includes('.gitignore'));
+    // A forced re-scaffold finds the line and leaves the file byte-identical.
+    const again = suiteScaffold({ out, force: true });
+    assert.equal(fs.readFileSync(path.join(out, '.gitignore'), 'utf8'), body);
+    assert.ok(!again.includes('.gitignore'), 'an untouched .gitignore is not reported as written');
+  });
+});
+
+test('a .gitignore that already names the runs folder (any slash form) is left byte-identical', () => {
+  for (const line of ['.e2e-proof/runs/', '/.e2e-proof/runs/', '.e2e-proof/runs', '  /.e2e-proof/runs  ']) {
+    withTmp((out) => {
+      const own = `# mine\r\n${line}\r\n*.log\r\n`;
+      fs.writeFileSync(path.join(out, '.gitignore'), own);
+      const written = suiteScaffold({ out, driver: 'cli' });
+      assert.equal(fs.readFileSync(path.join(out, '.gitignore'), 'utf8'), own, `rewrote a .gitignore holding ${JSON.stringify(line)}`);
+      assert.ok(!written.includes('.gitignore'));
+    });
+  }
+});
+
+test('a .gitignore that is not a regular file stops the scaffold before anything is written', { skip: process.platform === 'win32' }, () => {
+  withTmp((out) => {
+    const target = path.join(out, 'elsewhere');
+    fs.writeFileSync(target, 'theirs\n');
+    fs.symlinkSync(target, path.join(out, '.gitignore'));
+    assert.throws(() => suiteScaffold({ out, driver: 'terminal' }), /\.gitignore is not a regular file/);
+    assert.deepEqual(fs.readdirSync(out).sort(), ['.gitignore', 'elsewhere']);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'theirs\n');
+  });
+});
+
+test('session_scaffold_tests (templates/e2e) leaves .gitignore alone', () => {
+  withTmp((out) => {
+    const written = scaffold({ out });
+    assert.ok(!written.includes('.gitignore'));
+    assert.ok(!fs.existsSync(path.join(out, '.gitignore')));
+  });
+});

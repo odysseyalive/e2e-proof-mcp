@@ -28,6 +28,16 @@
 
   "masks": [],
 
+  "proof": {
+    "run": [],
+    "report": "",
+    "suiteFiles": ["tests"],
+    "routes": {
+      "githubIssue": false,
+      "agentSay": false
+    }
+  },
+
   "_doc": {
     "env.up": "Shell command that puts the SITE into test mode before a run (e.g. flip a flag + reload the app server). Leave empty if the site needs no mode switch. Must be idempotent. If your app caches config per worker process, the command MUST include the reload (stale-worker lesson).",
     "env.down": "Shell command that restores normal mode after the run. Skipped when KEEP_ENV=1; both are skipped when SKIP_ENV_GUARD=1.",
@@ -38,6 +48,10 @@
     "errorCapture.*": "Regex strings for third-party noise (analytics beacons etc.); capture is report-only and never fails tests.",
     "sandbox.refuseIfSet": "Variables that make the sandbox (.claude/skills/test-suite/lib/sandbox.sh, for terminal and cli suites) refuse to start when any of them is set, even empty: each can point a run at the real config, state or tmux server. Run the suite with them unset (env -u NAME ...). Taking a name out is this project's decision; note why where it can be reviewed.",
     "sandbox.now": "The injected clock, in whole seconds since 1970. The sandbox exports it as <PROJECT>_NOW: the project field uppercased, every character other than A-Z, 0-9 and _ turned into _, then _NOW (project my-app gives MY_APP_NOW). Code under test reads the time from that variable, so every run sees the same time.",
-    "masks": "What may differ between two runs of the same screen, taken out before a capture is compared (mask, shot, twins and golden in .claude/skills/test-suite/lib/goldens.sh and lib/cli-goldens.sh, for terminal and cli suites): a list of { \"regex\": \"...\", \"replace\": \"...\" }, applied in order to each line. Unlike the other regex lists here, these are Python re patterns (mask.py applies them), and a line still carries its colour escapes, so a pattern across a colour change allows (?:\\x1b\\[[0-9;:]*m)* between. replace may name a group (\\1). Mask only what really varies (a pid, a measured time, a size): a mask that is too wide hides a real difference."
+    "masks": "What may differ between two runs of the same screen, taken out before a capture is compared (mask, shot, twins and golden in .claude/skills/test-suite/lib/goldens.sh and lib/cli-goldens.sh, for terminal and cli suites): a list of { \"regex\": \"...\", \"replace\": \"...\" }, applied in order to each line. Unlike the other regex lists here, these are Python re patterns (mask.py applies them), and a line still carries its colour escapes, so a pattern across a colour change allows (?:\\x1b\\[[0-9;:]*m)* between. replace may name a group (\\1). Mask only what really varies (a pid, a measured time, a size): a mask that is too wide hides a real difference.",
+    "proof.run": "The suite's BARE test command as an argv array, one string per word, never a shell string (for example [\"npx\", \"playwright\", \"test\"] for a browser suite, or the project's own test runner for a terminal or cli suite). e2e-proof and proof_run refuse to start while it is empty. The proof loop runs it under the machine-wide e2e slot itself, so do NOT wrap it in the slot CLI or an npm script that goes through the slot: the wrapped command waits behind the loop's own turn and the round times out (self-deadlock).",
+    "proof.report": "Optional path, inside the project, of the report the suite writes (a JSON or check() log suite_audit can read). Leave empty to have the suite write where the loop tells it: the loop sets E2E_PROOF_REPORT (and PLAYWRIGHT_JSON_OUTPUT) to a file under .e2e-proof/runs/<run-id>/. An absolute path, a path outside the project or one through a symlink is refused.",
+    "proof.suiteFiles": "Project-relative files or folders whose git blob ids go into the proof record (e2e-suite.config.json always does). Remove the key to hash every test-looking path instead (test/, tests/, e2e/, spec/, __tests__/, *.test.* and *.spec.*); an empty list hashes only this config.",
+    "proof.routes": "Where a failure judged a PRODUCT-BUG goes besides the run report (.e2e-proof/runs/<run-id>/report.md), which always gets it. githubIssue opens a GitHub issue; agentSay messages the owning session. Both default OFF (false). Turning one on is a human decision (G4), not one for an agent. Both are not built in this version: with one on, the loop reports a FAILED step, runs nothing, and the result is NOT_GREEN."
   }
 }

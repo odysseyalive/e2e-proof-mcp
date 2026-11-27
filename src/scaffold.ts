@@ -66,7 +66,21 @@ const NEUTRAL_MANIFEST: ReadonlyArray<{ dir: string; rel: string }> = [
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'cli-goldens.sh') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'mask.py') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'box.py') },
+  // What a /ship or /steward watch reads for "which checks matter": run e2e-proof.
+  { dir: SUITE_TEMPLATE_DIR, rel: path.join('.claude', 'skills', 'steward', 'SKILL.md') },
 ];
+
+/**
+ * The proof loop's run folders (src/proof.ts PROOF_DIR/runs) are local output: a
+ * suite scaffold makes sure the project's .gitignore names them. Proof records
+ * (.e2e-proof/proof/) are left alone.
+ */
+const PROOF_RUNS_IGNORE = '.e2e-proof/runs/';
+
+/** Whether a .gitignore body already has the runs line (with or without the leading or trailing slash). */
+function ignoresProofRuns(body: string): boolean {
+  return body.split(/\r?\n/).some((line) => line.trim().replace(/^\//, '').replace(/\/$/, '') === '.e2e-proof/runs');
+}
 
 /**
  * Skill folders are written twice. Claude Code reads project skills only from
@@ -158,6 +172,20 @@ export function scaffold({
     );
   }
 
+  // An existing .gitignore is appended to, never replaced, so it is no collision;
+  // one that is not a regular file (a symlink, a folder) stops the scaffold here,
+  // before anything is written.
+  const suite = path.resolve(templateDir) === SUITE_TEMPLATE_DIR;
+  const ignoreFile = path.join(out, '.gitignore');
+  let ignoreBody: string | undefined;
+  if (suite) {
+    const st = fs.lstatSync(ignoreFile, { throwIfNoEntry: false });
+    if (st && !st.isFile()) {
+      throw new Error(`refusing to write: ${ignoreFile} is not a regular file; add ${PROOF_RUNS_IGNORE} to it by hand.`);
+    }
+    if (st) ignoreBody = fs.readFileSync(ignoreFile, 'utf8');
+  }
+
   const written: string[] = [];
   for (const { dir, rel } of files) {
     const src = path.join(dir, rel);
@@ -175,6 +203,12 @@ export function scaffold({
       fs.writeFileSync(dest, body);
       written.push(destRel);
     }
+  }
+  if (suite && !(ignoreBody !== undefined && ignoresProofRuns(ignoreBody))) {
+    const lead = ignoreBody && !ignoreBody.endsWith('\n') ? '\n' : '';
+    const block = `${lead}# e2e-proof run folders (logs, reports, a pending run's state): local only\n${PROOF_RUNS_IGNORE}\n`;
+    fs.writeFileSync(ignoreFile, block, { flag: ignoreBody === undefined ? 'wx' : 'a' });
+    written.push('.gitignore');
   }
   return written;
 }

@@ -259,6 +259,26 @@ test('anchor: every term_* tool is hidden AND rejected on local and cloud, on to
   }
 });
 
+// proof_run runs the project's own commands (e2e-suite.config.json proof.run, env.up,
+// env.down) with no human gate (src/proof.ts): code execution, the term_* class, so
+// ALWAYS_DENIED. Its handler ALSO refuses any ctx.trust but 'stdio', so isError alone
+// would pass with the name left out of the denylist; the surface match and the
+// handler's own refusal text are what tell the filter from the handler.
+test('anchor: proof_run is hidden AND rejected on local and cloud, on tools/list and tools/call', async () => {
+  assert.equal((await namesOn(false)).has('proof_run'), true, 'proof_run is registered (stdio lists it)');
+  for (const [tier, options, surface] of [
+    ['local', { trust: 'local' }, /not available on the local surface/],
+    ['cloud', { trust: 'cloud' }, /not available on the cloud surface/],
+  ]) {
+    assert.equal((await namesOn(options)).has('proof_run'), false, `proof_run hidden from tools/list on ${tier}`);
+    assert.equal((await deniedOn(options)).has('proof_run'), true, `proof_run in the derived ${tier} denied set`);
+    const res = await callOn(options, 'proof_run');
+    assert.equal(res.isError, true, `proof_run rejected by tools/call on ${tier}`);
+    assert.match(textOf(res), surface, `proof_run rejected naming the ${tier} surface`);
+    assert.doesNotMatch(textOf(res), /runs only on the local stdio surface/, `proof_run never reached its handler on ${tier}`);
+  }
+});
+
 test('anchor: session_login is the tier split — exposed on local, denied on cloud', async () => {
   // Human-gated (it opens a headed window), which is what makes it safe on the
   // opted-in loopback surface and unsafe behind a prompt-injectable cloud client.
