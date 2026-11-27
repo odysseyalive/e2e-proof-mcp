@@ -1,5 +1,10 @@
 # e2e-proof-mcp
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+  <img alt="e2e-proof-mcp: a browser and a terminal feeding the run, audit, fix, rerun loop that ends in a proven check" src="docs/assets/hero-light.svg" width="1280">
+</picture>
+
 One install, every Claude Code or Codex project gets a real browser. Page fetching with citations already attached, site debugging with persistent logins, and the full Playwright toolset underneath. Wire it up once at user scope and stop thinking about it.
 
 ## What it is
