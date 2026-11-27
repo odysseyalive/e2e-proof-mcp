@@ -109,4 +109,23 @@ wide hides a real difference.
 `GOLDENS_UPDATE=1`. The variable is read once at source time and is never an argument.
 A check that fails because the output legitimately changed is updated deliberately, never
 automatically.
+
+## 10. Tests that follow changes
+
+A test that gets weaker without a product change explaining it is loosening: a dropped
+assertion, a wider regex, a longer timeout, a new mask, a lowered integrity mode. The
+anti-loosening gate (`lib/gate.mjs loosen`) catches these signals by diffing the test
+set between two tree-ishes. A product change in the same diff waives the finding
+automatically; a `Test-Loosening-OK: <why>` trailer waives it by hand.
+
+A separate coverage check (`lib/gate.mjs coverage`) fires when a path matching
+`changes.surfaces` changed and no test file did. `No-Test-Needed: <why>` waives it.
+Empty `changes.surfaces` disables the check.
+
+Both checks ship as hook and CI templates (`hooks/`). The commit-msg hook blocks
+locally; the CI workflow (`ci-gate.yml.sample`) checks every commit in a push against
+its own parent, using the gate from the base commit so a change cannot rewrite the gate
+that judges it. The Stop hook (`stop-notice.mjs`) is a notice, not a block: it tells
+the agent a surface changed with no test, so it can write one before the commit check
+asks.
 <!-- /origin -->

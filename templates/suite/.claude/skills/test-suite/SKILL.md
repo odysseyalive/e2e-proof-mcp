@@ -52,15 +52,56 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 - [ ] Document project fixtures/test data conventions here (IDs, seed scripts, cleanup
       boundaries — keep them in THIS repo, never in shared tooling)
 
+## Proof loop
+
+`proof_run` (MCP) or `e2e-proof` (CLI) runs the suite to an end with no model in the
+loop. The command comes from `e2e-suite.config.json` `proof.run`; nothing the caller
+passes reaches a command or environment variable. Each round: slot acquire, `env.up`,
+the run command, `env.down`, `suite_audit` on the report. A clean run writes a proof
+record under `.e2e-proof/proof/`.
+
+Failures come back with server-made ids. Verdicts (`TEST_DEFECT`, `PRODUCT_BUG`,
+`FLAKE`) route and report; they never change counts or make a run green. `TEST_DEFECT`
+stops the loop (fix the script, then start a new run). `FLAKE` reruns unchanged; a
+flaky run earns no proof record.
+
+## Anti-loosening gate and coverage check
+
+Every proof-loop round runs `lib/gate.mjs loosen` against the working tree before the
+suite starts. It blocks when a test got weaker with no product change in the same diff:
+a dropped `expect(`, a wider regex, a longer timeout, a loosened config entry. A
+`Test-Loosening-OK: <why>` trailer in the commit message waives it.
+
+`lib/gate.mjs coverage` blocks when a user-visible surface (`changes.surfaces` paths in
+`e2e-suite.config.json`) changed and no test file did. `No-Test-Needed: <why>` waives it.
+Empty `changes.surfaces` means no coverage check.
+
+## Hook and CI templates
+
+Everything under `hooks/` ships as a sample. Nothing is installed automatically.
+
+- **`hooks/commit-msg.sample`** -- git commit-msg hook. Copy to `.git/hooks/commit-msg`
+  and `chmod +x`. Blocks a commit on a loosening or uncovered change unless the message
+  carries the matching trailer.
+- **`hooks/ci-gate.yml.sample`** -- GitHub Actions workflow. Copy to
+  `.github/workflows/test-gate.yml` and make the check required. Each commit is checked
+  against its own parent, using the gate script from the base commit.
+- **`hooks/stop-notice.mjs`** (with **`hooks/stop-notice.json.sample`**) -- Claude Code
+  or Codex Stop hook. Prints a one-line notice when the working tree touches a
+  user-visible surface with no test file changed. Reads file names only, runs no test.
+
+`e2e-proof --prove-tests` runs the proof rule on demand: the tests a commit adds or
+changes must fail on the parent and pass on the commit. Not part of pre-commit or CI.
+
 ## Grounding
 
-- [references/methodology.md](references/methodology.md) — the portable lessons this
+- [references/methodology.md](references/methodology.md) -- the portable lessons this
   suite is built on (read before changing suite infrastructure)
-- [references/web-driver.md](references/web-driver.md) — the browser-only half of that
+- [references/web-driver.md](references/web-driver.md) -- the browser-only half of that
   methodology: session reuse (rule 4), the page-integrity gate (rule 5), live-page evidence
-- [references/authoring-workflow.md](references/authoring-workflow.md) — before creating/updating any spec
-- [references/audit-workflow.md](references/audit-workflow.md) — before running an audit
-- e2e-proof-mcp tools: `session_login` / `session_status` (session), `suite_audit`
-  (run + failure dossiers), `suite_methodology` (this playbook on demand),
-  `browser_navigate` → `browser_snapshot` (live-page discovery)
+- [references/authoring-workflow.md](references/authoring-workflow.md) -- before creating/updating any spec
+- [references/audit-workflow.md](references/audit-workflow.md) -- before running an audit
+- e2e-proof-mcp tools: `proof_run` (proof loop), `session_login` / `session_status`
+  (session), `suite_audit` (run + failure dossiers), `suite_methodology` (this playbook
+  on demand), `browser_navigate` -> `browser_snapshot` (live-page discovery)
 <!-- /origin -->
