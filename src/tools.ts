@@ -2,7 +2,8 @@
  * Custom tool registry — tools added on top of the wrapped @playwright/mcp set.
  *
  * Tools: web_fetch (stealth render + citations), the session helpers, the
- * test-suite tools, the browser lease, and the movie_* GUI demo recorder.
+ * test-suite tools, the browser lease, the movie_* GUI demo recorder, and the
+ * term_* terminal driver (src/tools/term.ts).
  * Web search/discovery runs on Claude's native server-side WebSearch, layered
  * with web_fetch as a double-check by the session-side web-search skill — so the
  * scraping web_search/deep_research tools were removed
@@ -67,6 +68,7 @@ import {
   movieListTool,
   movieCleanTool,
 } from './tools/movie.js';
+import { termStartTool, termStopTool, termKeysTool, termShotTool, termSettleTool } from './tools/term.js';
 
 const registry: CustomTool[] = [
   webFetch,
@@ -86,6 +88,11 @@ const registry: CustomTool[] = [
   movieRecordTool,
   movieListTool,
   movieCleanTool,
+  termStartTool,
+  termKeysTool,
+  termShotTool,
+  termSettleTool,
+  termStopTool,
 ];
 
 export const customTools: Tool[] = registry.map((t) => t.definition);

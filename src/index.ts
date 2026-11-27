@@ -51,6 +51,7 @@ import {
   watchOwner,
 } from './lifetime.js';
 import { browserQueue, leaseArg, LEASE_PROPERTY } from './queue.js';
+import { startTermLifetime, stopAllTerms } from './tools/term.js';
 import { queueTurn } from './tools/session.js';
 import { argsRefusal, fileUrlPath } from './file-roots.js';
 import { isLoopbackUrl, loopbackWaitMs, withLoopbackWait } from './loopback-wait.js';
@@ -223,7 +224,8 @@ function buildInstructions(
  * cloud surface only.
  *
  * `REMOTE_DENYLIST` (the union) is the CLOUD denylist — the claude.ai surface
- * drops all ten, every one the two tiers name between them. Filtering is
+ * drops every name either tier lists (no count here: it went stale twice).
+ * scripts/test-remote.mjs derives each tier's set from the live filter. Filtering is
  * applied to BOTH tools/list and tools/call: hiding alone is insufficient since a
  * client can still name a hidden tool, so the call handler rejects them too.
  * (Filter design per ledger DEC-2026-06-26; `browser_evaluate`'s membership above
@@ -249,6 +251,17 @@ const ALWAYS_DENIED = new Set([
   'movie_record',
   'movie_list',
   'movie_clean',
+  // The term_* family runs a command the model names in a shell, as the user, in a
+  // tmux server of its own (src/tools/term.ts): arbitrary code execution with no
+  // human gate, the browser_run_code_unsafe class. The sandbox keeps it off the real
+  // HOME and tmux server; it is not a jail. Local stdio only, and the handlers also
+  // refuse any ctx.trust but 'stdio'. scripts/test-remote.mjs denies every term_*
+  // name the stdio surface lists, on both tiers, so a sixth one is caught too.
+  'term_start',
+  'term_keys',
+  'term_shot',
+  'term_settle',
+  'term_stop',
 ]);
 const CLOUD_DENIED = new Set([
   'session_login',
@@ -447,6 +460,27 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
     'are page-derived and are appended through wrapUntrusted, outside the JSON.',
   movie_clean:
     'cleanHandler (src/tools/movie.ts) reports the folder it removed and its byte count. No browser.',
+  term_shot:
+    'shotHandler (src/tools/term.ts) is the provenance boundary: the pane capture (program output, which ' +
+    'can say anything) is cut to SHOT_MAX_CHARS and then handed to wrapUntrusted(screen, \'term_shot screen\'), ' +
+    'a fixed server label; only its own "Screen of <id>" line stays outside the fence. The library\'s stderr ' +
+    'on a failed read goes through stepFailure, which fences it with wrapUntrusted too.',
+  term_start:
+    'startHandler (src/tools/term.ts) returns only a server-authored status line: the opaque id it ' +
+    'generated, the size it validated and the idle timeout — no root, socket or pane text. The holder\'s ' +
+    'stderr on a failed start (library messages that can quote the project\'s config) is truncated and ' +
+    'appended through wrapUntrusted(tail, \'term_start sandbox stderr\').',
+  term_keys:
+    'keysHandler (src/tools/term.ts) returns a sent-count sentence (bytes of text, number of keys) and ' +
+    'reads nothing from the pane. tmux\'s stderr on a failed send goes through stepFailure, which fences ' +
+    'it with wrapUntrusted.',
+  term_settle:
+    'settleHandler (src/tools/term.ts) returns only whether the screen settled, with its timing and the ' +
+    'server\'s try count; it never echoes the screen or the caller\'s text. The library\'s stderr on a ' +
+    'failed wait goes through stepFailure, which fences it with wrapUntrusted.',
+  term_stop:
+    'stopHandler (src/tools/term.ts) returns a fixed stopped/not-running/identity-check sentence about ' +
+    'the caller\'s own session id; paths go to the server log, never the result. Nothing is read from the pane.',
 };
 
 /**
@@ -827,6 +861,10 @@ async function main() {
   // client, closed when idle, and killed with it (src/lifetime.ts). Also reaps
   // what dead servers left behind.
   startLifetime({ version: VERSION });
+  // The term_* sessions' own lifetime (src/tools/term.ts): the idle/exit timer, the
+  // 'exit' hook, and the sweep of sessions a dead server left behind (identity-
+  // checked: it signals no pid it cannot positively name as that session's).
+  void startTermLifetime().catch((err) => log(`term lifetime: ${err instanceof Error ? err.message : String(err)}`));
   // Tell a generated project's tests/e2e-slot.mjs where this install's wrapper is
   // (src/e2e-slot.ts): nothing of ours is on PATH, and a clone runs wherever it is.
   writeWrapperPointer(fileURLToPath(new URL('./slot-bin.js', import.meta.url)));
@@ -880,6 +918,8 @@ async function main() {
   // write; closing that one upstream covers the local and served cases alike.
   const shutdown = async () => {
     remote?.close(); // stop accepting before tearing anything down
+    // The term_* sessions stop alongside (their tmux servers and sandboxes); what a
+    // slow reap leaves at the deadline, term.ts's synchronous 'exit' hook ends.
     // Two independent browsers: the wrapped @playwright/mcp chromium (upstream,
     // rebound by session_login/session_attach) and the stealth context web_fetch
     // uses. Concurrent so a slow close doesn't serialise behind the other;
@@ -887,7 +927,7 @@ async function main() {
     // Bounded: a close that hangs must not keep the server, and its browsers, up.
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([
-      Promise.allSettled([closeUpstream(), closeBrowser()]),
+      Promise.allSettled([closeUpstream(), closeBrowser(), stopAllTerms()]),
       new Promise<void>((r) => (timer = setTimeout(r, CLOSE_GRACE_MS))),
     ]);
     clearTimeout(timer);

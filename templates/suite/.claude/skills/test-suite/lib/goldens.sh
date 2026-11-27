@@ -115,10 +115,16 @@ settle() {
 # A SOCKET that is not there yet is let through, since twin_up makes it.
 # What stays: a link swapped in between this check and the tmux calls would get through; that
 # takes a process racing inside the run as the same user, which this guard does not stop.
+# A server already on SOCKET is ended first. kill-server returns before that server is gone, and
+# a new-session sent while it is still going is lost with it ("server exited unexpectedly"), so
+# twin_up waits up to 10 seconds for its pid to go, and fails if it never does. It then removes
+# the socket file the dead server leaves, so new-session cannot reach a server still exiting that
+# had no pid to wait on. The rm is safe only because the guard above found SOCKET a single-link
+# socket in the root, so it stays after that guard.
 # The server takes this script's environment, so COMMAND sees the sandbox's HOME, its
 # PATH with the shims and its <PROJECT>_NOW clock.
 twin_up() {
-	local s=${1:-} size=${3:-130x40} d
+	local s=${1:-} size=${3:-130x40} d pid _
 	[[ -n ${SANDBOX_ROOT:-} ]] || { echo "twin_up: call sandbox first" >&2; return 1; }
 	d=${s%/*}
 	[[ ${d%/*} == "$SANDBOX_ROOT" && ${d##*/} == tmux-* && -n ${s##*/} && ${s##*/} != . && ${s##*/} != .. ]] ||
@@ -127,7 +133,14 @@ twin_up() {
 		{ echo "twin_up: $s is a link (symbolic or hard) or not a socket, or in a folder that is a link, so it could reach a server outside $SANDBOX_ROOT" >&2; return 1; }
 	[[ $size =~ ^[0-9]+x[0-9]+$ ]] || { echo "twin_up: $size is not WIDTHxHEIGHT" >&2; return 1; }
 	mkdir -p -m 700 "$d" || return 1
+	pid=$(tmux -S "$s" display -p '#{pid}' 2>/dev/null)
 	tmux -S "$s" kill-server 2>/dev/null
+	if [[ $pid =~ ^[0-9]+$ ]]; then
+		for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+		! kill -0 "$pid" 2>/dev/null ||
+			{ echo "twin_up: the tmux server at $s (pid $pid) did not exit within 10 seconds of kill-server" >&2; return 1; }
+	fi
+	rm -f "$s"
 	tmux -S "$s" -f /dev/null new-session -d -s work -n panel -x "${size%x*}" -y "${size#*x}" \
 		bash --norc --noprofile -c "$2"
 }

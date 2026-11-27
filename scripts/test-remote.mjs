@@ -231,6 +231,34 @@ test('anchor: browser_run_code_unsafe stays denied on local and cloud', async ()
   assert.equal((await deniedOn({ trust: 'cloud' })).has('browser_run_code_unsafe'), true, 'denied on cloud');
 });
 
+// The term_* family runs a model-named command in a shell (src/tools/term.ts): the
+// browser_run_code_unsafe class, so ALWAYS_DENIED. Named here as an anchor AND matched by
+// prefix: the filter works by name, so a sixth term_* added later and left out of
+// ALWAYS_DENIED would show on a remote surface; the prefix loop makes that red.
+const TERM_TOOLS = ['term_start', 'term_keys', 'term_shot', 'term_settle', 'term_stop'];
+
+test('anchor: every term_* tool is hidden AND rejected on local and cloud, on tools/list and tools/call', async () => {
+  const stdio = await namesOn(false);
+  for (const n of TERM_TOOLS) assert.equal(stdio.has(n), true, `${n} is registered (stdio lists it)`);
+  const termOnStdio = [...stdio].filter((n) => n.startsWith('term_'));
+  assert.ok(termOnStdio.length >= TERM_TOOLS.length, 'the prefix loop below sees the family');
+  for (const [tier, options, surface] of [
+    ['local', { trust: 'local' }, /not available on the local surface/],
+    ['cloud', { trust: 'cloud' }, /not available on the cloud surface/],
+  ]) {
+    const listed = await namesOn(options);
+    const denied = await deniedOn(options);
+    for (const n of termOnStdio) {
+      assert.equal(listed.has(n), false, `${n} hidden from tools/list on ${tier}`);
+      assert.equal(denied.has(n), true, `${n} in the derived ${tier} denied set`);
+      const res = await callOn(options, n);
+      assert.equal(res.isError, true, `${n} rejected by tools/call on ${tier}`);
+      assert.match(textOf(res), surface, `${n} rejected naming the ${tier} surface`);
+      assert.doesNotMatch(textOf(res), /Started terminal session|session must be|No such terminal session/, `${n} never reached its handler on ${tier}`);
+    }
+  }
+});
+
 test('anchor: session_login is the tier split — exposed on local, denied on cloud', async () => {
   // Human-gated (it opens a headed window), which is what makes it safe on the
   // opted-in loopback surface and unsafe behind a prompt-injectable cloud client.

@@ -372,3 +372,39 @@ test('twin_up refuses a socket that is a hard link, and the server outside the r
   ok(own);
   assert.match(own.stdout, /^up=1\nup=2\nup=3\nup=b$/m, `twin_up on its own socket\n${own.stderr}`);
 });
+
+// ── twin_up and a server still exiting: the restart waits for it to go ──
+
+test('twin_up restarts on a socket whose old server is slow to exit, and on one already exiting', needsTmux, (t) => {
+  const { run } = setup(t);
+  // A foreground run-shell keeps a killed server alive until its job ends (about two seconds
+  // here), and the server turns new clients away the whole time. A new-session sent then is lost
+  // with it ("server exited unexpectedly"), which is what load did to the control above. hold
+  // starts that job and waits until it is running, so the server is held, not just maybe held.
+  const r = run(
+    `s=$SANDBOX_ROOT/tmux-slow/a
+     hold() {
+       tmux -S "$s" run-shell "touch '$SANDBOX_ROOT/held$1'; sleep 2" >/dev/null 2>&1 &
+       for _ in $(seq 1 100); do [[ -e $SANDBOX_ROOT/held$1 ]] && break; sleep 0.1; done
+       kill -0 $! && echo "held=$1"
+     }
+     twin_up "$s" "sleep 60" || exit 1
+     old=$(tmux -S "$s" display -p '#{pid}')
+     hold 1
+     twin_up "$s" "sleep 60" && tmux -S "$s" has-session -t work && echo up=slow
+     kill -0 "$old" 2>/dev/null || echo old=gone
+     new=$(tmux -S "$s" display -p '#{pid}')
+     [[ -n $new && $new != "$old" ]] && echo new=other
+     hold 2
+     tmux -S "$s" kill-server
+     kill -0 "$new" 2>/dev/null && echo exiting=yes
+     twin_up "$s" "sleep 60" && tmux -S "$s" has-session -t work && echo up=exiting
+     wait`,
+  );
+  ok(r);
+  assert.match(
+    r.stdout,
+    /^held=1\nup=slow\nold=gone\nnew=other\nheld=2\nexiting=yes\nup=exiting$/m,
+    `twin_up on a socket whose server is still exiting\n${r.stderr}`,
+  );
+});

@@ -43,8 +43,9 @@ const NEUTRAL_SKILL_TEMPLATE_DIR = path.resolve(
 /**
  * What a suite drives. `browser` is the Playwright suite. `terminal` and `cli`
  * get the driver-neutral suite, skill and config, the sandbox library and the
- * shell helper library (goldens.sh, cli-goldens.sh, mask.py, box.py); their
- * runner, the term_* MCP tools, comes in a later stage.
+ * shell helper library (goldens.sh, cli-goldens.sh, mask.py, box.py). Their
+ * runner is the term_* MCP tools this server serves (src/tools/term.ts); no test
+ * files or npm scripts are written for them.
  */
 export const DRIVERS = ['browser', 'terminal', 'cli'] as const;
 export type Driver = (typeof DRIVERS)[number];
