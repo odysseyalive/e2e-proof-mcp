@@ -170,11 +170,17 @@ function buildInstructions(
       'SHOW A GUI CHANGE AS A VIDEO: movie_record renders a mock-up (HTML file or string) or a live local page, ' +
         'runs a step list (click/type/hover/press/wait/scroll + caption + highlight) and writes captioned ' +
         'desktop/phone, light/dark clips into one job folder (.webm + .png poster; .mp4/.gif/before-after with ' +
-        'ffmpeg). movie_script_save keeps the steps for re-runs; movie_list hands off paths, sizes and durations. ' +
+        'ffmpeg). movie_script_save keeps steps for re-runs; movie_list shows paths and sizes. ' +
         'Own browser, NOT queued. A job ends once its clips are delivered and verified, then movie_clean: with ' +
-        'Claude Artifact tools, add them to the claude.ai Artifact this work already has (or a new house-style one) ' +
-        'and confirm its files listing shows them; without those tools, publish another way or hand off durable ' +
-        'local copies outside the job folder. movie_record\'s share line has the full steps.',
+        'Artifact tools, add them to this work\'s Artifact and confirm its files list shows them; ' +
+        'else publish elsewhere or keep durable copies outside the job folder. ' +
+        'movie_record\'s share line has the steps.',
+    );
+  }
+  if (names.has('term_start')) {
+    lines.push(
+      '',
+      'TERMINAL: term_start/term_keys/term_shot/term_settle/term_stop drive a program in a sandboxed tmux pane (stdio only).',
     );
   }
   lines.push(

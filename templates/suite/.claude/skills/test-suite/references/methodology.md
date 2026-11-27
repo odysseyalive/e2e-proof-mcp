@@ -86,4 +86,27 @@ whole seconds since 1970.
 A terminal or cli check, and anything it runs that shows a time, MUST read the current
 time from `<PROJECT>_NOW`, never from the system clock. Then every run sees the same time
 and the same output. The pattern is tmux-revive's `REVIVE_PANEL_NOW`.
+
+## 9. Shell library and CLI goldens
+
+The shell library (`lib/goldens.sh`) and the CLI golden helper (`lib/cli-goldens.sh`)
+ship with terminal and cli scaffolds. They require python3 (for `lib/mask.py` and
+`lib/box.py`).
+
+**Writing a check.** A check script sources `sandbox.sh`, then `goldens.sh`, then
+`cli-goldens.sh`, and calls `sandbox` first. Use `golden NAME -- COMMAND...` to run a
+command, mask its stdout and stderr, and compare all three of stdout, stderr and exit
+code to stored goldens. A mismatch FAILS without touching the stored files.
+
+**Masking.** The `masks` list in `e2e-suite.config.json` removes what varies between
+runs (a pid, a measured time, a byte count) before a capture is compared. Each entry is
+`{ "regex": "...", "replace": "..." }` with Python `re` patterns, applied in order per
+line. Lines still carry colour escapes, so a pattern across a colour boundary needs
+`(?:\\x1b\\[[0-9;:]*m)*` between parts. Mask only what really varies: a mask that is too
+wide hides a real difference.
+
+**Updating goldens.** Stored goldens are rewritten only on a human request:
+`GOLDENS_UPDATE=1`. The variable is read once at source time and is never an argument.
+A check that fails because the output legitimately changed is updated deliberately, never
+automatically.
 <!-- /origin -->

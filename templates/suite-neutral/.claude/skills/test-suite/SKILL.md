@@ -16,12 +16,11 @@ ships with it too: `lib/goldens.sh` (`check`/`check_footer`, `settle`, `shot`, `
 `box`, `twins`) and `lib/cli-goldens.sh` (`golden`). `mask` and `box` need python3, and
 so does everything built on `mask` (`shot`, `settle`, `twins`, `golden`). A check
 script sources `sandbox.sh`, then `goldens.sh`, then `cli-goldens.sh`, and calls
-`sandbox` first; each file's header shows how. The `__DRIVER__` driver's runner, the
-`term_*` tools, ships in a later e2e-proof-mcp release. Until then,
-write checks with the project's own test runner
-(`node --test`, or a script that prints `pass`/`FAIL` lines ending `N passed, M failed`),
-run `env.up` / `env.down` from `e2e-suite.config.json` yourself around each run, and hand
-the report to `suite_audit({ reportPath })`.
+`sandbox` first; each file's header shows how. The `__DRIVER__` driver's MCP tools are `term_start`, `term_keys`, `term_shot`,
+`term_settle` and `term_stop` (stdio only). Checks can also use the project's own
+test runner (`node --test`, or a script that prints `pass`/`FAIL` lines ending
+`N passed, M failed`); run `env.up` / `env.down` from `e2e-suite.config.json`
+yourself around each run, and hand the report to `suite_audit({ reportPath })`.
 
 This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 `.agents/skills/test-suite/` (Codex; Crush reads either). Any edit to one goes to both.

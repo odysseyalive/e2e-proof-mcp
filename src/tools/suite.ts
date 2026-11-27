@@ -63,8 +63,9 @@ const scaffoldDefinition: Tool = {
     'chooses what the suite drives: "browser" (the default) writes a Playwright config ' +
     '(captured-session reuse, setup guard), enforcing page-integrity gate, report-only error ' +
     'capture, session-isolation rules, and test:e2e / test:e2e:direct npm scripts; ' +
-    '"terminal" and "cli" write only the driver-neutral test-suite skill, the methodology ' +
-    'and audit references, and e2e-suite.config.json (their runner comes in a later release). ' +
+    '"terminal" and "cli" write the driver-neutral test-suite skill, the methodology ' +
+    'and audit references, e2e-suite.config.json, the sandbox (lib/sandbox.sh), the shell ' +
+    'library (lib/goldens.sh, lib/cli-goldens.sh, lib/mask.py, lib/box.py) and CLI goldens. ' +
     'Every driver writes an environment guard (project-defined test-mode commands in ' +
     'e2e-suite.config.json) and a project-local test-suite skill that teaches an AI to ' +
     'run/author/audit the suite, written to both .claude/skills/ (Claude Code) and ' +
@@ -94,8 +95,9 @@ const scaffoldDefinition: Tool = {
         enum: [...DRIVERS],
         description:
           'What the suite drives (default "browser": the Playwright suite above). "terminal" and ' +
-          '"cli" write only the driver-neutral test-suite skill, its methodology and audit ' +
-          'references, and e2e-suite.config.json; their runner and sandbox come in a later release.',
+          '"cli" write the driver-neutral test-suite skill, its methodology and audit ' +
+          'references, e2e-suite.config.json, the sandbox and the shell library (goldens.sh, cli-goldens.sh, mask.py, box.py); ' +
+          'their MCP driver is the term_* tools (stdio only).',
       },
       force: {
         type: 'boolean',
