@@ -351,7 +351,7 @@ A verdict is `TEST_DEFECT`, `PRODUCT_BUG` or `FLAKE`. It routes and reports; it 
 
 The proof record holds the commit, the tree id, the suite files' blob ids, the counts and the duration. It is evidence, not attestation: a model running as the same user can write that file by hand, so nothing in this package re-checks one. To rely on a record, recompute the tree id and re-run the suite.
 
-Every round runs the anti-loosening gate (`lib/gate.mjs`) before the suite starts. The gate compares the working tree against `HEAD` and blocks when a test got weaker (a dropped `expect(`, a wider regex, a longer timeout, a loosened config entry) with no product change in the same diff. A `Test-Loosening-OK: <why>` trailer in the commit message waives it. A separate coverage check blocks when a user-visible surface (`changes.surfaces` paths) changed and no test file did; `No-Test-Needed: <why>` waives that one.
+Every round runs the anti-loosening gate (`lib/gate.mjs`) before the suite starts. In the loop the gate compares the working tree against `HEAD` and blocks any uncommitted test that got weaker (a dropped `expect(`, a wider regex, a longer timeout, a loosened config entry), with no product-change exception. To keep such a change, commit it: the commit-msg hook and CI check accept it when the same commit carries the product change that explains it, or a `Test-Loosening-OK: <why>` trailer. A separate coverage check blocks when a user-visible surface (`changes.surfaces` paths) changed and no test file did; `No-Test-Needed: <why>` waives that one.
 
 The gate and coverage check also ship as hook and CI templates under `.claude/skills/test-suite/hooks/`. Nothing is installed automatically. To opt in:
 

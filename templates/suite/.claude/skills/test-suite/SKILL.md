@@ -68,9 +68,11 @@ flaky run earns no proof record.
 ## Anti-loosening gate and coverage check
 
 Every proof-loop round runs `lib/gate.mjs loosen` against the working tree before the
-suite starts. It blocks when a test got weaker with no product change in the same diff:
-a dropped `expect(`, a wider regex, a longer timeout, a loosened config entry. A
-`Test-Loosening-OK: <why>` trailer in the commit message waives it.
+suite starts. In the loop it blocks any uncommitted test that got weaker (a dropped
+`expect(`, a wider regex, a longer timeout, a loosened config entry), with no
+product-change exception. To keep such a change, commit it: the commit-msg hook and CI
+check accept it when the same commit carries the explaining product change, or a
+`Test-Loosening-OK: <why>` trailer.
 
 `lib/gate.mjs coverage` blocks when a user-visible surface (`changes.surfaces` paths in
 `e2e-suite.config.json`) changed and no test file did. `No-Test-Needed: <why>` waives it.
