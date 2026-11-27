@@ -9,8 +9,9 @@
  *                       Claude Code and .agents/skills for Codex; Crush reads
  *                       either) into a target project. Superset of
  *                       session_scaffold_tests.
- *   suite_audit       — run a project's Playwright suite (or parse its last
- *                       JSON report) and return per-failure dossiers + the
+ *   suite_audit       — run a project's Playwright suite, or parse a report it
+ *                       already has (Playwright JSON, TAP, or a check()-style
+ *                       pass/FAIL log), and return per-failure dossiers + the
  *                       TEST-DEFECT vs PRODUCT-BUG adjudication rubric. The
  *                       judgment stays with the calling model.
  *   suite_methodology — return the shipped playbook (single source: the same
@@ -29,18 +30,18 @@ import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { SlotError, acquireSlot, capWorkers, heldByAncestor, holderEnv, type SlotHandle } from '../e2e-slot.js';
 import { wrapUntrusted } from '../exfil.js';
-import { addE2eScripts, scaffold, SUITE_TEMPLATE_DIR, E2E_RUN_NOTE } from '../scaffold.js';
+import { addE2eScripts, DRIVERS, scaffold, SUITE_TEMPLATE_DIR, E2E_RUN_NOTE, type Driver } from '../scaffold.js';
 import type { ToolContext } from '../tools.js';
 
 const SKILL_REFS = path.join(SUITE_TEMPLATE_DIR, '.claude', 'skills', 'test-suite');
 
 const ADJUDICATION_RUBRIC = `
 ADJUDICATION RUBRIC (apply per failure, ONE at a time, evidence first):
-- TEST-DEFECT — the software is right, the script is wrong: stale selector vs live DOM,
-  wrong/stale fixture or test data, environment not established (login gate in the failure
-  snapshot), session-shape violation (shared storageState on a session-mutating spec;
-  "anonymous" test inheriting storageState), too-tight timing budget, mis-declared
-  expectation. → FIX THE SCRIPT, re-run in isolation to green.
+- TEST-DEFECT — the software is right, the script is wrong: stale target reference vs the
+  live system, wrong/stale fixture or test data, environment not established (login gate in
+  the failure snapshot), session-shape violation (a shared session on a session-mutating
+  test; an "anonymous" test inheriting a shared session), too-tight timing budget,
+  mis-declared expectation. → FIX THE SCRIPT, re-run in isolation to green.
 - PRODUCT-BUG — the app violates its own contract (error text rendered, wrong totals,
   missing records, 5xx) while the expectation matches intended behavior, reproduced under
   a correct freshly-verified setup. → Spec stays byte-for-byte untouched; report evidence +
@@ -86,6 +87,14 @@ const scaffoldDefinition: Tool = {
         type: 'string',
         description: 'The session_login name the suite reuses (default "default").',
       },
+      driver: {
+        type: 'string',
+        enum: [...DRIVERS],
+        description:
+          'What the suite drives (default "browser": the Playwright suite above). "terminal" and ' +
+          '"cli" write only the driver-neutral test-suite skill, its methodology and audit ' +
+          'references, and e2e-suite.config.json; their runner and sandbox come in a later release.',
+      },
       force: {
         type: 'boolean',
         description:
@@ -101,9 +110,28 @@ async function scaffoldHandler(args: Record<string, unknown>): Promise<CallToolR
   const project = args.project ? String(args.project) : 'app';
   const out = path.resolve(args.outDir ? String(args.outDir) : process.cwd());
   const force = Boolean(args.force);
+  // Only an absent driver defaults; anything else is checked against DRIVERS in scaffold().
+  const driver = (args.driver === undefined ? 'browser' : args.driver) as Driver;
 
   try {
-    const written = scaffold({ session, project, out, force, templateDir: SUITE_TEMPLATE_DIR });
+    const written = scaffold({ session, project, out, force, driver, templateDir: SUITE_TEMPLATE_DIR });
+    if (driver !== 'browser') {
+      // No Playwright install, login, or npm scripts: none of those files were written.
+      const text =
+        `Scaffolded the ${driver} test-suite skill + config into ${out}:\n` +
+        written.map((rel) => `  ${rel}`).join('\n') +
+        `\n\nNext steps:\n` +
+        `  1. Fill e2e-suite.config.json (env.up/down = what "test mode" means for this project; may stay empty).\n` +
+        `  2. The ${driver} driver's runner, sandbox and shell library come in a later e2e-proof-mcp release;\n` +
+        `     no runner, test files or npm scripts were written. Until then, run checks with the project's\n` +
+        `     own test runner and hand its report (TAP, or "pass"/"FAIL" lines ending "N passed, M failed")\n` +
+        `     to suite_audit({ reportPath }).\n` +
+        `  3. The generated test-suite skill documents the run/author/audit discipline —\n` +
+        `     fill its "Project blanks" section with this project's fixtures and conventions.\n` +
+        `     It is written twice, .claude/skills/test-suite/ (Claude Code) and .agents/skills/test-suite/\n` +
+        `     (Codex); keep the two copies identical when you edit either.`;
+      return { content: [{ type: 'text', text }] };
+    }
     const scripts = addE2eScripts(out);
     const text =
       `Scaffolded the e2e suite + methodology pack into ${out}:\n` +
@@ -133,8 +161,9 @@ async function scaffoldHandler(args: Record<string, unknown>): Promise<CallToolR
 const auditDefinition: Tool = {
   name: 'suite_audit',
   description:
-    "Audit a project's Playwright e2e suite: run it (run: true) or parse an existing JSON " +
-    'report (reportPath), and get back per-failure dossiers (test, location, error, ' +
+    "Audit a project's e2e suite: run its Playwright suite (run: true), or parse an existing " +
+    'report (reportPath) — Playwright JSON, TAP (node --test, TAP 13/14), or a check()-style ' +
+    'log of "pass"/"FAIL" lines ending "N passed, M failed" — and get back per-failure dossiers (test, location, error, ' +
     'attachment paths) plus the TEST-DEFECT vs PRODUCT-BUG adjudication rubric. Use when ' +
     'tests fail and you must decide whether to fix the SCRIPT or report a real bug — the ' +
     'audit discipline fixes e2e scripts only and never papers over product bugs. A run takes the ' +
@@ -151,14 +180,17 @@ const auditDefinition: Tool = {
       reportPath: {
         type: 'string',
         description:
-          'Parse this existing Playwright JSON report (relative to cwd) instead of running. ' +
+          'Parse this existing report (relative to cwd) instead of running. The format is read ' +
+          'from the content: Playwright JSON, TAP, or a check()-style pass/FAIL log; anything ' +
+          'else, an empty file, or an incomplete run is an error, never a clean audit. ' +
           'Suite-scaffolded projects write test-results/last-run.json on every run.',
       },
       run: {
         type: 'boolean',
         description:
-          'Explicitly run `npx playwright test` in cwd (required when no reportPath — the ' +
-          'tool never executes silently by default).',
+          'Explicitly run `playwright test` in cwd (required when no reportPath — the ' +
+          'tool never executes silently by default). Runs Playwright only; TAP and check() ' +
+          'logs are read through reportPath.',
       },
       specs: {
         type: 'array',
@@ -181,21 +213,51 @@ const auditDefinition: Tool = {
 };
 
 interface FailureDossier {
+  /** Server-authored for TAP and check logs; the suite's own name for the test rides in `error`. */
   test: string;
   location: string;
   project: string;
   status: string;
-  retries: number;
-  durationMs: number;
+  /** Playwright only: TAP and check logs record neither. */
+  retries?: number;
+  durationMs?: number;
+  /** Suite-authored text, ANSI-stripped and already truncated. Quarantined when it is rendered. */
   error: string;
+  /** The `source` label of the quarantine fence. Server-authored only. */
+  fence: string;
   attachments: { name: string; path: string }[];
 }
 
-const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '');
+/** What every parser hands the handler: the verdict is `failed`, never `failures.length`. */
+interface ParsedReport {
+  /** Counted tests. Zero is an error, never a clean audit: nothing ran, so nothing is proven. */
+  total: number;
+  /**
+   * Tests that ACTUALLY passed, never `total - failed`: a skipped or todo test is
+   * counted in `total` but proves nothing, so a run of only those is not clean.
+   */
+  passed: number;
+  /**
+   * Counted failures. Can exceed `failures.length`: a check() log's footer counts a
+   * failure the script recorded outside check(), which has no line to make a dossier from.
+   */
+  failed: number;
+  failures: FailureDossier[];
+  /** A server-authored count line. Absent for Playwright JSON, which keeps its x/y line. */
+  counts?: string;
+}
+
+/** CSI (colour, cursor) and OSC (title, hyperlink) escapes: none of them is text. */
+const stripAnsi = (s: string) =>
+  s.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '');
+
+/** The cap on one failure's quarantined text, applied BEFORE the fence (see auditHandler). */
+const ERROR_MAX = 1200;
 
 /** Recursively collect failure dossiers + totals from a Playwright JSON report. */
-function parseReport(report: unknown): { total: number; failures: FailureDossier[] } {
+function parseReport(report: unknown): { total: number; passed: number; failures: FailureDossier[] } {
   let total = 0;
+  let passed = 0;
   const failures: FailureDossier[] = [];
 
   const walkSuites = (suites: any[]): void => {
@@ -205,6 +267,8 @@ function parseReport(report: unknown): { total: number; failures: FailureDossier
         for (const t of spec.tests ?? []) {
           total++;
           const last = t.results?.[t.results.length - 1];
+          // Passed means a result that ran: no results, or a skipped last result, is not a pass.
+          if (last && last.status !== 'skipped' && (last.status === 'passed' || t.status === 'expected')) passed++;
           const ok = t.status === 'expected' || t.status === 'skipped' || last?.status === 'passed';
           if (ok || !last) continue;
           const err = last.errors?.[0] ?? last.error;
@@ -215,7 +279,8 @@ function parseReport(report: unknown): { total: number; failures: FailureDossier
             status: last.status ?? t.status,
             retries: (t.results?.length ?? 1) - 1,
             durationMs: last.duration ?? 0,
-            error: stripAnsi(String(err?.message ?? err?.value ?? 'unknown error')).slice(0, 1200),
+            error: stripAnsi(String(err?.message ?? err?.value ?? 'unknown error')).slice(0, ERROR_MAX),
+            fence: `playwright failure: ${spec.file}:${spec.line}:${spec.column}`,
             attachments: (last.attachments ?? [])
               .filter((a: any) => a.path)
               .map((a: any) => ({ name: a.name, path: a.path })),
@@ -225,7 +290,377 @@ function parseReport(report: unknown): { total: number; failures: FailureDossier
     }
   };
   walkSuites((report as any)?.suites ?? []);
-  return { total, failures };
+  return { total, passed, failures };
+}
+
+/*
+ * The two text formats below are PARSE-ONLY. suite_audit reads them from a
+ * reportPath a run already wrote; it never starts a TAP or check() runner (run
+ * mode stays `playwright test`, see auditHandler).
+ *
+ * Every error message thrown from here is in this server's own words. A report
+ * line is suite-authored text, and the handler's catch returns `err.message`
+ * as-is, so no plan line, bail-out reason, or garbage line is interpolated into
+ * one unfenced.
+ */
+
+/** A TAP test point: `ok`/`not ok`, then an optional number, `-`, and description. */
+const TAP_POINT = /^([ \t]*)(not ok|ok)(?:\s|$)/;
+const TAP_PLAN = /^([ \t]*)1\.\.(\d+)(?:\s|$)/;
+const TAP_BAIL = /^[ \t]*Bail out!/;
+const TAP_VERSION = /^TAP version \d+\s*$/;
+/** node:test's footer: `# tests 8`, `# pass 2`, … at the top level only. */
+const TAP_FOOTER = /^# (tests|pass|fail|cancelled|skipped|todo) (\d+)\s*$/;
+/** An unescaped `#` starts a directive; only SKIP and TODO mean anything. */
+const TAP_DIRECTIVE = /(?:^|[^\\])#\s*(SKIP|TODO)\b/i;
+
+/**
+ * Parse a TAP 13/14 stream (node --test --test-reporter=tap is the reference
+ * producer). Counts follow node's footer so the two can be compared:
+ *
+ *   - every test point at every depth is a test, a parent whose subtests
+ *     failed included (node counts it in `# fail`), EXCEPT a point whose YAML
+ *     says `type: 'suite'` (a describe block: node counts it under `# suites`);
+ *   - `# SKIP` on an `ok` is skipped, `# TODO` is todo — neither passes, and a
+ *     TODO `not ok` is not a failure; a `not ok # SKIP` IS a failure;
+ *   - each depth's `1..N` plan must equal the points at that depth, and the
+ *     top level must have one: a missing or wrong plan is an incomplete run.
+ *
+ * `Bail out!` anywhere is an aborted run. A suite whose own body failed with
+ * no failing child is still a failure, counted outside node's buckets.
+ */
+function parseTap(text: string): ParsedReport {
+  const lines = text.split('\n');
+  const levels = new Map<number, { points: number; plan?: number }>();
+  /** depth → a failure was recorded below it since its last point. */
+  const childFailed = new Map<number, boolean>();
+  /** depth → the `# Subtest:` name announced there (node names the parent before its children). */
+  const subtest = new Map<number, string>();
+  const tally = { tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0 };
+  const footer: Record<string, number> = {};
+  const failures: FailureDossier[] = [];
+  let suiteFailures = 0;
+
+  const level = (depth: number) => {
+    let l = levels.get(depth);
+    if (!l) levels.set(depth, (l = { points: 0 }));
+    return l;
+  };
+  /** Close every level deeper than `depth`, checking its plan. */
+  const closeBelow = (depth: number, lineNo: number) => {
+    for (const [d, l] of [...levels]) {
+      if (d <= depth) continue;
+      if (l.plan === undefined) {
+        throw new Error(
+          `the TAP report has a nested test block with no 1..N plan (ending at report line ${lineNo}): ` +
+            'the run is incomplete or the report was cut, so it proves nothing.',
+        );
+      }
+      if (l.plan !== l.points) {
+        throw new Error(
+          `the TAP report's ${d === 0 ? 'plan' : 'nested plan'} promises ${l.plan} tests but ${l.points} reported ` +
+            `(block ending at report line ${lineNo}): the run is incomplete or the report was altered, so it proves nothing.`,
+        );
+      }
+      levels.delete(d);
+      childFailed.delete(d);
+      subtest.delete(d);
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineNo = i + 1;
+    if (TAP_BAIL.test(line)) {
+      throw new Error(
+        `the TAP report bails out at report line ${lineNo} ("Bail out!"): the run aborted, so it proves nothing. ` +
+          'Read the report for the reason and re-run.',
+      );
+    }
+    const sub = /^([ \t]*)# Subtest: (.*)$/.exec(line);
+    if (sub) {
+      subtest.set(sub[1].length, sub[2]);
+      continue;
+    }
+    const foot = TAP_FOOTER.exec(line);
+    if (foot) {
+      footer[foot[1]] = Number(foot[2]);
+      continue;
+    }
+    const plan = TAP_PLAN.exec(line);
+    if (plan) {
+      const depth = plan[1].length;
+      closeBelow(depth, lineNo);
+      const l = level(depth);
+      if (l.plan !== undefined) {
+        throw new Error(`the TAP report has a second 1..N plan at report line ${lineNo}: it is two runs or a corrupt one.`);
+      }
+      l.plan = Number(plan[2]);
+      continue;
+    }
+    const point = TAP_POINT.exec(line);
+    if (!point) continue; // comments, pragmas and anything else TAP says to ignore
+
+    const depth = point[1].length;
+    const failedOk = point[2] === 'not ok';
+    closeBelow(depth, lineNo);
+    level(depth).points++;
+
+    // The YAML diagnostic block: `---` indented under the point, through `...`.
+    const yaml: string[] = [];
+    const open = /^([ \t]*)---\s*$/.exec(lines[i + 1] ?? '');
+    if (open && open[1].length > depth) {
+      let j = i + 2;
+      for (; j < lines.length && !/^[ \t]*\.\.\.\s*$/.test(lines[j]); j++) yaml.push(lines[j]);
+      if (j >= lines.length) {
+        throw new Error(
+          `the TAP report's diagnostic block opened under report line ${lineNo} never closes ("..."): the report was cut, so it proves nothing.`,
+        );
+      }
+      i = j;
+    }
+
+    const directive = TAP_DIRECTIVE.exec(line.slice(depth))?.[1]?.toUpperCase();
+    const isSuite = yaml.some((y) => /^\s*type:\s*['"]?suite['"]?\s*$/.test(y));
+    const hadChildFailure = childFailed.get(depth) === true;
+    childFailed.set(depth, false);
+
+    let isFailure = false;
+    if (isSuite) {
+      // A describe block. Its children already carry their own failures; a
+      // failing suite with none (its body threw) would otherwise vanish.
+      isFailure = failedOk && directive !== 'TODO' && !hadChildFailure;
+      if (isFailure) suiteFailures++;
+    } else {
+      tally.tests++;
+      if (directive === 'TODO') tally.todo++;
+      else if (failedOk) {
+        tally.fail++;
+        isFailure = true;
+      } else if (directive === 'SKIP') tally.skipped++;
+      else tally.pass++;
+    }
+    if (!isFailure) continue;
+
+    for (let d = 0; d < depth; d++) childFailed.set(d, true);
+    const ancestors = [...subtest].filter(([d]) => d < depth).sort(([a], [b]) => a - b).map(([, name]) => name);
+    const name = [...ancestors, subtest.get(depth) ?? ''].filter(Boolean).join(' › ');
+    failures.push({
+      test: `TAP ${isSuite ? 'suite' : 'test point'} (its name and diagnostics are in the quarantined block below)`,
+      location: `report line ${lineNo}`,
+      project: '',
+      status: 'not ok',
+      error: stripAnsi([name && `name: ${name}`, line.trim(), ...yaml].filter(Boolean).join('\n')).slice(0, ERROR_MAX),
+      fence: `tap failure: report line ${lineNo}`,
+      attachments: [],
+    });
+  }
+  // End of stream. The top-level plan is the run's promise of how many tests it
+  // would report; without one the stream cannot say it finished.
+  if (levels.get(0)?.plan === undefined) {
+    throw new Error(
+      'the TAP report has no top-level 1..N plan: the run did not finish or the report was cut, so it proves nothing.',
+    );
+  }
+  closeBelow(-1, lines.length);
+
+  // node:test's footer is a second count of the same run. When it is there it
+  // must agree; `# cancelled` is counted with `# fail`, because a cancelled
+  // test is a `not ok` point in the stream.
+  if (footer.tests !== undefined) {
+    const expected: [string, number, number][] = [
+      ['tests', footer.tests, tally.tests],
+      ['pass', footer.pass, tally.pass],
+      ['fail', (footer.fail ?? 0) + (footer.cancelled ?? 0), tally.fail],
+      ['skipped', footer.skipped, tally.skipped],
+      ['todo', footer.todo, tally.todo],
+    ];
+    const off = expected.filter(([, said, counted]) => said !== undefined && said !== counted);
+    if (off.length) {
+      throw new Error(
+        'the TAP report\'s footer disagrees with its own test points (' +
+          off.map(([k, said, counted]) => `# ${k} says ${said}, the stream has ${counted}`).join('; ') +
+          '): the report is corrupt or two runs were joined, so it proves nothing.',
+      );
+    }
+  }
+
+  const failed = tally.fail + suiteFailures;
+  return {
+    total: tally.tests,
+    passed: tally.pass,
+    failed,
+    failures,
+    counts:
+      `TAP: ${tally.tests} tests — ${tally.pass} pass, ${tally.fail} fail, ${tally.skipped} skipped, ${tally.todo} todo` +
+      (suiteFailures ? `; plus ${suiteFailures} failing suite${suiteFailures === 1 ? '' : 's'} with no failing test inside` : '') +
+      '.',
+  };
+}
+
+/**
+ * A check() result line, after ANSI is stripped: `pass` or `FAIL` (exactly that
+ * case), a space, the check's name. The reference shape is tmux-revive's
+ * test/panel-golden.sh, `printf '  \033[32mpass\033[0m %s\n'`; its test/panel.sh
+ * appends a ` [live]`/` [once]` tag, which stays part of the name.
+ */
+const CHECK_RESULT = /^[ \t]*(pass|FAIL)[ \t]+(\S.*)$/;
+/** The footer both shapes print: `printf '\n%d passed, %d failed\n'` and `echo "$pass passed, $fail failed"`. */
+const CHECK_FOOTER = /^[ \t]*(\d+) passed, (\d+) failed[ \t]*$/;
+
+/**
+ * Parse a check()-style log. The footer is the script's own count and decides
+ * the verdict; the result lines must agree with it:
+ *
+ *   - no footer: the script never reached its end — an error, never clean;
+ *   - more than one footer, or a result line after it: two runs in one log;
+ *   - `pass` lines ≠ the footer's passed, or more `FAIL` lines than its failed:
+ *     the log and its own count disagree;
+ *   - fewer `FAIL` lines than its failed is real: panel-golden.sh does
+ *     `((fail++))` outside check() when a stage cannot start. Those failures
+ *     have no name, so they are counted but get no dossier.
+ *
+ * A FAIL dossier carries the FAIL line and the output printed since the
+ * previous result line: check() prints AFTER it runs the test, so that output
+ * is this check's own.
+ */
+function parseCheck(text: string): ParsedReport {
+  const lines = text.split('\n');
+  let passLines = 0;
+  let footer: { passed: number; failed: number; lineNo: number } | undefined;
+  let output: string[] = [];
+  const failures: FailureDossier[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineNo = i + 1;
+    const foot = CHECK_FOOTER.exec(line);
+    if (foot) {
+      if (footer) {
+        throw new Error(
+          `the check log has a second "N passed, M failed" footer at report line ${lineNo}: it is two runs in one file. Audit one run.`,
+        );
+      }
+      footer = { passed: Number(foot[1]), failed: Number(foot[2]), lineNo };
+      continue;
+    }
+    const result = CHECK_RESULT.exec(line);
+    if (!result) {
+      if (line.trim()) output.push(line);
+      continue;
+    }
+    if (footer) {
+      throw new Error(
+        `the check log has a result line at report line ${lineNo}, after its footer at line ${footer.lineNo}: ` +
+          'it is two runs in one file or an altered one. Audit one run.',
+      );
+    }
+    if (result[1] === 'pass') passLines++;
+    else {
+      // The tail is kept: the FAIL line itself must survive the cut.
+      const body = [...output, line.trim()].join('\n');
+      failures.push({
+        test: 'check (its name and output are in the quarantined block below)',
+        location: `report line ${lineNo}`,
+        project: '',
+        status: 'FAIL',
+        error: stripAnsi(body).slice(-ERROR_MAX),
+        fence: `check failure: report line ${lineNo}`,
+        attachments: [],
+      });
+    }
+    output = [];
+  }
+
+  if (!footer) {
+    throw new Error(
+      'the check log has no "N passed, M failed" footer: the script did not finish or the log was cut, so it proves nothing.',
+    );
+  }
+  if (passLines !== footer.passed || failures.length > footer.failed) {
+    throw new Error(
+      `the check log disagrees with its own footer (footer: ${footer.passed} passed, ${footer.failed} failed; ` +
+        `lines: ${passLines} pass, ${failures.length} FAIL): the log is incomplete or altered, so it proves nothing.`,
+    );
+  }
+  const unnamed = footer.failed - failures.length;
+  return {
+    total: footer.passed + footer.failed,
+    passed: footer.passed,
+    failed: footer.failed,
+    failures,
+    counts:
+      `check log: ${footer.passed} passed, ${footer.failed} failed (its own footer).` +
+      (unnamed
+        ? ` ${unnamed} of the failures ${unnamed === 1 ? 'has' : 'have'} no FAIL line: the script counted ` +
+          `${unnamed === 1 ? 'it' : 'them'} outside check(), so there is no name to give. Read the log around the stage that could not start.`
+        : ''),
+  };
+}
+
+/** A Playwright JSON report, or an error in this server's words. Run mode reads only this. */
+function parsePlaywrightJson(raw: string): ParsedReport {
+  if (!raw.trim()) {
+    throw new Error('the report is empty: nothing ran, or the file was cut before anything was written. It proves nothing.');
+  }
+  let report: unknown;
+  try {
+    report = JSON.parse(raw);
+  } catch {
+    // JSON.parse's own message quotes the input, so it is not passed on.
+    throw new Error('the report does not parse as JSON: it was cut, or it is not a Playwright JSON report.');
+  }
+  if (!report || typeof report !== 'object' || !Array.isArray((report as { suites?: unknown }).suites)) {
+    throw new Error('the report is JSON but not a Playwright JSON report (no top-level "suites" array).');
+  }
+  const { total, passed, failures } = parseReport(report);
+  return { total, passed, failed: failures.length, failures };
+}
+
+/** The report formats reportPath accepts, with how each is recognized. */
+type ReportFormat = 'Playwright JSON' | 'TAP' | 'check() log';
+
+/**
+ * Pick the parser from the report's CONTENT, in this order, first match wins:
+ *
+ *   1. empty or whitespace only          → error (nothing ran, or the file was cut)
+ *   2. starts with `{` or `[`            → Playwright JSON: must parse, and must be
+ *                                          an object with a `suites` array
+ *   3. a `TAP version N` first line, or a top-level `1..N` plan beside an
+ *      `ok`/`not ok` point               → TAP
+ *   4. a `pass`/`FAIL` result line, or an `N passed, M failed` footer
+ *                                        → check() log (the footer is then required)
+ *   5. anything else                     → error: no format matches
+ *
+ * TAP goes before check() because a TAP diagnostic block may hold a line that
+ * starts with `pass` or `FAIL`; a check() log has no plan line.
+ */
+function detectAndParse(raw: string): { format: ReportFormat; why: string; parsed: ParsedReport } {
+  if (!raw.trim()) {
+    throw new Error('the report is empty: nothing ran, or the file was cut before anything was written. It proves nothing.');
+  }
+  const trimmed = raw.trimStart();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return { format: 'Playwright JSON', why: 'a JSON object with a "suites" array', parsed: parsePlaywrightJson(raw) };
+  }
+
+  const text = stripAnsi(raw).replace(/\r\n?/g, '\n');
+  const lines = text.split('\n');
+  const first = lines.find((l) => l.trim()) ?? '';
+  if (TAP_VERSION.test(first)) {
+    return { format: 'TAP', why: 'a "TAP version" first line', parsed: parseTap(text) };
+  }
+  if (lines.some((l) => /^1\.\.\d+(?:\s|$)/.test(l)) && lines.some((l) => TAP_POINT.test(l))) {
+    return { format: 'TAP', why: 'a 1..N plan and ok/not ok test points', parsed: parseTap(text) };
+  }
+  if (lines.some((l) => CHECK_RESULT.test(l) || CHECK_FOOTER.test(l))) {
+    return { format: 'check() log', why: 'pass/FAIL result lines or an "N passed, M failed" footer', parsed: parseCheck(text) };
+  }
+  throw new Error(
+    'the report matches no format suite_audit reads: Playwright JSON (an object with a "suites" array), ' +
+      'TAP (a "TAP version" line, or a 1..N plan with ok/not ok lines), or a check() log ' +
+      '("pass"/"FAIL" lines ending "N passed, M failed"). Nothing was audited.',
+  );
 }
 
 /** Packages that ship the `playwright` test-runner bin, in the order they are preferred. */
@@ -373,16 +808,23 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
       throw new Error(`cwd is not a directory: ${cwd}`);
     }
 
-    let reportRaw: string;
+    let parsed: ParsedReport;
     let ranNote = '';
     let slotNote = '';
 
     if (args.reportPath) {
+      // The ONLY way into the TAP and check() parsers. The format is read from
+      // the content (detectAndParse) and named in the result.
       const p = path.resolve(cwd, String(args.reportPath));
       if (!fs.existsSync(p)) throw new Error(`report not found: ${p}`);
-      reportRaw = fs.readFileSync(p, 'utf8');
-      ranNote = `Parsed existing report: ${p}`;
+      const detected = detectAndParse(fs.readFileSync(p, 'utf8'));
+      parsed = detected.parsed;
+      ranNote = `Parsed existing report: ${p}\nFormat: ${detected.format} (recognized by ${detected.why}).`;
     } else if (args.run === true) {
+      // RUN MODE IS PLAYWRIGHT ONLY. It executes the project's own
+      // `playwright test` and reads the JSON report that run wrote, never
+      // through format detection. TAP and check() logs are parse-only through
+      // reportPath: this tool starts no other runner.
       const hasConfig = fs
         .readdirSync(cwd)
         .some((f) => /^playwright\.config\.(ts|js|mjs|cjs)$/.test(f));
@@ -412,7 +854,7 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
             wrapUntrusted(stderrTail, `playwright stderr (cwd ${cwd})`),
         );
       }
-      reportRaw = fs.readFileSync(reportFile, 'utf8');
+      parsed = parsePlaywrightJson(fs.readFileSync(reportFile, 'utf8'));
       ranNote = `Ran: playwright test${specs.length ? ` ${specs.join(' ')}` : ''} via the project's own CLI ${cli} (cwd ${cwd})${slotNote}`;
     } else {
       throw new Error(
@@ -421,12 +863,27 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
       );
     }
 
-    const { total, failures } = parseReport(JSON.parse(reportRaw));
+    const { total, passed, failed, failures, counts } = parsed;
+    // No false green: a report in which nothing passed proved nothing, whatever
+    // its format — no tests at all ("AUDIT CLEAN: 0/0" until O3), or only
+    // skipped/todo tests ("AUDIT CLEAN: N/N" until O6). total === 0 implies passed === 0.
+    if (failed === 0 && passed === 0) {
+      throw new Error(
+        `${ranNote}\n\n${counts ? `${counts}\n` : ''}` +
+          (total === 0
+            ? 'The report counts no tests at all: nothing ran'
+            : `The report counts ${total} test${total === 1 ? '' : 's'} and not one passed: every one was skipped or todo`) +
+          ', so nothing is proven. This is not a clean audit.',
+      );
+    }
 
-    if (failures.length === 0) {
+    if (failed === 0) {
       return {
         content: [
-          { type: 'text', text: `${ranNote}\n\nAUDIT CLEAN: ${total}/${total} tests passing. Nothing to adjudicate.` },
+          {
+            type: 'text',
+            text: `${ranNote}\n\n${counts ? `${counts}\n` : ''}AUDIT CLEAN: ${passed}/${total} tests passing. Nothing to adjudicate.`,
+          },
         ],
       };
     }
@@ -437,27 +894,29 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
           `--- FAILURE ${i + 1}/${failures.length} ---\n` +
           `test:        ${f.test}\n` +
           `location:    ${f.location}\n` +
-          `status:      ${f.status} (retries: ${f.retries}, ${Math.round(f.durationMs)}ms)\n` +
+          `status:      ${f.status}${f.retries === undefined ? '' : ` (retries: ${f.retries}, ${Math.round(f.durationMs ?? 0)}ms)`}\n` +
           `attachments: ${f.attachments.map((a) => `${a.name} → ${a.path}`).join('; ') || '(none)'}\n` +
           // The dossier headers above are this server's own words. `f.error` is
-          // a Playwright failure message: page content, DOM fragments and
-          // selectors that the site under test chose. It is quarantined because
+          // a Playwright failure message (page content, DOM fragments and
+          // selectors that the site under test chose), or a TAP point with its
+          // YAML diagnostics, or a check() FAIL line with the output before it:
+          // in every format, text the suite chose. It is quarantined because
           // ADJUDICATION_RUBRIC follows immediately below — server-authored
           // instructions telling the model to take action on what it just read.
           // Unfenced page text directly in front of those is the shape a
           // crafted failure message would exploit.
           //
-          // Wrapped HERE and not at the `error:` assignment in parseReport: the
+          // Wrapped HERE and not at the `error:` assignment in each parser: the
           // stripAnsi().slice() there must stay the outermost operation, so a
-          // truncation can never cut a delimiter in half.
+          // truncation can never cut a delimiter in half. `f.fence` is the
+          // parser's server-authored label, never report text.
           `error:\n` +
-          wrapUntrusted(f.error, `playwright failure: ${f.location}`),
+          wrapUntrusted(f.error, f.fence),
       )
       .join('\n\n');
 
-    const text =
-      `${ranNote}\n\n${total - failures.length}/${total} passing, ${failures.length} failing.\n\n` +
-      `${dossiers}\n\n${ADJUDICATION_RUBRIC}`;
+    const summary = counts ?? `${passed}/${total} passing, ${failures.length} failing.`;
+    const text = `${ranNote}\n\n${summary}\n\n${dossiers ? `${dossiers}\n\n` : ''}${ADJUDICATION_RUBRIC}`;
     return { content: [{ type: 'text', text }] };
   } catch (err) {
     return {
@@ -484,15 +943,16 @@ const methodologyDefinition: Tool = {
   description:
     'Return the e2e test-suite playbook this server ships (single source: the same files ' +
     'suite_scaffold installs). Topics: "overview" (the suite skill front page), ' +
-    '"methodology" (the portable lessons), "authoring" (create/edit a spec), "audit" ' +
-    '(classify failures, scripts-only fixes), "all". Use BEFORE creating, editing, or ' +
+    '"methodology" (the driver-neutral lessons), "web" (the browser-only lessons: session ' +
+    'reuse, the page-integrity gate, live-page evidence), "authoring" (create/edit a spec), ' +
+    '"audit" (classify failures, scripts-only fixes), "all". Use BEFORE creating, editing, or ' +
     'auditing e2e tests in any project.',
   inputSchema: {
     type: 'object',
     properties: {
       topic: {
         type: 'string',
-        enum: ['overview', 'methodology', 'authoring', 'audit', 'all'],
+        enum: ['overview', 'methodology', 'web', 'authoring', 'audit', 'all'],
         description: 'Which section to return (default "all").',
       },
     },
@@ -502,11 +962,13 @@ const methodologyDefinition: Tool = {
 const TOPIC_FILES: Record<string, string[]> = {
   overview: ['SKILL.md'],
   methodology: ['references/methodology.md'],
+  web: ['references/web-driver.md'],
   authoring: ['references/authoring-workflow.md'],
   audit: ['references/audit-workflow.md'],
   all: [
     'SKILL.md',
     'references/methodology.md',
+    'references/web-driver.md',
     'references/authoring-workflow.md',
     'references/audit-workflow.md',
   ],
@@ -516,7 +978,7 @@ async function methodologyHandler(args: Record<string, unknown>): Promise<CallTo
   try {
     const topic = String(args.topic ?? 'all');
     const files = TOPIC_FILES[topic];
-    if (!files) throw new Error(`unknown topic: ${topic} (overview|methodology|authoring|audit|all)`);
+    if (!files) throw new Error(`unknown topic: ${topic} (overview|methodology|web|authoring|audit|all)`);
     const text = files
       .map((rel) =>
         fs

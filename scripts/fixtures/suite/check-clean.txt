@@ -1,0 +1,4 @@
+  [32mpass[0m renders the header
+  [32mpass[0m keeps the width at 80x24
+
+2 passed, 0 failed

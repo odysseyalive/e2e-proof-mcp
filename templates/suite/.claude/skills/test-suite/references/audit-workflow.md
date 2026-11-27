@@ -23,14 +23,16 @@ assertion, add a skip, or widen a tolerance to make a PRODUCT-BUG failure pass.
 
 ## Phase 2 — Adjudicate each failure (one at a time)
 
-Evidence ladder, cheapest first: the failure's own artifacts (screenshots,
-`page-errors.txt`, `page-integrity.txt`, error context), then server logs/state, then
-live-page discovery (`KEEP_ENV=1` + `browser_navigate`/`browser_snapshot`).
+Evidence ladder, cheapest first: the failure's own artifacts (screenshots, error logs,
+whatever the driver's gate wrote, error context), then server logs/state, then — where
+the driver offers it — live discovery against the running system with the environment
+kept up. A suite with no live-discovery option stops at server logs/state; the driver's
+own reference names its concrete artifacts and discovery tools.
 
-**TEST-DEFECT signatures** (fix territory): stale selector vs live DOM; wrong/stale
+**TEST-DEFECT signatures** (fix territory): stale target reference vs the live system; wrong/stale
 fixture or test data; environment not established (login gate visible in the failure
 snapshot → env-guard/config issue); session-shape violation (shared session on a
-session-mutating spec; anonymous test inheriting storageState); timing budget too tight
+session-mutating spec; anonymous test inheriting the shared session); timing budget too tight
 under suite load (widen whole-test budgets, never blind sleeps); mis-declared
 expectations; half-shaped seeded data (methodology § 5).
 

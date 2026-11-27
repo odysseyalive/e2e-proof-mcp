@@ -303,12 +303,34 @@ async function launchDetached(o: Options): Promise<number> {
   const until = Date.now() + HANDSHAKE_MS;
   while (!ticketExists(id) && !exited && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
   if (!ticketExists(id)) {
-    let last = '';
+    // A ticket seen by the loop and gone by now was released: that runner is about to exit.
+    while (!exited && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+    let lines: string[] = [];
     try {
-      last = fs.readFileSync(log, 'utf8').trim().split('\n').slice(-3).join('\n');
+      lines = fs.readFileSync(log, 'utf8').trim().split('\n');
     } catch {
       /* nothing written */
     }
+    // The log is opened for append, so a reused --log holds earlier runs: judge only
+    // what this runner wrote, from its own `runner pid <pid> started` line on.
+    let start = -1;
+    if (child.pid !== undefined) {
+      const marker = `runner pid ${child.pid} started `;
+      for (let i = lines.length - 1; i >= 0 && start < 0; i--) if (lines[i].startsWith(marker)) start = i;
+    }
+    const own = start < 0 ? [] : lines.slice(start);
+    // A short command can queue, hold, run and release between two looks at the
+    // ticket. That is not a failed launch. Exit 0 here, whatever the `done <code>`:
+    // the exit code of --detach means "the run was launched", and the command's own
+    // result is the log's `done` line, as it is for a detached run that queued.
+    const end = own[own.length - 1] ?? '';
+    if (exited && /^done -?\d+$/.test(end) && own.some((l) => /^(acquired |inside the slot)/.test(l))) {
+      print(`detached run already finished (runner pid ${child.pid}): it took the e2e slot, ran, and ended the log with "${end}".`);
+      print(`log: ${log}`);
+      tail();
+      return 0;
+    }
+    const last = (start < 0 ? lines : own).slice(-3).join('\n');
     print(`the detached runner (pid ${child.pid}) ${exited ? 'exited' : 'did not queue'} within ${HANDSHAKE_MS / 1000}s. log: ${log}`);
     if (last) print(last);
     return 1;

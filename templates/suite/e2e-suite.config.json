@@ -1,6 +1,7 @@
 {
   "project": "__PROJECT_NAME__",
   "session": "__SESSION_NAME__",
+  "driver": "__DRIVER__",
 
   "env": {
     "up": "",

@@ -1,0 +1,4 @@
+TAP version 14
+1..3
+ok 1 - first
+Bail out! database went away

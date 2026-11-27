@@ -1,0 +1,2 @@
+  [32mpass[0m first check
+  [32mpass[0m second check

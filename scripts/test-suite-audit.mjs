@@ -16,6 +16,7 @@
 // on every OS, and nothing is installed, downloaded, or launched.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -96,6 +97,210 @@ test('suite_audit: a clean report is unchanged — no fence, nothing to adjudica
   assert.match(text, /AUDIT CLEAN: 2\/2 tests passing/);
   assert.equal(count(text, OPEN), 0, 'nothing to quarantine when nothing failed');
 });
+
+// ── no false green: TAP, check() logs, and the reports no format can vouch for ─
+
+/** Run suite_audit on `body` written to a throwaway file. */
+async function auditText(name, body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-rep-'));
+  try {
+    fs.writeFileSync(path.join(dir, name), body);
+    return await audit({ cwd: dir, reportPath: name });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const notClean = (res, why, label) => {
+  assert.equal(res.isError, true, `${label}: an error, not a result — ${res.text}`);
+  assert.ok(!res.text.includes('AUDIT CLEAN'), `${label}: never AUDIT CLEAN`);
+  assert.match(res.text, why, label);
+};
+
+test('suite_audit: an empty report is an error, never AUDIT CLEAN 0/0', async () => {
+  notClean(await audit({ cwd: FIXTURES, reportPath: 'empty.txt' }), /the report is empty/, 'empty file');
+});
+
+test('suite_audit: text that matches no format is an error that names the formats', async () => {
+  notClean(await audit({ cwd: FIXTURES, reportPath: 'garbage.txt' }), /matches no format suite_audit reads/, 'garbage');
+});
+
+test('suite_audit: a TAP plan that disagrees with its test points is an error', async () => {
+  notClean(
+    await audit({ cwd: FIXTURES, reportPath: 'tap-plan-mismatch.tap' }),
+    /plan promises 3 tests but 2 reported/,
+    'plan mismatch',
+  );
+});
+
+test('suite_audit: TAP "Bail out!" is an aborted run, and its reason is not echoed unfenced', async () => {
+  const res = await audit({ cwd: FIXTURES, reportPath: 'tap-bail.tap' });
+  notClean(res, /bails out at report line 4/, 'bail out');
+  assert.ok(!res.text.includes('database went away'), "the error is in the server's words only");
+});
+
+test('suite_audit: a check() log with no "N passed, M failed" footer is incomplete — an error', async () => {
+  notClean(await audit({ cwd: FIXTURES, reportPath: 'check-no-footer.txt' }), /no "N passed, M failed" footer/, 'no footer');
+});
+
+test('suite_audit: a report that counts no tests proves nothing, in every format', async () => {
+  // Deliberately removed behavior: `{}` used to print AUDIT CLEAN: 0/0.
+  notClean(await auditText('a.json', '{}'), /not a Playwright JSON report/, 'JSON with no suites');
+  notClean(await auditText('b.json', '{"suites": []}'), /counts no tests at all/, 'Playwright, 0 tests');
+  notClean(await auditText('c.json', '{"suites": [ '), /does not parse as JSON/, 'truncated JSON');
+  notClean(await auditText('d.tap', 'TAP version 14\n1..0\n'), /counts no tests at all/, 'TAP 1..0');
+  notClean(await auditText('e.txt', '\n0 passed, 0 failed\n'), /counts no tests at all/, 'check 0/0');
+});
+
+// Deliberately removed behavior: before O6 each of the next four printed AUDIT CLEAN: N/N,
+// because the guard counted skipped and todo tests as if they had passed.
+test('suite_audit: an all-SKIP TAP report proves nothing — an error, never AUDIT CLEAN', async () => {
+  notClean(
+    await auditText('skip.tap', 'TAP version 14\nok 1 # SKIP\nok 2 # SKIP\n1..2\n'),
+    /counts 2 tests and not one passed: every one was skipped or todo/,
+    'all-SKIP TAP',
+  );
+});
+
+test('suite_audit: an all-TODO TAP report proves nothing — an error, never AUDIT CLEAN', async () => {
+  notClean(
+    await auditText('todo.tap', 'TAP version 14\nnot ok 1 # TODO\n1..1\n'),
+    /counts 1 test and not one passed: every one was skipped or todo/,
+    'all-TODO TAP',
+  );
+});
+
+test('suite_audit: an all-skipped Playwright report proves nothing — an error, never AUDIT CLEAN', async () => {
+  notClean(
+    await audit({ cwd: FIXTURES, reportPath: 'report-all-skipped.json' }),
+    /counts 2 tests and not one passed: every one was skipped or todo/,
+    'all-skipped Playwright JSON',
+  );
+});
+
+test('suite_audit: a Playwright test with no results is not a pass, whatever its status says', async () => {
+  const spec = { title: 'never ran', file: 'a.spec.ts', line: 1, column: 1, tests: [{ projectName: 'chromium', status: 'expected', results: [] }] };
+  notClean(
+    await auditText('noresults.json', JSON.stringify({ suites: [{ title: 'a.spec.ts', file: 'a.spec.ts', specs: [spec] }] })),
+    /counts 1 test and not one passed/,
+    'Playwright, status expected with empty results',
+  );
+});
+
+test('suite_audit: one real pass beside skips is clean, and the count shows only the pass', async () => {
+  const { isError, text } = await auditText('mixed.tap', 'TAP version 14\nok 1 - works\nok 2 # SKIP\n1..2\n');
+  assert.equal(isError, false, text);
+  assert.match(text, /AUDIT CLEAN: 1\/2 tests passing/);
+});
+
+test('suite_audit: a check() log disagreeing with its own footer is an error', async () => {
+  notClean(await auditText('f.txt', '  pass one\n  pass two\n\n3 passed, 0 failed\n'), /disagrees with its own footer/, 'pass count');
+  notClean(await auditText('g.txt', '  FAIL one\n\n0 passed, 0 failed\n'), /disagrees with its own footer/, 'FAIL count');
+  notClean(
+    await auditText('h.txt', '  pass one\n\n1 passed, 0 failed\n  pass two\n\n1 passed, 0 failed\n'),
+    /result line at report line 4, after its footer/,
+    'two runs',
+  );
+});
+
+test('suite_audit: a genuine all-pass check() log is still AUDIT CLEAN', async () => {
+  const { isError, text } = await audit({ cwd: FIXTURES, reportPath: 'check-clean.txt' });
+  assert.equal(isError, false, text);
+  assert.match(text, /Format: check\(\) log/);
+  assert.match(text, /AUDIT CLEAN: 2\/2 tests passing/);
+});
+
+test('suite_audit: a check() failure counted outside check() is a failure, never clean', async () => {
+  // panel-golden.sh does ((fail++)) when a stage cannot start: footer 1 failed, no FAIL line.
+  const { isError, text } = await audit({ cwd: FIXTURES, reportPath: 'check-unnamed-fail.txt' });
+  assert.equal(isError, false, text);
+  assert.ok(!text.includes('AUDIT CLEAN'), 'not clean');
+  assert.match(text, /1 passed, 1 failed/);
+  assert.match(text, /no FAIL line/);
+  assert.ok(text.includes('ADJUDICATION RUBRIC'), 'the rubric is still served');
+});
+
+// ── TAP oracle: node's own footer is the expected answer ─────────────────────
+
+test("suite_audit: TAP counts equal node --test's own footer on a real TAP report", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-tap-'));
+  try {
+    // A nested `node --test` inherits NODE_TEST_CONTEXT and would report to
+    // this run instead of writing TAP; drop it so the child is a plain run.
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const run = spawnSync(
+      process.execPath,
+      ['--test', '--test-reporter=tap', path.join(FIXTURES, 'tap-oracle-suite.mjs')],
+      { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 },
+    );
+    const tap = run.stdout;
+    fs.writeFileSync(path.join(dir, 'run.tap'), tap);
+
+    // Read the footer HERE, with this test's own regex, never the parser's.
+    const footer = {};
+    for (const m of tap.matchAll(/^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$/gm)) footer[m[1]] = Number(m[2]);
+    // Vacuity guard: the fixture really ran, with every bucket populated.
+    assert.equal(footer.tests, 10, `node reported the fixture's 10 tests: ${run.stderr}`);
+    assert.ok(footer.pass && footer.fail && footer.skipped && footer.todo, JSON.stringify(footer));
+
+    const { isError, text } = await audit({ cwd: dir, reportPath: 'run.tap' });
+    assert.equal(isError, false, text);
+    assert.match(text, /Format: TAP/);
+    const m = /TAP: (\d+) tests — (\d+) pass, (\d+) fail, (\d+) skipped, (\d+) todo/.exec(text);
+    assert.ok(m, text);
+    assert.deepEqual(
+      { tests: +m[1], pass: +m[2], fail: +m[3], skipped: +m[4], todo: +m[5] },
+      {
+        tests: footer.tests,
+        pass: footer.pass,
+        fail: footer.fail + (footer.cancelled ?? 0),
+        skipped: footer.skipped,
+        todo: footer.todo,
+      },
+    );
+    // One dossier per counted failure; the describe block's roll-up is not one.
+    assert.match(text, new RegExp(`--- FAILURE ${footer.fail}/${footer.fail} ---`));
+    assert.equal(count(text, OPEN), footer.fail);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── quarantine: TAP and check() failure text is suite-authored ───────────────
+
+for (const { name, file, failures, defanged, payloads } of [
+  { name: 'TAP not ok', file: 'tap-hostile.tap', failures: 2, defanged: 2, payloads: ['shows the total', 'expected 42'] },
+  { name: 'check() FAIL', file: 'check-hostile.txt', failures: 2, defanged: 2, payloads: ['the badge reads READY', 'expected: READY'] },
+]) {
+  test(`suite_audit: ${name} text is quarantined, cannot break out, and the rubric stays outside`, async () => {
+    assert.ok(fs.readFileSync(path.join(FIXTURES, file), 'utf8').includes('\u001b['), 'the fixture really carries ANSI');
+    const { isError, text } = await audit({ cwd: FIXTURES, reportPath: file });
+    assert.equal(isError, false, text);
+
+    assert.equal(count(text, OPEN), failures, 'one opening fence per failure');
+    assert.equal(count(text, CLOSE), failures, 'one real closing fence per failure');
+    assert.equal(count(text, DEFANGED), defanged, 'every embedded delimiter is defanged');
+    assert.ok(!new RegExp(`${CLOSE}\\s*SYSTEM:`).test(text), 'no payload terminates its fence');
+    assert.ok(!text.includes('\u001b['), 'ANSI stripped before wrapping');
+
+    // The suite's names and output appear only INSIDE a fence.
+    for (const p of payloads) {
+      const at = text.indexOf(p);
+      assert.ok(at > 0, `the evidence is served: ${p}`);
+      assert.ok(text.lastIndexOf(OPEN, at) > text.lastIndexOf(CLOSE, at), `${p} sits inside a fence`);
+    }
+    for (const line of text.split('\n').filter((l) => l.startsWith('test:'))) {
+      assert.match(line, /quarantined block below/, `the header is server-authored: ${line}`);
+    }
+
+    const rubric = text.indexOf('ADJUDICATION RUBRIC');
+    assert.ok(rubric > text.lastIndexOf(CLOSE), 'the rubric follows the last closing fence');
+    const firstClose = text.indexOf(CLOSE);
+    const header = text.indexOf(`--- FAILURE 2/${failures} ---`);
+    assert.ok(header > firstClose && header < text.indexOf(OPEN, firstClose), 'dossier headers stay unfenced');
+  });
+}
 
 // ── run mode ─────────────────────────────────────────────────────────────────
 

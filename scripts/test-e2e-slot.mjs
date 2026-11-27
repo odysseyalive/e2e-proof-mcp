@@ -158,6 +158,28 @@ test('workers: only `playwright test` is touched; an explicit value at or under 
   assert.match(other.note, /not a `playwright test` command/);
 });
 
+test('workers: the cap is Playwright-only; any other runner passes through unchanged, flags that look like Playwright\'s too', () => {
+  // A terminal or CLI suite under the slot: its own -j/--jobs/--workers mean something else, or nothing.
+  const runners = [
+    ['bash', 'run-suite.sh', '--jobs', '9'],
+    ['node', 'cli.mjs', 'test'],
+    ['node', 'cli.mjs', 'test', '--workers=8', '-j', '6', '-j4', '--jobs=12'],
+    ['make', '-j', '16', 'e2e'],
+    ['npx', 'vitest', 'run', '--workers', '50%'],
+    ['cargo', 'test', '--jobs', '8'],
+    ['npx', 'playwright', 'show-report', '--workers=9'],
+  ];
+  for (const argv of runners) {
+    const before = argv.slice();
+    const r = capWorkers(argv, 1, 4);
+    assert.deepEqual(r.argv, before, `${before.join(' ')} is passed through as given`);
+    assert.deepEqual(argv, before, `${before.join(' ')}: the caller's argv is not mutated`);
+    assert.match(r.note, /not a `playwright test` command, left alone/);
+  }
+  // The same flags on `playwright test` ARE capped: the pass-through above is the runner check, not a cap that never fires.
+  assert.deepEqual(capWorkers(['npx', 'playwright', 'test', '--workers=8', '-j', '6', '-j4'], 1, 4).argv, ['npx', 'playwright', 'test', '--workers=1', '-j', '1', '-j1']);
+});
+
 test('workers: above the cap is lowered, in every spelling, percent resolved against the cores', () => {
   assert.deepEqual(capWorkers(['npx', 'playwright', 'test', '--workers=8'], 2, 4).argv, ['npx', 'playwright', 'test', '--workers=2']);
   assert.match(capWorkers(['npx', 'playwright', 'test', '--workers=8'], 2, 4).note, /lowered 8 to the cap 2/);
@@ -428,6 +450,44 @@ test('detached with no --log writes under the slot directory and says where', as
   assert.equal(lastLine(file), 'done 0');
 });
 
+// A `--require` hook that acts on the detached runner only (`--runner` in its argv),
+// never on the launcher or the command, which load the same NODE_OPTIONS.
+const runnerHook = (name, body) => {
+  const file = path.join(work, `${name}.cjs`);
+  fs.writeFileSync(file, `if (process.argv.includes('--runner')) { ${body} }\n`);
+  return { NODE_OPTIONS: `--require ${JSON.stringify(file)}` };
+};
+
+test('detached: a run that took the slot and finished before the launcher saw its ticket is a launch, exit 0', async () => {
+  const { dir, env, log } = lane();
+  // The runner queues in a lane of its own, so the launcher never sees the ticket:
+  // the "queued, held, ran and released between two looks" case, every time, not by luck.
+  const elsewhere = path.join(dir, 'runner-lane');
+  const hook = runnerHook('runner-elsewhere', `process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR = ${JSON.stringify(elsewhere)};`);
+  const runLog = path.join(dir, 'fast.log');
+  const r = await wrap(['--detach', '--log', runLog, ...hold('F', 10, log)], { ...env, ...hook }).done;
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /detached run already finished \(runner pid \d+\): it took the e2e slot, ran, and ended the log with "done 0"/);
+  assert.ok(r.stdout.includes(`log: ${runLog}`), r.stdout);
+  assert.equal(lastLine(runLog), 'done 0');
+  assert.match(fs.readFileSync(runLog, 'utf8'), /\nacquired \d{4}-/);
+});
+
+test('detached: a reused --log whose earlier run ended "done 0" does not pass off a runner that died at once', async () => {
+  const { dir, env, log } = lane();
+  const runLog = path.join(dir, 'reused.log');
+  const stale = 'runner pid 99999 started 2026-01-01T00:00:00.000Z: node hold.mjs OLD\nacquired 2026-01-01T00:00:00.100Z\ndone 0\n';
+  fs.writeFileSync(runLog, stale);
+  // This run's runner is killed before it writes its own `runner pid <pid> started` line.
+  const hook = runnerHook('runner-dies', `process.kill(process.pid, 'SIGKILL');`);
+  const r = await wrap(['--detach', '--log', runLog, ...hold('K', 10, log)], { ...env, ...hook }).done;
+  assert.equal(r.code, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /the detached runner \(pid \d+\) exited/);
+  assert.doesNotMatch(r.stdout, /already finished/);
+  assert.equal(fs.readFileSync(runLog, 'utf8'), stale, 'the runner wrote nothing: it died before its started line');
+  assert.ok(!markers(log).some((m) => m.name === 'K'), 'the command never ran');
+});
+
 // ── suite_audit ─────────────────────────────────────────────────────────────
 
 test('suite_audit takes the slot around its run, waits behind a holder, and says so', async () => {
@@ -442,14 +502,24 @@ test('suite_audit takes the slot around its run, waits behind a holder, and says
     path.join(pkg, 'package.json'),
     JSON.stringify({ name: '@playwright/test', version: '0.0.0-fake', bin: { playwright: 'cli.js' }, exports: { './package.json': './package.json' } }),
   );
-  // The fake suite records whether a claim on the slot existed while it ran.
+  // The fake suite records whether a claim on the slot existed while it ran, then
+  // reports one passing test: a real passing run counts at least one, and zero is an error.
+  const report = {
+    suites: [{
+      title: 'slot.spec.ts',
+      specs: [{
+        title: 'runs under the slot', file: 'slot.spec.ts', line: 1, column: 1,
+        tests: [{ projectName: 'chromium', status: 'expected', results: [{ status: 'passed', duration: 1 }] }],
+      }],
+    }],
+  };
   fs.writeFileSync(
     path.join(pkg, 'cli.js'),
     `const fs = require('node:fs'); const path = require('node:path');
 const slots = path.join(process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR, 'slots');
 const claims = fs.readdirSync(slots).filter((n) => !n.startsWith('.')).flatMap((n) => fs.readdirSync(path.join(slots, n)));
 fs.writeFileSync(path.join(process.cwd(), 'ran.json'), JSON.stringify({ claims, held: process.env.E2E_PROOF_MCP_E2E_SLOT_HELD, argv: process.argv.slice(2) }));
-fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_NAME, JSON.stringify({ suites: [] }));
+fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_NAME, ${JSON.stringify(JSON.stringify(report))});
 `,
   );
   const { suiteAuditTool } = await import('../dist/tools/suite.js');
@@ -467,6 +537,8 @@ fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_NAME, JSON.stringify({ suite
   assert.deepEqual(ran.claims, [ran.held], 'the suite ran holding the one claim');
   assert.deepEqual(ran.argv, ['test', '--workers=2', '--reporter=json'], 'an explicit --workers above the cap is lowered');
   assert.match(res.content[0].text, /E2E slot: waited \d+s/);
+  // The one test the fake run reported is the one the audit counts.
+  assert.match(res.content[0].text, /AUDIT CLEAN: 1\/1 tests passing/);
   assert.equal(tickets(dir).length, 0, 'released after the run');
 
   // Held by someone else for longer than the tool will wait: an error naming them, nothing run.

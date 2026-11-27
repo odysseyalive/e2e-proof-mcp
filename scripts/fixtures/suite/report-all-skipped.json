@@ -1,0 +1,39 @@
+{
+  "config": { "rootDir": "/tmp/fake-project" },
+  "suites": [
+    {
+      "title": "smoke.spec.ts",
+      "file": "smoke.spec.ts",
+      "specs": [
+        {
+          "title": "home renders",
+          "file": "smoke.spec.ts",
+          "line": 5,
+          "column": 3,
+          "tests": [
+            {
+              "projectName": "chromium",
+              "expectedStatus": "skipped",
+              "status": "skipped",
+              "results": [{ "status": "skipped", "duration": 0, "attachments": [] }]
+            }
+          ]
+        },
+        {
+          "title": "login gate passes",
+          "file": "smoke.spec.ts",
+          "line": 19,
+          "column": 3,
+          "tests": [
+            {
+              "projectName": "chromium",
+              "expectedStatus": "skipped",
+              "status": "skipped",
+              "results": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

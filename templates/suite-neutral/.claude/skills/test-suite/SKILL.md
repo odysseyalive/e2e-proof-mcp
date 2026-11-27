@@ -1,0 +1,64 @@
+---
+name: test-suite
+description: "E2E regression suite for __PROJECT_NAME__, __DRIVER__ driver (scaffolded by e2e-proof-mcp suite_scaffold). Modes: run [check|filter], author <what to cover>, audit [check] (run the suite + fix test scripts only). Usage: /test-suite [mode] [args]"
+---
+
+# Test Suite — __PROJECT_NAME__ (__DRIVER__ driver)
+
+End-to-end checks that drive the real __PROJECT_NAME__ program through the
+`__DRIVER__` driver, built on the e2e-proof-mcp methodology pack: the environment set
+up before every run, evidence-first failure adjudication, and a scripts-only audit boundary.
+
+The `__DRIVER__` driver's own tooling (its runner, the sandbox that keeps a run off the
+real home directory and config, and the shell helper library) ships in a later
+e2e-proof-mcp release. Until then, write checks with the project's own test runner
+(`node --test`, or a script that prints `pass`/`FAIL` lines ending `N passed, M failed`),
+run `env.up` / `env.down` from `e2e-suite.config.json` yourself around each run, and hand
+the report to `suite_audit({ reportPath })`.
+
+This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
+`.agents/skills/test-suite/` (Codex; Crush reads either). Any edit to one goes to both.
+
+<!-- origin: e2e-proof-mcp suite_scaffold | modifiable: true -->
+## Modes
+
+| Mode | What it does |
+|------|--------------|
+| `run [check\|filter]` | Run the suite (or a slice), with `env.up` first and `env.down` after. Always run from the PROJECT ROOT. |
+| `author <what to cover>` | Create or update a check. Observe the real program first (its output, exit code, the files it writes), then write the smallest check that pins the behaviour you mean to protect. |
+| `audit [check ...]` | Run all/named checks, adjudicate every failure TEST-DEFECT vs PRODUCT-BUG, fix **test scripts only**. Read [references/audit-workflow.md](references/audit-workflow.md) FIRST. Product bugs are reported + handed off, never papered over. |
+
+## Non-negotiable rules (condensed — full rationale in references/methodology.md)
+
+1. **Real flows only.** Checks run the real program the way its user does. No stubbed
+   core, no state planted to fake a flow's outcome.
+2. **One failure at a time.** Investigate each failure individually with evidence (the
+   captured output, the exit code, the files the run left behind). Never bulk-skip,
+   never bulk-fix.
+3. **Scripts-only audit boundary.** `audit` may edit checks, helpers, fixtures, and
+   config — NEVER application code, and NEVER relax an assertion to make a product-bug
+   failure pass. A product bug gets a verdict and a handoff, byte-for-byte untouched check.
+4. **Isolated runs.** A check never reads or writes the real home directory, the user's
+   config, or a shared socket. Each run gets its own throwaway directory and cleans it up.
+5. **Evidence over error text.** Two different bugs can share one error message.
+   Classify by artifacts, program state, and reproduction under clean conditions —
+   never by message string alone.
+
+## Project blanks (fill these in — the scaffold cannot know them)
+
+- [ ] `e2e-suite.config.json` → `env.up` / `env.down`
+      (what "test mode" means for __PROJECT_NAME__, if anything)
+- [ ] The command that runs the checks and the report it writes (TAP, or a
+      `pass`/`FAIL` log), so `suite_audit({ reportPath })` can read it
+- [ ] Document project fixtures/test data conventions here (IDs, seed scripts, cleanup
+      boundaries — keep them in THIS repo, never in shared tooling)
+
+## Grounding
+
+- [references/methodology.md](references/methodology.md) — the portable lessons this
+  suite is built on (read before changing suite infrastructure)
+- [references/audit-workflow.md](references/audit-workflow.md) — before running an audit
+- e2e-proof-mcp tools: `suite_audit` (parse a report into failure dossiers),
+  `suite_methodology` (this playbook on demand; the `methodology` and `audit` topics
+  are the ones that apply to this driver)
+<!-- /origin -->

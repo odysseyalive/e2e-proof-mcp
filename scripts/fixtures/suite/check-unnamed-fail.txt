@@ -1,0 +1,5 @@
+render (tier 1): A a, B b
+  no snapshots: run with snaps first (or no argument)
+  [32mpass[0m twins agree [live]
+
+1 passed, 1 failed

@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const PLACEHOLDER = '__SESSION_NAME__';
 const PROJECT_PLACEHOLDER = '__PROJECT_NAME__';
+const DRIVER_PLACEHOLDER = '__DRIVER__';
 
 /** templates/e2e, resolved relative to this module (dist/scaffold.js → ../templates/e2e). */
 const TEMPLATE_DIR = path.resolve(fileURLToPath(import.meta.url), '..', '..', 'templates', 'e2e');
@@ -29,6 +30,36 @@ export const SUITE_TEMPLATE_DIR = path.resolve(
   'templates',
   'suite',
 );
+
+/** templates/suite-neutral — the driver-neutral test-suite skill front page (terminal, cli). */
+const NEUTRAL_SKILL_TEMPLATE_DIR = path.resolve(
+  fileURLToPath(import.meta.url),
+  '..',
+  '..',
+  'templates',
+  'suite-neutral',
+);
+
+/**
+ * What a suite drives. `browser` is the Playwright suite. `terminal` and `cli`
+ * get only the driver-neutral suite, skill and config for now; their runner,
+ * sandbox and shell library come in a later stage.
+ */
+export const DRIVERS = ['browser', 'terminal', 'cli'] as const;
+export type Driver = (typeof DRIVERS)[number];
+
+/**
+ * The files a terminal or cli suite gets, as fixed (template dir, relative path)
+ * pairs. A positive list, so a web file added to templates/suite later cannot
+ * reach a non-browser suite, and the driver string never becomes part of a path.
+ */
+const TEST_SUITE_SKILL = path.join('.claude', 'skills', 'test-suite');
+const NEUTRAL_MANIFEST: ReadonlyArray<{ dir: string; rel: string }> = [
+  { dir: SUITE_TEMPLATE_DIR, rel: 'e2e-suite.config.json' },
+  { dir: NEUTRAL_SKILL_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'SKILL.md') },
+  { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'references', 'methodology.md') },
+  { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'references', 'audit-workflow.md') },
+];
 
 /**
  * Skill folders are written twice. Claude Code reads project skills only from
@@ -61,6 +92,8 @@ export interface ScaffoldOptions {
   templateDir?: string;
   /** Value for __PROJECT_NAME__ (suite templates only; default "app"). */
   project?: string;
+  /** What the suite drives (default "browser": the whole template tree). terminal/cli need SUITE_TEMPLATE_DIR. */
+  driver?: Driver;
 }
 
 /** Collect every file under dir, relative to it. */
@@ -84,7 +117,11 @@ export function scaffold({
   force = false,
   templateDir = TEMPLATE_DIR,
   project = 'app',
+  driver = 'browser',
 }: ScaffoldOptions = {}): string[] {
+  if (typeof driver !== 'string' || !(DRIVERS as readonly string[]).includes(driver)) {
+    throw new Error(`invalid driver (allowed: ${DRIVERS.join(', ')}): ${String(driver)}`);
+  }
   if (!SAFE_NAME.test(session)) {
     throw new Error(`invalid session name (allowed: letters, digits, . _ -): ${session}`);
   }
@@ -94,10 +131,17 @@ export function scaffold({
   if (!fs.existsSync(templateDir)) {
     throw new Error(`template directory not found: ${templateDir}`);
   }
-  const files = walk(templateDir);
+  let files: { dir: string; rel: string }[];
+  if (driver === 'browser') {
+    files = walk(templateDir).map((rel) => ({ dir: templateDir, rel }));
+  } else if (path.resolve(templateDir) === SUITE_TEMPLATE_DIR) {
+    files = [...NEUTRAL_MANIFEST];
+  } else {
+    throw new Error(`driver ${driver} is only for the suite template (suite_scaffold)`);
+  }
 
   const collisions = files
-    .flatMap(destinations)
+    .flatMap(({ rel }) => destinations(rel))
     .map((rel) => path.join(out, rel))
     .filter((dest) => fs.existsSync(dest));
   if (collisions.length && !force) {
@@ -108,14 +152,16 @@ export function scaffold({
   }
 
   const written: string[] = [];
-  for (const rel of files) {
-    const src = path.join(templateDir, rel);
+  for (const { dir, rel } of files) {
+    const src = path.join(dir, rel);
     const body = fs
       .readFileSync(src, 'utf8')
       .split(PLACEHOLDER)
       .join(session)
       .split(PROJECT_PLACEHOLDER)
-      .join(project);
+      .join(project)
+      .split(DRIVER_PLACEHOLDER)
+      .join(driver);
     for (const destRel of destinations(rel)) {
       const dest = path.join(out, destRel);
       fs.mkdirSync(path.dirname(dest), { recursive: true });

@@ -21,7 +21,7 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 | `author <what to cover>` | Create or update a spec. Read [references/authoring-workflow.md](references/authoring-workflow.md) FIRST — live-page discovery before assertions, session opt-in decision, integrity default. |
 | `audit [spec ...]` | Run all/named specs, adjudicate every failure TEST-DEFECT vs PRODUCT-BUG, fix **e2e scripts only**. Read [references/audit-workflow.md](references/audit-workflow.md) FIRST. Product bugs are reported + handed off, never papered over. |
 
-## Non-negotiable rules (condensed — full rationale in references/methodology.md)
+## Non-negotiable rules (condensed — full rationale in references/methodology.md and references/web-driver.md)
 
 1. **Real flows only.** Tests drive the real app through the real browser. No mocked
    backends, no DB rows inserted to fake a flow's outcome, no login bypass outside the
@@ -56,6 +56,8 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 
 - [references/methodology.md](references/methodology.md) — the portable lessons this
   suite is built on (read before changing suite infrastructure)
+- [references/web-driver.md](references/web-driver.md) — the browser-only half of that
+  methodology: session reuse (rule 4), the page-integrity gate (rule 5), live-page evidence
 - [references/authoring-workflow.md](references/authoring-workflow.md) — before creating/updating any spec
 - [references/audit-workflow.md](references/audit-workflow.md) — before running an audit
 - e2e-proof-mcp tools: `session_login` / `session_status` (session), `suite_audit`

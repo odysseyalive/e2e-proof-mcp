@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { scaffold, SUITE_TEMPLATE_DIR } from '../dist/scaffold.js';
-import { suiteMethodologyTool } from '../dist/tools/suite.js';
+import { suiteMethodologyTool, suiteScaffoldTool } from '../dist/tools/suite.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..');
@@ -30,11 +30,13 @@ const KEY_FILES = [
   path.join('tests', 'helpers', 'suite-config.ts'),
   path.join('.claude', 'skills', 'test-suite', 'SKILL.md'),
   path.join('.claude', 'skills', 'test-suite', 'references', 'methodology.md'),
+  path.join('.claude', 'skills', 'test-suite', 'references', 'web-driver.md'),
   path.join('.claude', 'skills', 'test-suite', 'references', 'authoring-workflow.md'),
   path.join('.claude', 'skills', 'test-suite', 'references', 'audit-workflow.md'),
   // Codex reads project skills only from .agents/skills, so the skill is mirrored there.
   path.join('.agents', 'skills', 'test-suite', 'SKILL.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'methodology.md'),
+  path.join('.agents', 'skills', 'test-suite', 'references', 'web-driver.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'authoring-workflow.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'audit-workflow.md'),
 ];
@@ -61,11 +63,13 @@ test('suite template writes the full pack with both placeholders substituted', (
       const body = fs.readFileSync(path.join(out, rel), 'utf8');
       assert.ok(!body.includes('__SESSION_NAME__'), `session placeholder left in ${rel}`);
       assert.ok(!body.includes('__PROJECT_NAME__'), `project placeholder left in ${rel}`);
+      assert.ok(!body.includes('__DRIVER__'), `driver placeholder left in ${rel}`);
     }
     // The substituted config JSON must stay parseable.
     const cfg = JSON.parse(fs.readFileSync(path.join(out, 'e2e-suite.config.json'), 'utf8'));
     assert.equal(cfg.project, 'shopfront');
     assert.equal(cfg.session, 'acme');
+    assert.equal(cfg.driver, 'browser');
   });
 });
 
@@ -127,7 +131,7 @@ test('an existing .agents/skills copy alone blocks the scaffold without force', 
 });
 
 test('suite_methodology serves the shipped references (single source, placeholders neutralized)', async () => {
-  for (const topic of ['overview', 'methodology', 'authoring', 'audit', 'all']) {
+  for (const topic of ['overview', 'methodology', 'web', 'authoring', 'audit', 'all']) {
     const res = await suiteMethodologyTool.handler({ topic });
     assert.ok(!res.isError, `topic ${topic} errored`);
     const text = res.content[0].text;
@@ -137,3 +141,125 @@ test('suite_methodology serves the shipped references (single source, placeholde
   const audit = await suiteMethodologyTool.handler({ topic: 'audit' });
   assert.ok(/TEST-DEFECT/.test(audit.content[0].text), 'audit topic missing adjudication');
 });
+
+// The neutral references are written for every driver, so no browser term may
+// sit in them; the browser half lives in web-driver.md and must stay reachable.
+const WEB_TERMS = /selector|DOM|storageState|session_login|[Pp]laywright|browser_|pageIntegrity|page-integrity|auth\.setup|\.\.\/fixture/;
+
+test('suite_methodology keeps the neutral topics free of browser terms', async () => {
+  for (const topic of ['methodology', 'audit']) {
+    const text = (await suiteMethodologyTool.handler({ topic })).content[0].text;
+    const hit = text.match(WEB_TERMS);
+    assert.equal(hit, null, `${topic} topic carries the browser term ${hit?.[0]}`);
+  }
+  const web = (await suiteMethodologyTool.handler({ topic: 'web' })).content[0].text;
+  for (const tok of ['storageState', 'session_login', 'page-integrity', 'browser_snapshot', 'selector']) {
+    assert.ok(web.includes(tok), `web topic missing ${tok}`);
+  }
+  const all = (await suiteMethodologyTool.handler({ topic: 'all' })).content[0].text;
+  assert.ok(all.includes(web), 'all topic does not carry the web-driver text');
+  const unknown = await suiteMethodologyTool.handler({ topic: 'nope' });
+  assert.ok(unknown.isError && /\|web\|/.test(unknown.content[0].text), 'unknown-topic error must list web');
+});
+
+/* ---- driver: browser | terminal | cli ---------------------------------- */
+
+/** Every file under dir, relative to it (the template tree as shipped). */
+function listTree(dir, base = dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? listTree(path.join(dir, e.name), base) : [path.relative(base, path.join(dir, e.name))],
+  );
+}
+
+const SKILL = path.join('skills', 'test-suite');
+// The whole terminal/cli file set: the neutral skill (both copies) and the config.
+const NEUTRAL_FILES = ['e2e-suite.config.json'].concat(
+  ...['.claude', '.agents'].map((root) =>
+    ['SKILL.md', path.join('references', 'methodology.md'), path.join('references', 'audit-workflow.md')].map((f) =>
+      path.join(root, SKILL, f),
+    ),
+  ),
+);
+
+test('driver browser (default and explicit) writes the whole template tree, byte-identical', () => {
+  withTmp((a) =>
+    withTmp((b) => {
+      const byDefault = suiteScaffold({ session: 'acme', project: 'shopfront', out: a });
+      const explicit = suiteScaffold({ session: 'acme', project: 'shopfront', out: b, driver: 'browser' });
+      const expected = listTree(SUITE_TEMPLATE_DIR).flatMap((rel) =>
+        rel.startsWith(path.join('.claude', 'skills') + path.sep)
+          ? [rel, path.join('.agents', rel.slice('.claude'.length + 1))]
+          : [rel],
+      );
+      assert.deepEqual([...byDefault].sort(), [...expected].sort());
+      assert.deepEqual(explicit, byDefault);
+      for (const rel of byDefault) {
+        assert.ok(fs.readFileSync(path.join(a, rel)).equals(fs.readFileSync(path.join(b, rel))), `differs: ${rel}`);
+      }
+    }),
+  );
+});
+
+for (const driver of ['terminal', 'cli']) {
+  test(`driver ${driver} writes only the neutral skill + config, mirrored, with no web terms or npm scripts`, async () => {
+    await withTmpAsync(async (out) => {
+      const pkg = '{\n  "name": "x",\n  "version": "1.0.0"\n}\n';
+      fs.writeFileSync(path.join(out, 'package.json'), pkg);
+      const res = await suiteScaffoldTool.handler({ outDir: out, project: 'shopfront', session: 'acme', driver });
+      assert.ok(!res.isError, res.content[0].text);
+      const text = res.content[0].text;
+      for (const tok of ['@playwright/test', 'session_login', 'test:e2e', 'playwright install']) {
+        assert.ok(!text.includes(tok), `${driver} next steps mention ${tok}`);
+      }
+      assert.equal(fs.readFileSync(path.join(out, 'package.json'), 'utf8'), pkg, 'package.json must be untouched');
+      const onDisk = listTree(out).filter((rel) => rel !== 'package.json');
+      assert.deepEqual(onDisk.sort(), [...NEUTRAL_FILES].sort());
+      for (const rel of onDisk) {
+        const body = fs.readFileSync(path.join(out, rel), 'utf8');
+        for (const ph of ['__SESSION_NAME__', '__PROJECT_NAME__', '__DRIVER__']) {
+          assert.ok(!body.includes(ph), `${ph} left in ${rel}`);
+        }
+        if (rel.endsWith('.md')) {
+          const hit = body.match(WEB_TERMS);
+          assert.equal(hit, null, `${rel} carries the browser term ${hit?.[0]}`);
+        }
+      }
+      for (const rel of onDisk.filter((r) => r.startsWith('.claude' + path.sep))) {
+        const mirror = path.join('.agents', rel.slice('.claude'.length + 1));
+        assert.equal(fs.readFileSync(path.join(out, mirror), 'utf8'), fs.readFileSync(path.join(out, rel), 'utf8'));
+      }
+      assert.ok(fs.readFileSync(path.join(out, '.claude', SKILL, 'SKILL.md'), 'utf8').includes(`${driver} driver`));
+      const cfg = JSON.parse(fs.readFileSync(path.join(out, 'e2e-suite.config.json'), 'utf8'));
+      assert.equal(cfg.driver, driver);
+      assert.equal(cfg.project, 'shopfront');
+    });
+  });
+}
+
+test('an unknown driver is rejected before anything is written', async () => {
+  for (const driver of ['firefox', '__proto__', 'constructor', '../terminal', '', 'Browser', 0, null]) {
+    await withTmpAsync(async (out) => {
+      assert.throws(() => suiteScaffold({ out, driver }), /invalid driver \(allowed: browser, terminal, cli\)/);
+      const res = await suiteScaffoldTool.handler({ outDir: out, driver });
+      assert.ok(res.isError && /invalid driver/.test(res.content[0].text), `handler accepted ${String(driver)}`);
+      assert.equal(fs.readdirSync(out).length, 0, `rejected driver ${String(driver)} wrote files`);
+    });
+  }
+  assert.deepEqual(suiteScaffoldTool.definition.inputSchema.properties.driver.enum, ['browser', 'terminal', 'cli']);
+});
+
+test('terminal/cli need the suite template', () => {
+  withTmp((out) => {
+    assert.throws(() => scaffold({ out, driver: 'cli' }), /only for the suite template/);
+    assert.equal(fs.readdirSync(out).length, 0);
+  });
+});
+
+async function withTmpAsync(fn) {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-suite-'));
+  try {
+    await fn(out);
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+}
