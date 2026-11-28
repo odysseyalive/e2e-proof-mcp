@@ -2,8 +2,8 @@
 
 Deterministic `npx playwright test` end-to-end tests that reuse a login captured
 once with the e2e-proof-mcp `session_login` tool. The agent drives the browser to
-*discover* a flow; you freeze the known-good path here so a runner replays it with
-no model in the loop.
+*discover* a flow, and you freeze the known-good path here so a runner can replay
+it with no model in the loop.
 
 ## How it fits together
 
@@ -18,7 +18,7 @@ session_login  ──writes──▶  ~/.config/e2e-proof-mcp/sessions/<name>.js
         chromium project ── starts already logged in ── your *.spec.ts run
 ```
 
-The `setup` project does **not** log in — it only guards the captured session.
+The `setup` project does **not** log in. It only guards the captured session.
 Capture (including headed 2FA/SSO, which a test runner cannot do) belongs to the
 `session_login` tool.
 
@@ -55,15 +55,15 @@ BASE_URL=http://localhost:3000 npm run test:e2e
 ```
 
 The `test:e2e` script runs the suite inside e2e-proof-mcp's machine-wide e2e
-slot: one suite at a time across every agent session on this machine, the rest
-queued in order, and an explicit `--workers` above half the cores lowered to that
-cap. A long run can detach and be polled:
+slot, so only one suite runs at a time across every agent session on this machine.
+The rest queue in order, and any explicit `--workers` above half the cores gets
+lowered to that cap. A long run can detach and be polled:
 
 ```bash
 npm run test:e2e -- --detach tests/checkout.spec.ts
 ```
 
-It prints a log path at once. The log's last line becomes `done <exit code>`
+It prints a log path right away. The log's last line becomes `done <exit code>`
 (or `done timeout` if the slot never came free). `npm run test:e2e:direct`
 runs Playwright without the slot, and so does `test:e2e` under `CI` or on a
 machine without e2e-proof-mcp.
@@ -74,8 +74,8 @@ or unreadable, the `setup` project fails loudly and tells you which
 
 ## CI
 
-The session file is a gitignored secret and is absent in CI. Supply it
-out-of-band — never re-login and never put credentials in the suite:
+The session file is a gitignored secret, so it is absent in CI. Supply it
+out-of-band. Never re-login and never put credentials in the suite:
 
 1. Store the storageState JSON as a masked CI secret (e.g. base64-encoded).
 2. In a pre-test step, write it to a path **outside** the repo and point
@@ -98,6 +98,6 @@ changes.
 
 ## Security
 
-The storageState file holds **live session tokens** — treat it as a secret:
+The storageState file holds **live session tokens**, so treat it as a secret:
 mode 600, never commit it, never echo it into logs. This scaffold references it
-only by resolved path; it never copies session data into the project.
+only by resolved path and never copies session data into the project.

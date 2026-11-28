@@ -1,9 +1,9 @@
 # deploy/jstack — run this connector as a claude.ai custom connector via jstack
 
-Template files to deploy the playwright-mcp remote connector as a [jstack](https://jstack.cx)
-site (Docker + nginx + Let's Encrypt). **Every server-specific / identifiable value
-lives only in `.env`** (see `.env.example`); the compose file and nginx script read
-from it and hardcode nothing. Copy these into a jstack site directory and fill `.env`.
+Template files for deploying the playwright-mcp remote connector as a [jstack](https://jstack.cx)
+site (Docker + nginx + Let's Encrypt). **Every server-specific or identifiable value
+lives only in `.env`** (see `.env.example`), and the compose file and nginx script read
+from it. Nothing is hardcoded. Copy these into a jstack site directory and fill `.env`.
 
 ## Files
 | File | Purpose |
@@ -16,7 +16,7 @@ The connector image is built from this repo (`../../Dockerfile`).
 
 ## Deploy
 
-On the jstack host, from the jstack root. Set `SITE` to your domain's site directory, e.g. `sites/mcp.example.com`.
+Run these on the jstack host, from the jstack root. Set `SITE` to your domain's site directory, e.g. `sites/mcp.example.com`.
 
 ```sh
 SITE=sites/<your-domain>
@@ -40,29 +40,29 @@ chmod 600 "$SITE/.env"
 
 Edit `"$SITE/.env"` and set `DOMAIN`, `PORT`, `CONTAINER`, `PLAYWRIGHT_MCP_PUBLIC_URL`, and the `GITHUB_*` values.
 
-This builds the image, starts the container, and provisions nginx + the TLS cert.
+This builds the image, starts the container, and provisions nginx and the TLS cert.
 
 ```sh
 DBUSER=unused DBPASS=unused ./jstack.sh --install-site "$SITE"
 ```
 
-Apply the SSE-tuned vhost config.
+Now apply the SSE-tuned vhost config.
 
 ```sh
 ./"$SITE"/patch-nginx-sse.sh
 ```
 
-Prerequisites and the full walk-through (GitHub OAuth app, DNS, Cloudflare grey→orange,
-adding the connector in Claude) are in [`../../docs/REMOTE-CONNECTOR.md`](../../docs/REMOTE-CONNECTOR.md).
+For prerequisites and the full walk-through (GitHub OAuth app, DNS, Cloudflare grey→orange,
+adding the connector in Claude), see [`../../docs/REMOTE-CONNECTOR.md`](../../docs/REMOTE-CONNECTOR.md).
 
 > `docker-compose.yml`'s build context is `../../../playwright-mcp`, i.e. it assumes the
 > site dir sits at `jstack/sites/<domain>/` next to a sibling `playwright-mcp` checkout.
 
 ## Notes
-- **No host port** is published — only the jstack nginx container reaches the connector
+- **No host port** is published. Only the jstack nginx container reaches the connector
   over the docker network, by `${CONTAINER}` name.
 - **TLS renews automatically** through Cloudflare's proxy (the ACME challenge path is
   passed to the origin), so no Cloudflare Origin Cert is required. `patch-nginx-sse.sh`
-  supports `ORIGIN_CERT=1` if you ever want one anyway.
+  does support `ORIGIN_CERT=1` if you want one anyway.
 - The connector's own security model (GitHub-OAuth gate, remote tool denylist, SSRF
   egress block) is documented in `../../docs/REMOTE-CONNECTOR.md`.

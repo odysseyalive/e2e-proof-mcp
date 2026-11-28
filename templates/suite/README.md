@@ -1,10 +1,10 @@
 # E2E Suite — scaffolded by e2e-proof-mcp `suite_scaffold`
 
-An authenticated Playwright regression suite carrying a battle-tested methodology pack,
+An authenticated Playwright regression suite with a battle-tested methodology pack,
 plus a project-local skill that teaches an AI assistant how to run, author, and audit it
 safely. The skill is written twice: `.claude/skills/test-suite/` for Claude Code and
 `.agents/skills/test-suite/` for Codex. Crush reads either. Keep the two copies identical
-when you edit one.
+whenever you edit one.
 
 ## What's here
 
@@ -28,9 +28,9 @@ npm i -D @playwright/test
 npx playwright install chromium
 ```
 
-Fill `e2e-suite.config.json` (`env.up`/`env.down` may stay empty if no mode switch is needed).
+Fill `e2e-suite.config.json` (`env.up`/`env.down` can stay empty if no mode switch is needed).
 
-Capture the login once with the e2e-proof-mcp tools.
+Then capture the login once with the e2e-proof-mcp tools.
 
 ```
 session_login({ name: "__SESSION_NAME__", loginUrl: "…", successSignal: "…", headed: true })
@@ -43,25 +43,25 @@ BASE_URL=https://your-app.example npm run test:e2e
 ```
 
 The `test:e2e` script runs the suite inside e2e-proof-mcp's machine-wide e2e
-slot: one suite at a time across every agent session on this machine, the rest
-queued in order, and an explicit `--workers` above half the cores lowered to that
-cap. A long run can detach and be polled:
+slot, so only one suite runs at a time across every agent session on this machine.
+The rest queue in order, and any explicit `--workers` above half the cores gets
+lowered to that cap. A long run can detach and be polled:
 
 ```bash
 npm run test:e2e -- --detach tests/checkout.spec.ts
 ```
 
-It prints a log path at once. The log's last line becomes `done <exit code>`
+It prints a log path right away. The log's last line becomes `done <exit code>`
 (or `done timeout` if the slot never came free). `npm run test:e2e:direct`
 runs Playwright without the slot, and so does `test:e2e` under `CI` or on a
 machine without e2e-proof-mcp.
 
-CI: point `STORAGE_STATE` at a file materialized from a masked secret; it overrides the
-local session path. The storageState file is a bearer credential — never commit it.
+For CI, point `STORAGE_STATE` at a file materialized from a masked secret. It overrides
+the local session path. The storageState file is a bearer credential, so never commit it.
 
 ## Auditing failures
 
-Run the audit to get per-failure dossiers plus the adjudication rubric.
+Run the audit to get per-failure dossiers and the adjudication rubric.
 
 ```
 suite_audit({ cwd: "<this project>", run: true })
@@ -69,6 +69,6 @@ suite_audit({ cwd: "<this project>", run: true })
 
 To triage the last run instead, pass `reportPath: "test-results/last-run.json"`.
 
-The rule that keeps the suite honest: failures are classified
-TEST-DEFECT (fix the script) or PRODUCT-BUG (report + hand off — the spec is never
-relaxed to go green). Full workflow: `references/audit-workflow.md` in either skill copy.
+The rule that keeps the suite honest: failures are classified as either
+TEST-DEFECT (fix the script) or PRODUCT-BUG (report and hand off, because the spec
+is never relaxed to go green). Full workflow: `references/audit-workflow.md` in either skill copy.

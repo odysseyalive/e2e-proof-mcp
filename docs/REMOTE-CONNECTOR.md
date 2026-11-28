@@ -1,33 +1,33 @@
 # Remote connector (claude.ai) — deployment runbook
 
-This server is normally **stdio-only** (Claude Code, local). Setting one env var —
-`E2E_PROOF_MCP_PUBLIC_URL` — additionally stands up a **remote Streamable-HTTP
+This server is normally **stdio-only** (Claude Code, local). Set one env var,
+`E2E_PROOF_MCP_PUBLIC_URL`, and it additionally stands up a **remote Streamable-HTTP
 transport** so **claude.ai** can use it as a custom connector. The local stdio
-surface is unchanged whether or not the remote transport runs.
+surface stays the same whether or not the remote transport is running.
 
 > Decision record: `DEC-2026-06-26-remote-streamable-http-transport-claude-ai`
 > (`.claude/skills/awareness-ledger/ledger/decisions/`).
 
-This runbook is the **VPS deploy + claude.ai connect** procedure. Run it on the
-host you intend to serve from (jstack/Debian assumed).
+This runbook walks through the **VPS deploy + claude.ai connect** procedure. Run it on the
+host you plan to serve from (jstack/Debian assumed).
 
 ---
 
 ## What you get, and the security model
 
-The remote surface deliberately differs from the local one:
+The remote surface is deliberately different from the local one:
 
-- **Exposed remotely:** `web_fetch` + the browser tools not denylisted below
+- **Exposed remotely:** `web_fetch` plus the browser tools not denylisted below
   (`browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot`,
   `browser_take_screenshot`, and the rest). An earlier version of this runbook
   included `browser_evaluate` here and described it as "the 'render JS +
   interact with the page' capability that motivated the connector." That
   conflated three things. Rendering JS-heavy pages is what headless Chromium
-  does unaided. It is why the connector runs Playwright at all, and `web_fetch`
-  stealth-renders without `browser_evaluate`. Interaction is `browser_click`,
-  `browser_type`, `browser_fill_form`, `browser_select_option`,
+  does on its own, and that is why the connector runs Playwright at all.
+  `web_fetch` stealth-renders without `browser_evaluate`. Interaction comes from
+  `browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`,
   `browser_press_key`, `browser_snapshot`, all still exposed.
-  `browser_evaluate` injects script into page context. It does neither, and the
+  `browser_evaluate` injects script into page context. It does neither, so the
   connector keeps its stated purpose without it.
 - **Denylisted remotely** (filtered from `tools/list` **and** rejected by
   `tools/call`), in two tiers. Twelve are denied on every non-stdio surface,
@@ -36,38 +36,38 @@ The remote surface deliberately differs from the local one:
   `suite_scaffold`, `suite_audit`, `browser_status` (it reads the host's
   process table and other sessions' client ids), and the five `movie_*` tools
   (they read local files, write and delete under the config dir, run ffmpeg,
-  and can load a saved session). Four more are denied on the cloud (OAuth)
-  surface only: `session_login`, `session_status`, `session_solve_challenge`,
-  `session_attach`. The cloud surface drops all sixteen. The no-auth surface keeps
-  the second group because none of them act autonomously. Three open a headed
-  window for the human; `session_status` only reports whether a saved session
-  exists. None of this touches the local stdio surface. Claude Code on your own
-  machine still has every tool, `browser_evaluate` included.
+  and can load a saved session). Four more are denied only on the cloud (OAuth)
+  surface: `session_login`, `session_status`, `session_solve_challenge`,
+  `session_attach`. So the cloud surface drops all sixteen. The no-auth surface
+  keeps the second group because none of them act autonomously. Three open a
+  headed window for the human, and `session_status` only reports whether a saved
+  session exists. None of this touches the local stdio surface. Claude Code on
+  your own machine still has every tool, `browser_evaluate` included.
   **Timeout difference by surface.** On the stdio surface (Claude Code),
   `session_login` and `session_solve_challenge` wait with no deadline when a
   human is logging in. A login ends when the person presses "I'm signed in,
-  save it" on the window's second tab, and closing the window cancels. On the local no-auth HTTP surface, where those two tools are
-  allowed, they keep a bounded 300-second default because the headed window
-  would open on the server host where nobody is sitting. (On the cloud
-  surface both tools are denied outright, so the timeout never applies there.)
-  `timeoutMs` is still accepted as an opt-in cap on stdio and as an override
-  on HTTP. The headless credential path (`credKeys`, no human involved) keeps
-  its 30-second default everywhere.
+  save it" on the window's second tab, and closing the window cancels. On the
+  local no-auth HTTP surface, where those two tools are allowed, they keep a
+  bounded 300-second default because the headed window would open on the server
+  host where nobody is sitting. (On the cloud surface both tools are denied
+  outright, so the timeout never applies there.) `timeoutMs` is still accepted
+  as an opt-in cap on stdio and as an override on HTTP. The headless credential
+  path (`credKeys`, no human involved) keeps its 30-second default everywhere.
 - **Authenticated** with GitHub-backed OAuth, locked to **one** GitHub login.
 - **Hardened** three ways, because the driving LLM is prompt-injectable by any
   page it visits: (1) GitHub OAuth, (2) an OS-level **egress block** to cloud
   metadata / localhost / private networks (primary SSRF control), (3) a
   **secrets-free** deployment (no `secrets.env`, no sessions dir on this host).
 
-None of these replaces the others, and none of them solves prompt injection.
-The full posture, including the non-fixes, is in the main
+None of these replaces the others, and none of them solves prompt injection on
+its own. The full posture, including the non-fixes, is in the main
 [README](../README.md#untrusted-content-and-prompt-injection). Ship all three.
 
 ---
 
 ## Prerequisites
 
-- Node ≥ 22.13 and this repo built on the host. If the distro's Node is too old, `install.sh` fetches a private one; see [Getting a current Node.js](../README.md#getting-a-current-nodejs).
+- Node ≥ 22.13, and this repo built on the host. If your distro's Node is too old, `install.sh` fetches a private one; see [Getting a current Node.js](../README.md#getting-a-current-nodejs).
 
 ```sh
 npm ci
@@ -77,14 +77,14 @@ npm ci
 npm run build
 ```
 
-- Chromium for Playwright installed for the service user.
+- Chromium for Playwright, installed for the service user.
 
 ```sh
 npx playwright install chromium
 ```
 
-- A DNS name for the connector, e.g. `mcp.example.com`, pointed at the host.
-- nginx + certbot (jstack provides these).
+- A DNS name for the connector, e.g. `mcp.example.com`, pointed at your host.
+- nginx + certbot (jstack provides both).
 - A GitHub account (for the OAuth app).
 
 ---
@@ -99,17 +99,17 @@ GitHub → **Settings → Developer settings → OAuth Apps → New OAuth App**:
 | Homepage URL | `https://mcp.example.com` |
 | **Authorization callback URL** | `https://mcp.example.com/oauth/github/callback` |
 
-Generate a client secret. You now have `GITHUB_CLIENT_ID` + `GITHUB_CLIENT_SECRET`.
+Generate a client secret. You now have your `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
 
 > The callback above is **GitHub → this server**. claude.ai's own callback
-> (`https://claude.ai/api/mcp/auth_callback`) is registered automatically via
-> Dynamic Client Registration — you do not configure it anywhere.
+> (`https://claude.ai/api/mcp/auth_callback`) gets registered automatically via
+> Dynamic Client Registration, so you do not configure it anywhere.
 
 ---
 
 ## 2. Service environment
 
-Put the remote config in a root-owned, mode-600 env file — **not** in the unit
+Put the remote config in a root-owned, mode-600 env file. **Not** in the unit
 file, and **not** in `secrets.env` (which this host must not have):
 
 `/etc/e2e-proof-mcp/remote.env` (`chmod 600`, `chown root:pwmcp`):
@@ -124,7 +124,7 @@ GITHUB_ALLOWED_LOGIN=your-github-login
 
 If the `GITHUB_*` trio is absent (and you have not set
 `E2E_PROOF_MCP_ALLOW_NOAUTH=1`), the server **refuses to start the remote
-transport** — it fails closed rather than exposing an unauthenticated browser.
+transport**. It fails closed rather than exposing an unauthenticated browser.
 
 `E2E_PROOF_MCP_ALLOW_NOAUTH=1` exists for **localhost dev only**. Never set it on
 a public host.
@@ -188,9 +188,9 @@ the internet. nginx is the sole public listener.
 
 ## 4. nginx TLS vhost (SSE-friendly + Anthropic IP allowlist)
 
-claude.ai connects from **Anthropic's published IP ranges**, not your device, so
-lock inbound to those ranges. See the "Anthropic IP addresses" page linked from
-the [custom-connectors docs](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+claude.ai connects from **Anthropic's published IP ranges**, not from your device,
+so you want to lock inbound to those ranges. See the "Anthropic IP addresses"
+page linked from the [custom-connectors docs](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
 
 `/etc/nginx/sites-available/mcp.example.com`:
 
@@ -233,7 +233,7 @@ server {
 ln -s ../sites-available/mcp.example.com /etc/nginx/sites-enabled/
 ```
 
-Use `certonly` instead if you manage vhosts by hand.
+Use `certonly` if you manage vhosts by hand.
 
 ```sh
 certbot --nginx -d mcp.example.com
@@ -251,9 +251,9 @@ serves `/.well-known/*`, `/authorize`, `/token`, `/register`, `/revoke`, and
 
 ## 5. Anthropic IP allowlist auto-refresh
 
-Anthropic's ranges change; regenerate `anthropic-allowlist.conf` on a schedule.
+Anthropic's ranges change, so regenerate `anthropic-allowlist.conf` on a schedule.
 Point `SRC` at the current published ranges (JSON or text list of CIDRs) from the
-"Anthropic IP addresses" page, then:
+"Anthropic IP addresses" page:
 
 `/usr/local/sbin/refresh-anthropic-allowlist.sh`:
 
@@ -275,20 +275,20 @@ nginx -t && systemctl reload nginx
 chmod 755 /usr/local/sbin/refresh-anthropic-allowlist.sh
 ```
 
-Run it once now, then set up a daily cron job.
+Run it once now, then set up a daily cron:
 
 ```sh
 echo '17 4 * * * root /usr/local/sbin/refresh-anthropic-allowlist.sh' > /etc/cron.d/anthropic-allowlist
 ```
 
-The `[ -s "$TMP" ]` guard means a fetch failure leaves the last good list in
+The `[ -s "$TMP" ]` guard means a failed fetch leaves the last good list in
 place instead of locking claude.ai out (or worse, emptying `deny all`'s partner).
 
 ---
 
 ## 6. OS-level egress block (primary SSRF control)
 
-The in-process guard (`src/egress.ts`) is a backstop; the **real** control is an
+The in-process guard (`src/egress.ts`) is a backstop. The **real** control is an
 outbound firewall on the service user. nftables example:
 
 ```nft
@@ -304,8 +304,8 @@ table inet pwmcp_egress {
 ```
 
 This blocks the browser (a child of the service process, same uid) from reaching
-cloud metadata (`169.254.169.254`), localhost services, and private networks,
-while still allowing it to fetch public sites and reach GitHub over TLS.
+cloud metadata (`169.254.169.254`), localhost services, and private networks. It
+still allows fetching public sites and reaching GitHub over TLS.
 
 > Containerized (jstack docker) alternative: run the connector in its own network
 > namespace with an egress policy denying RFC1918 + `169.254.0.0/16`, and do not
@@ -333,7 +333,7 @@ Confirm the service shows `auth: on` and `ready`.
 journalctl -u e2e-proof-mcp-remote
 ```
 
-From an allowlisted IP, confirm the response includes `issuer` set to your public URL and `authorization_response_iss_parameter_supported: true` (the RFC 9207 flag from MCP spec 2026-07-28). If that field is missing, an old build is running.
+From an allowlisted IP, confirm the response includes `issuer` set to your public URL and `authorization_response_iss_parameter_supported: true` (the RFC 9207 flag from MCP spec 2026-07-28). If that field is missing, you are running an old build.
 
 ```sh
 curl https://mcp.example.com/.well-known/oauth-authorization-server
@@ -348,13 +348,13 @@ curl -X POST https://mcp.example.com/mcp
 - In claude.ai, the connector lists `web_fetch` + browser tools but **not**
   `browser_run_code_unsafe` / `session_login`.
 - A page fetch of `http://169.254.169.254/` or a localhost URL fails (egress
-  block). Confirm the firewall is doing its job.
+  block). That confirms the firewall is doing its job.
 
-The deterministic half of all this is covered by `npm test`
+The deterministic half of all this is already covered by `npm test`
 (`scripts/test-remote.mjs`): denylist, OAuth metadata/DCR/redirect/401, the RFC
 9207 `iss` parameter on both the success and denial redirects, the session-binding
-banner, and the egress classifier. The **live** GitHub login + claude.ai handshake
-is what you verify here, on the server.
+banner, and the egress classifier. What you verify here, on the server, is the
+**live** GitHub login and the claude.ai handshake.
 
 ---
 
@@ -366,5 +366,5 @@ is what you verify here, on the server.
 AWS-Lambda-, or SOCKS5-proxy-specific and do **not** apply to this Linux,
 nginx-fronted, non-Lambda deployment. They are locked by their parents, so
 `npm audit fix --force` would bump the exact-pinned SDK/jsdom/tsx and risk the
-build for non-applicable issues — don't. Re-check when the SDK ships a patched
-`@hono/node-server`.
+build for non-applicable issues. Do not do that. Re-check when the SDK ships a
+patched `@hono/node-server`.
