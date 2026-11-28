@@ -520,9 +520,11 @@ node ~/.local/share/e2e-proof-mcp/dist/index.js --version
 
 ## Configuration
 
-Credentials for `session_login` live outside the repo in `~/.config/e2e-proof-mcp/secrets.env`, mode 600 and gitignored. See `.env.example` for the format, and set `E2E_PROOF_MCP_SECRETS` if you want the file somewhere else.
+The preferred way to read a page behind a login is to capture a session once with `session_login` (the human signs in; no credentials pass through the model) and then fetch with `web_fetch({url, session})` or browse with `session_attach`. No secrets file is needed for that path.
 
-If the project you're working in keeps its own `.env`, `session_login` reads that first. The project file wins when both define a key, and only the keys you name in `credKeys` are ever read. If the file isn't at the project root, point the `envFile` parameter at it. The headless `credKeys` path keeps a 30-second default timeout. There's nobody to wait for.
+`secrets.env` is optional. It exists only for unattended form-fill (`session_login` with `credKeys`), where the server looks up credential values by key name. If the file is absent, `loadSecrets()` returns `undefined` and the `credKeys` lookup falls through to `process.env` (`src/secrets.ts:270`, `src/secrets.ts:314`). The file lives outside the repo at `~/.config/e2e-proof-mcp/secrets.env`, mode 600 and gitignored. See `.env.example` for the format, and set `E2E_PROOF_MCP_SECRETS` if you want it somewhere else.
+
+If the project you're working in keeps its own `.env`, `session_login` reads that first for `credKeys` lookups. The project file wins when both define a key, and only the keys you name in `credKeys` are ever read. If the file is not at the project root, point the `envFile` parameter at it. The headless `credKeys` path keeps a 30-second default timeout.
 
 [&#8593; Back to contents](#contents)
 
