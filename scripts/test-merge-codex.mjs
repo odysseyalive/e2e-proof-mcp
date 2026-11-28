@@ -77,3 +77,54 @@ for (const [label, raw] of [
   assert.equal(fs.readFileSync(s.file, 'utf8'), raw);
   assert.deepEqual(s.backups(), []);
 });
+
+// ── Stage 7 cut-over: the pre-rename playwright-mcp entry becomes e2e-proof-mcp ──
+
+test('cut-over: a playwright-mcp entry is renamed, its options carry over, a re-run changes nothing', (t) => {
+  const raw = `model = "m"\n[mcp_servers.playwright-mcp]\ncommand = "node"\nargs = ["/old/dist/index.js"]\ntool_timeout_sec = 900\ndefault_tools_approval_mode = "approve"\n[mcp_servers.playwright-mcp.env]\nTOKEN = "secret-value"\n[mcp_servers.other]\ncommand = "x"\n`;
+  const s = setup(t, raw);
+  const preview = s.run('--print');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /playwright-mcp/);
+  assert.doesNotMatch(preview.stdout, /secret-value/);
+  assert.equal(fs.readFileSync(s.file, 'utf8'), raw, 'preview never writes');
+  const result = s.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /changed .*config\.toml \(backup: .*\.bak\)/);
+  const cfg = s.read();
+  assert.equal(cfg.mcp_servers['playwright-mcp'], undefined, 'the old entry is gone');
+  assert.deepEqual(cfg.mcp_servers['e2e-proof-mcp'], {
+    command: process.execPath, args: ['/opt/playwright/dist/index.js'], tool_timeout_sec: 900,
+    default_tools_approval_mode: 'approve', env: { TOKEN: 'secret-value' },
+  });
+  assert.deepEqual(cfg.mcp_servers.other, { command: 'x' });
+  assert.equal(s.backups().length, 1);
+  assert.equal(fs.readFileSync(path.join(s.home, s.backups()[0]), 'utf8'), raw);
+  const after = fs.readFileSync(s.file, 'utf8');
+  assert.equal(s.run('--print').stdout, '');
+  assert.equal(s.run().status, 0);
+  assert.equal(fs.readFileSync(s.file, 'utf8'), after, 'idempotent');
+  assert.equal(s.backups().length, 1);
+});
+
+test('cut-over: an up-to-date new entry beside a leftover old one still removes the old one', (t) => {
+  // The trap: the new entry alone needs no change, so an early "no change" exit
+  // would leave the old server registered beside it.
+  const raw = `[mcp_servers.e2e-proof-mcp]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ["/opt/playwright/dist/index.js"]\ntool_timeout_sec = 1860\n[mcp_servers.playwright-mcp]\ncommand = "node"\nargs = ["/old/dist/index.js"]\n`;
+  const s = setup(t, raw);
+  assert.notEqual(s.run('--print').stdout, '', 'the leftover is a change');
+  assert.equal(s.run().status, 0);
+  assert.deepEqual(Object.keys(s.read().mcp_servers), ['e2e-proof-mcp']);
+  assert.equal(s.run('--print').stdout, '');
+});
+
+test('cut-over: an HTTP playwright-mcp entry is not ours and is left alone, with a note', (t) => {
+  const raw = `[mcp_servers.playwright-mcp]\nurl = "https://example.com/mcp"\n`;
+  const s = setup(t, raw);
+  const result = s.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /playwright-mcp uses HTTP; left alone/);
+  const cfg = s.read();
+  assert.deepEqual(cfg.mcp_servers['playwright-mcp'], { url: 'https://example.com/mcp' });
+  assert.deepEqual(cfg.mcp_servers['e2e-proof-mcp'].args, ['/opt/playwright/dist/index.js']);
+});

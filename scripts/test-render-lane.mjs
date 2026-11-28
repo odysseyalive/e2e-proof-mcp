@@ -37,7 +37,7 @@ await Promise.all([...Array(Number(n)).keys()].map(async (i) => {
   mark(turn.unslotted ? 'unslotted' : 'enter', i);
   // "until:<file>" holds until the test creates the file, not for a time a loaded machine may outrun.
   // A 60 s ceiling, so a failed test never leaves one behind.
-  if (ms.startsWith('until:')) await new Promise((r) => { const t = setInterval(() => fs.existsSync(ms.slice(6)) && (clearInterval(t), r()), 20); setTimeout(r, 60_000).unref(); });
+  if (ms.startsWith('until:')) await new Promise((r) => { const done = () => (clearInterval(t), clearTimeout(u), r()); const t = setInterval(() => fs.existsSync(ms.slice(6)) && done(), 20); const u = setTimeout(done, 60_000); });
   else await new Promise((r) => setTimeout(r, Number(ms)));
   mark('exit', i);
   turn.release();
@@ -52,6 +52,18 @@ function gate(dir) {
 }
 
 let laneN = 0;
+/**
+ * Set env vars for one test and put them back after it. A test that left one set
+ * leaked it into every later lane(), which copies process.env: the 200 ms max
+ * wait from the "wait past the bound" test made the status test's waiters give
+ * up and leave the queue before --status could read them.
+ */
+function withEnv(t, vars) {
+  const before = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  t.after(() => { for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+}
+
 function lane(extra = {}) {
   const dir = path.join(work, `lane-${++laneN}`);
   fs.mkdirSync(dir, { recursive: true });
@@ -171,12 +183,12 @@ test('a dead render holder is freed by the next waiter', { skip: !POSIX && 'POSI
   assert.ok(Date.now() - t0 < 5_000);
 });
 
-test('a wait past the bound goes ahead without a slot and says so', async () => {
+test('a wait past the bound goes ahead without a slot and says so', async (t) => {
   const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200' });
   const [held, release] = gate(l.dir);
   const holder = server('h', held, l, { session: 'session-hold' });
   await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
-  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200', E2E_PROOF_MCP_RENDER_POLL_MS: '20' });
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200', E2E_PROOF_MCP_RENDER_POLL_MS: '20' });
   const { takeRender, renderNote } = await import('../dist/render-lane.js');
   const turn = await takeRender('browser_snapshot');
   turn.release();
@@ -200,9 +212,9 @@ test('round-robin order is pure: served-longest-ago session first, FIFO within o
   assert.deepEqual(order, ['4', '3', '1', '5', '2']);
 });
 
-test('uncontended overhead: taking and releasing a render slot costs a few ms', async () => {
+test('uncontended overhead: taking and releasing a render slot costs a few ms', async (t) => {
   const l = lane();
-  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '2' });
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '2' });
   const { takeRender } = await import('../dist/render-lane.js');
   (await takeRender('warm-up')).release();
   const N = 200;
@@ -215,6 +227,10 @@ test('uncontended overhead: taking and releasing a render slot costs a few ms', 
 
 test('the status shows render holders and waiters by session', async () => {
   const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1' });
+  // The sync point below (both tickets on disk) holds only while the waiters keep
+  // waiting: the holder does not release before the read, and nothing may shorten
+  // their 10-minute default bound.
+  assert.equal(l.env.E2E_PROOF_MCP_RENDER_MAX_WAIT_MS, undefined, 'no earlier test leaked a short max wait into this lane');
   const [held, release] = gate(l.dir);
   const holder = server('h', held, l, { session: 'session-hold' });
   await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
@@ -233,10 +249,10 @@ test('the status shows render holders and waiters by session', async () => {
   await Promise.all([holder.done, w.done]);
 });
 
-test('a lane that cannot be written never fails the page check', async () => {
+test('a lane that cannot be written never fails the page check', async (t) => {
   const blocked = path.join(work, 'not-a-dir');
   fs.writeFileSync(blocked, 'a file where the slot directory should be');
-  Object.assign(process.env, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: blocked });
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: blocked });
   const { takeRender, renderNote } = await import('../dist/render-lane.js');
   const turn = await takeRender('browser_navigate');
   turn.release();

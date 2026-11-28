@@ -1,0 +1,41 @@
+// T1 guard — the server's instructions stay inside Claude Code's 4096-character
+// cut, with room for the next one-off tool. The generated `Tools (N):` line is the
+// only part that grows with the registry; toolCountLine (src/index.ts) folds
+// every single-tool prefix into one "other (n)" count, so a new one-off tool must
+// not lengthen the instructions past the cap. scripts/smoke.mjs checks the cap on
+// the live text; this checks the headroom.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CAP = 4096;
+
+test('instructions fit the cap now, and still fit with one more single-tool prefix', async () => {
+  const { toolCountLine } = await import(pathToFileURL(path.join(REPO, 'dist', 'index.js')).href);
+  const client = new Client({ name: 'cap-test', version: '1' });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(REPO, 'dist', 'index.js')], stderr: 'ignore' }));
+  try {
+    const text = client.getInstructions() ?? '';
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    const line = toolCountLine(names);
+    assert.ok(text.includes(line), 'the live instructions carry the generated count line');
+    assert.match(line, new RegExp(`^Tools \\(${names.length}\\): `), 'the count is exact');
+    assert.ok(names.includes('project_convert'), 'measured with project_convert registered');
+    assert.ok(text.length <= CAP, `instructions are ${text.length} chars`);
+    const grown = text.replace(line, toolCountLine([...names, 'zzzz_next_tool']));
+    assert.ok(grown.length <= CAP, `one more single-tool prefix: ${grown.length} chars`);
+    assert.match(toolCountLine([...names, 'zzzz_next_tool']), new RegExp(`^Tools \\(${names.length + 1}\\): `));
+  } finally {
+    await client.close();
+  }
+});
+
+test('toolCountLine: multi-tool prefixes by count, single ones folded, N exact', async () => {
+  const { toolCountLine } = await import(pathToFileURL(path.join(REPO, 'dist', 'index.js')).href);
+  assert.equal(toolCountLine(['a_x', 'a_y', 'b_z', 'c_w']), 'Tools (4): a_* (2), other (2)');
+  assert.equal(toolCountLine(['a_x', 'a_y']), 'Tools (2): a_* (2)');
+});

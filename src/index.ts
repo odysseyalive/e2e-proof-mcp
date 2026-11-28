@@ -188,18 +188,23 @@ function buildInstructions(
     // Counts, not names: Claude Code truncates instructions at 4096 chars and
     // already lists every tool name itself, so a full list here only pushed
     // real guidance past the cut (scripts/smoke.mjs enforces the budget).
-    `Tools (${names.size}): ` +
-      Object.entries(
-        [...names].reduce<Record<string, string[]>>((acc, n) => {
-          (acc[`${n.split('_')[0]}_*`] ??= []).push(n);
-          return acc;
-        }, {}),
-      )
-        .sort(([x], [y]) => x.localeCompare(y))
-        .map(([k, members]) => (members.length > 1 ? `${k} (${members.length})` : members[0]))
-        .join(', '),
+    // Single-tool prefixes are folded into one "other (n)" count, so a new
+    // one-off tool costs nothing here (scripts/test-instructions-cap.mjs).
+    toolCountLine(names),
   );
   return lines.join('\n');
+}
+
+/** `Tools (N): browser_* (26), …, other (3)`: exact N, multi-tool prefixes by count, the rest folded. */
+export function toolCountLine(names: Iterable<string>): string {
+  const all = [...names];
+  const groups = all.reduce<Record<string, number>>((acc, n) => {
+    acc[`${n.split('_')[0]}_*`] = (acc[`${n.split('_')[0]}_*`] ?? 0) + 1;
+    return acc;
+  }, {});
+  const multi = Object.entries(groups).filter(([, c]) => c > 1).sort(([x], [y]) => x.localeCompare(y));
+  const single = Object.values(groups).filter((c) => c === 1).length;
+  return `Tools (${all.length}): ` + [...multi.map(([k, c]) => `${k} (${c})`), ...(single ? [`other (${single})`] : [])].join(', ');
 }
 
 /**
@@ -274,6 +279,10 @@ const ALWAYS_DENIED = new Set([
   // Local stdio only; proofRunHandler also refuses any ctx.trust but 'stdio', so
   // this entry is defence in depth. scripts/test-remote.mjs anchors it on both tiers.
   'proof_run',
+  // project_convert rewrites files in the user's project (src/tools/project-convert.ts):
+  // a host-fs write with no human gate on an HTTP surface. Its handler also refuses any
+  // ctx.trust but 'stdio'; scripts/test-remote.mjs anchors it on both tiers.
+  'project_convert',
 ]);
 const CLOUD_DENIED = new Set([
   'session_login',
@@ -494,6 +503,11 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
   term_stop:
     'stopHandler (src/tools/term.ts) returns a fixed stopped/not-running/identity-check sentence about ' +
     'the caller\'s own session id; paths go to the server log, never the result. Nothing is read from the pane.',
+  project_convert:
+    'projectConvertHandler (src/tools/project-convert.ts) returns a SERVER-authored table: project-relative ' +
+    'paths with control characters replaced, line numbers, fixed place labels (permissions.deny, hooks ' +
+    'matcher, key, value), and old/new names cut to a fixed mcp__ name pattern, plus its own sentences. It reads only the project\'s own config files, never a page, and ' +
+    'quotes no line of them.',
   proof_run:
     'proofRunHandler returns renderResult(s, \'mcp\') (src/proof.ts), a SERVER-authored envelope: the run ' +
     'status and summary, the run-report and proof-record paths this server chose, its own failed-step ' +

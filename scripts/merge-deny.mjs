@@ -9,7 +9,10 @@
 // blocks the claude-in-chrome extension's tools. Native WebSearch is NOT denied:
 // web search/discovery runs on Claude's server-side WebSearch, verified with
 // web_fetch by the web-search skill (DEC-2026-06-08-native-websearch-webfetch-doublecheck).
-import { readFileSync, writeFileSync } from 'node:fs';
+//
+// A missing settings.json reads as {} and is created by --write; an existing
+// one is backed up first (config-io.mjs).
+import { readTracked, writeWithBackup } from './config-io.mjs';
 
 const DENY = ['WebFetch', 'mcp__claude-in-chrome'];
 // WebSearch was denied in earlier versions; the architecture now uses native
@@ -24,8 +27,10 @@ if (!file) {
 }
 
 let settings;
+let tracked;
 try {
-  const raw = readFileSync(file, 'utf8').trim();
+  tracked = readTracked(file);
+  const raw = (tracked.raw ?? '').trim();
   settings = raw ? JSON.parse(raw) : {};
 } catch (err) {
   console.error(`cannot parse ${file}: ${err.message}`);
@@ -49,7 +54,14 @@ if (mode === '--print') {
 
 if (mode === '--write') {
   perms.deny = [...existing.filter((d) => !toRemove.includes(d)), ...toAdd];
-  writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
+  if (toAdd.length === 0 && toRemove.length === 0) process.exit(0);
+  try {
+    const backup = writeWithBackup(tracked, JSON.stringify(settings, null, 2) + '\n');
+    console.log(backup ? `changed ${tracked.real} (backup: ${backup})` : `created ${tracked.real}`);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
   process.exit(0);
 }
 

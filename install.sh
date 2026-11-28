@@ -5,9 +5,14 @@
 # Builds the server, downloads headless Chromium, registers the server at USER
 # scope with Claude Code (so every project gets it), with Codex and with Crush
 # when they are installed, routes Claude's page
-# fetching and browser work to it, and appends a steering note to
-# ~/.claude/CLAUDE.md (once — guarded by a marker). Idempotent + non-interactive:
-# safe to re-run, never prompts.
+# fetching and browser work to it, and puts a steering note in
+# ~/.claude/CLAUDE.md. Idempotent + non-interactive: safe to re-run, never prompts.
+#
+# Every Claude Code account in your home is covered: ~/.claude and each
+# ~/.claude-* directory with its own .claude.json (scripts/merge-claude.mjs). An
+# account still set up for playwright-mcp, this server's old name, is moved over:
+# its registrations, its mcp__playwright-mcp permission rules and hook matchers,
+# and its steering block. Every file is backed up beside itself before it changes.
 #
 # The routing is two entries in ~/.claude/settings.json permissions.deny:
 # WebFetch and mcp__claude-in-chrome. They take the built-in fetcher and the
@@ -34,6 +39,9 @@
 #                older one (or set E2E_PROOF_MCP_FORCE=1, since the one-liner
 #                cannot easily take flags)
 #   --yes        accepted but no longer needed (back-compat no-op; nothing prompts)
+#   --dry-run    print what would change in your Claude Code, Codex and Crush
+#                config files, and write nothing: no build, no download, no
+#                registration. Needs a clone and Node >=22.13 on PATH.
 #
 # No flag switches off any part of the install; the routing and the steering
 # directive are always applied. Anything else on the line — including the retired --no-deny and
@@ -44,12 +52,14 @@ set -euo pipefail
 
 REPO_SLUG=odysseyalive/e2e-proof-mcp
 FORCE=no
+DRY_RUN=no
 # E2E_PROOF_MCP_FORCE wins when set; playwright-mcp's PLAYWRIGHT_MCP_FORCE is still honoured.
 case "${E2E_PROOF_MCP_FORCE-${PLAYWRIGHT_MCP_FORCE:-}}" in ''|0|no|false) ;; *) FORCE=yes ;; esac
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=yes ;;
     --yes) ;;  # back-compat no-op: the installer no longer prompts
+    --dry-run) DRY_RUN=yes ;;
     *) echo "ignoring unknown flag: $arg" >&2 ;;
   esac
 done
@@ -113,6 +123,9 @@ else
   INSTALL_DIR="${INSTALL_DIR%/}"
   STAGE="$INSTALL_DIR.new"
   OLD="$INSTALL_DIR.old"
+fi
+if [ "$DRY_RUN" = yes ] && [ "$MODE" != clone ]; then
+  die "--dry-run needs a clone: run ./install.sh --dry-run inside a checkout of $REPO_SLUG. Nothing was changed."
 fi
 
 # ── 1. Node ≥ 22.13 ───────────────────────────────────────────────────────────
@@ -239,6 +252,7 @@ if ! system_node_ok; then
   if command -v node >/dev/null 2>&1; then warn "System Node $(node -v) is older than 22.13.0; using a private one instead."
   else warn "No Node.js on PATH; using a private one."; fi
   if ! { [ -x "$PRIVATE_NODE_DIR/bin/node" ] && node_ok "$("$PRIVATE_NODE_DIR/bin/node" -p 'process.versions.node' 2>/dev/null)"; }; then
+    [ "$DRY_RUN" = no ] || die "--dry-run downloads nothing: put Node >=22.13.0 on PATH and re-run. Nothing was changed."
     fetch_node
   fi
   # A host below the 2.28 line got the glibc-217 build above, so reaching this is
@@ -252,8 +266,31 @@ if ! system_node_ok; then
 fi
 NODE_VER="$(node -p 'process.versions.node')"
 node_ok "$NODE_VER" || die "Node >=22.13.0 required; found $(node -v)."
-command -v claude >/dev/null 2>&1 || warn "Claude Code CLI 'claude' not found on PATH — the registration step will be skipped."
 say "Node $(node -v) OK"
+
+# ── 1c. Dry run: show every config change, write nothing ──────────────────────
+# Each merge script's --print is the change it would make (empty = none). Nothing
+# below this block runs: no npm, no browser download, no registration.
+dry_preview() { # what, script, args… (the script gets --print appended)
+  local what="$1" script="$2" out rc=0
+  shift 2
+  out="$("$NODE_CMD" "$HERE/scripts/$script" "$@" --print)" || rc=$?
+  if [ "$rc" -ne 0 ]; then warn "$what: would be left unchanged (see the message above)."
+  elif [ -z "$out" ]; then say "$what: no change."
+  else say "$what: would change:"; printf '%s\n' "$out"; fi
+}
+if [ "$DRY_RUN" = yes ]; then
+  say "Dry run: nothing is built, downloaded or written. The install would register $HERE/dist/index.js."
+  dry_preview "Claude Code accounts" merge-claude.mjs "$NODE_CMD" "$HERE/dist/index.js"
+  dry_preview "Skills (Claude Code accounts and ~/.agents/skills)" install-skills.mjs "$HERE/skills"
+  if command -v codex >/dev/null 2>&1; then dry_preview "Codex" merge-codex.mjs "$NODE_CMD" "$HERE/dist/index.js"
+  else say "Codex: 'codex' is not on PATH, so the install would not touch its config."; fi
+  if command -v crush >/dev/null 2>&1; then dry_preview "Crush" merge-crush.mjs "$NODE_CMD" "$HERE/dist/index.js"
+  else say "Crush: 'crush' is not on PATH, so the install would not touch its config."; fi
+  dry_preview "Routing in $HOME/.claude/settings.json" merge-deny.mjs "$HOME/.claude/settings.json"
+  say "Dry run done. Run ./install.sh without --dry-run to apply."
+  exit 0
+fi
 
 # ── 1b. One-line install: fetch the source into a staging directory ───────────
 # Everything from here to the swap in step 3b happens in $STAGE. The live install
@@ -401,15 +438,21 @@ if [ "$MODE" = bootstrap ]; then
 fi
 
 # ── 4. Register at user scope (idempotent) ────────────────────────────────────
-if command -v claude >/dev/null 2>&1; then
-  say "Registering e2e-proof-mcp at user scope with Claude Code…"
-  claude mcp remove --scope user e2e-proof-mcp >/dev/null 2>&1 || true
-  claude mcp add --scope user e2e-proof-mcp -- "$NODE_CMD" "$HERE/dist/index.js"
-  say "Registered with Claude Code. Check with: claude mcp list"
+# merge-claude.mjs edits each account's files directly: `claude mcp add` reaches
+# one account and no per-project entry. It also mirrors permission rules and
+# hook matchers and places the steering note (see its header). It prints each
+# file it changed with its backup, and checks no playwright-mcp entry remains.
+say "Registering e2e-proof-mcp with every Claude Code account in $HOME…"
+if "$NODE_CMD" "$HERE/scripts/merge-claude.mjs" "$NODE_CMD" "$HERE/dist/index.js" --write; then
+  say "Claude Code accounts done. Check with: claude mcp list"
 else
-  warn "Skipped Claude Code registration. Run manually once 'claude' is installed:"
-  echo "    claude mcp add --scope user e2e-proof-mcp -- \"$NODE_CMD\" \"$HERE/dist/index.js\""
+  warn "Some Claude Code account was left unchanged (see the message above); the rest were done."
 fi
+# The skills this package ships (skills/, e.g. project-convert) go to every
+# account's skills folder and to ~/.agents/skills for Codex.
+say "Installing the packaged skills for Claude Code and Codex…"
+"$NODE_CMD" "$HERE/scripts/install-skills.mjs" "$HERE/skills" --write ||
+  warn "Some skill files were left unchanged (see the message above)."
 
 if command -v codex >/dev/null 2>&1; then
   say "Registering e2e-proof-mcp with Codex…"
@@ -462,8 +505,6 @@ fi
 # every other setting is left as it is. A re-run finds both and changes nothing.
 SETTINGS="$HOME/.claude/settings.json"
 say "Routing page fetches and browser work to e2e-proof-mcp in $SETTINGS"
-mkdir -p "$HOME/.claude"
-[ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
 PREVIEW="$(node "$HERE/scripts/merge-deny.mjs" "$SETTINGS" --print)" || die "could not read $SETTINGS"
 if [ -z "$PREVIEW" ]; then
   say "Routing already in place — nothing to change."
@@ -477,35 +518,8 @@ else
   say "Chrome extension. No e2e-proof-mcp tool is blocked; WebSearch stays on."
 fi
 
-# ── 6. Steering directive ─────────────────────────────────────────────────────
-# Always applied, with no opt-out: it is what points Claude at the tools this
-# script just installed. Idempotence comes from the marker, not from a flag —
-# a re-run finds STEER_MARK and appends nothing.
-USER_CLAUDE_MD="$HOME/.claude/CLAUDE.md"
-STEER_MARK="e2e-proof-mcp steering"
-steer() {
-  if [ -f "$USER_CLAUDE_MD" ] && grep -q "$STEER_MARK" "$USER_CLAUDE_MD" 2>/dev/null; then
-    say "Steering directive already present in $USER_CLAUDE_MD"
-  else
-    mkdir -p "$HOME/.claude"
-    say "Adding the e2e-proof-mcp steering directive to $USER_CLAUDE_MD"
-    cat >> "$USER_CLAUDE_MD" <<'EOF'
-
-<!-- e2e-proof-mcp steering -->
-Use e2e-proof-mcp for browser work: reviewing and debugging local dev servers
-(localhost/127.0.0.1) and live sites, screenshots, and fetching/rendering pages.
-For web SEARCH, use the native WebSearch tool for discovery, then verify and cite
-the top results with e2e-proof-mcp's web_fetch — or just run the /web-search
-skill, which does that discover→verify pass for you. Use web_fetch instead of the
-built-in WebFetch, and e2e-proof-mcp's browser_* tools instead of the
-claude-in-chrome extension. Do NOT scrape search engines. Clean up temporary
-screenshots and files at the end of every debug session.
-EOF
-    say "Added steering directive."
-  fi
-}
-steer
-
 say "Done. e2e-proof-mcp $(read_version "$HERE/package.json") is installed at $HERE."
 say "Restart Claude Code, then run /mcp in any project to see mcp__e2e-proof-mcp__* tools."
 say "Restart Codex to load the same tools; /mcp shows the connection."
+say "Quit every Claude Code session before running this: a running session rewrites"
+say ".claude.json and can undo the change. Re-run to verify: a clean re-run changes nothing."

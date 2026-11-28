@@ -70,6 +70,7 @@ import {
 } from './tools/movie.js';
 import { termStartTool, termStopTool, termKeysTool, termShotTool, termSettleTool } from './tools/term.js';
 import { proofRunTool } from './proof.js';
+import { projectConvertTool } from './tools/project-convert.js';
 
 const registry: CustomTool[] = [
   webFetch,
@@ -95,6 +96,7 @@ const registry: CustomTool[] = [
   termSettleTool,
   termStopTool,
   proofRunTool,
+  projectConvertTool,
 ];
 
 export const customTools: Tool[] = registry.map((t) => t.definition);
