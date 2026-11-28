@@ -25,6 +25,7 @@ MCP (Model Context Protocol) lets an AI assistant call tools provided by an exte
 - [Sharing the browser between agents](#sharing-the-browser-between-agents)
 - [How it works](#how-it-works)
   - [When browsers close](#when-browsers-close)
+  - [Profile cleanup at start-up](#profile-cleanup-at-start-up)
   - [Running e2e suites on a shared machine](#running-e2e-suites-on-a-shared-machine)
   - [Local files and local servers](#local-files-and-local-servers)
 - [Install in depth](#install-in-depth)
@@ -287,6 +288,19 @@ Every MCP server is a long-lived process, one per Claude Code or Codex session, 
 To see them without a client, run `node dist/index.js --browsers` from the install folder (add `--json` for the raw rows). It lists each browser with its server, client, kind, pid, age, idle time, memory and profile, and marks any whose server is gone. Read-only. Chromes left by an older e2e-proof-mcp show up too, marked with the process that still holds them. Bot-wall windows waiting for you to solve them are listed again at the end, by host.
 
 This works on Linux, macOS and Windows. Linux reads `/proc`; macOS takes one `ps` listing per check and kills by process group; Windows takes one PowerShell process query per check and kills with `taskkill /T`, and since Windows never reparents an orphan, an orphan there is one whose parent pid is gone or now belongs to a newer process. Only the Linux side has been run on a real machine. The macOS and Windows parsers are tested against hand-written samples in the documented `ps` and CIM formats, not output captured on those systems.
+
+[&#8593; Back to contents](#contents)
+
+### Profile cleanup at start-up
+
+Every workspace leaves a `browser_*` profile (`mcp-chrome-<hash>` or `mcp-chromium-<hash>`, under the Playwright registry directory, `~/.cache/ms-playwright` on Linux) and `web_fetch` leaves its own pool profiles under the cache root. Without cleanup these grow without bound. At each server start, before any browser is launched, the server runs one cleanup pass:
+
+- **`browser_*` profiles are deleted** when they have gone unused for `E2E_PROOF_MCP_PROFILE_STALE_DAYS` days (default 14) and no running Chrome holds them. Only this install's own channel is cleaned: on a Google Chrome host, `mcp-chrome-<hash>` profiles are deleted and `mcp-chromium-<hash>` is left alone; on a bundled-Chromium host the reverse. Each profile is renamed to a tombstone before it is removed, so a concurrent launch finds no half-deleted directory. A login made by clicking through with `browser_*` (rather than `session_login`) lives in one of these profiles and will be lost once it goes stale.
+- **`web_fetch` profiles are pruned, not deleted.** Their HTTP caches, code caches, service workers, browsing history and GPU/shader caches are cleared; cookies and local storage are kept. This also happens after every idle close of `web_fetch`'s browser, not only at start-up. `web_fetch` profiles also get a 64 MiB disk-cache cap (`--disk-cache-size`) so Chrome evicts past it between prunes.
+
+A profile is never eligible when a live Chrome holds it (checked by `SingletonLock` on Unix, the lockfile on Windows), when its last-use time cannot be read, or when it belongs to another user. Setting `E2E_PROOF_MCP_PROFILE_STALE_DAYS` to 0 or to a non-numeric value does not disable the cleanup; it falls back to the 14-day default.
+
+The cleanup never touches sessions saved for reuse (`session_login`, `session_solve_challenge`, `wall-<host>`), read-profiles, login-profiles, or a `E2E_PROOF_MCP_PROFILE_DIR` pin.
 
 [&#8593; Back to contents](#contents)
 
