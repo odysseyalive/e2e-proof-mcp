@@ -293,32 +293,64 @@ test('merge-deny: a missing settings.json is created, a change is backed up, no 
 
 test('install-skills: the packaged skill lands in every account and ~/.agents/skills; re-run is a no-op; a changed copy is backed up; a symlinked one is left alone', (t) => {
   const home = legacyHome(t);
-  const shipped = read(path.join(SKILLS_DIR, 'project-convert', 'SKILL.md'));
+  const shipped = read(path.join(SKILLS_DIR, 'playwright-mcp-migrate', 'SKILL.md'));
   assert.equal(run(home, '--print', SKILLS, [SKILLS_DIR]).status, 0);
   assert.equal(fs.existsSync(path.join(home, '.claude/skills')), false, 'preview writes nothing');
   const r = run(home, '--write', SKILLS, [SKILLS_DIR]);
   assert.equal(r.status, 0, r.stderr);
   for (const base of ['.claude', '.claude-alpha', '.claude-beta', '.agents'])
-    assert.equal(read(path.join(home, base, 'skills/project-convert/SKILL.md')), shipped, base);
+    assert.equal(read(path.join(home, base, 'skills/playwright-mcp-migrate/SKILL.md')), shipped, base);
   assert.equal(fs.existsSync(path.join(home, '.claude-nojson/skills')), false, 'not an account');
   const before = treeHash(home);
   assert.equal(run(home, '--print', SKILLS, [SKILLS_DIR]).stdout, '');
   assert.equal(run(home, '--write', SKILLS, [SKILLS_DIR]).status, 0);
   assert.equal(treeHash(home), before);
-  const mine = path.join(home, '.claude-alpha/skills/project-convert/SKILL.md');
+  const mine = path.join(home, '.claude-alpha/skills/playwright-mcp-migrate/SKILL.md');
   fs.writeFileSync(mine, 'my edit\n');
-  fs.writeFileSync(path.join(home, '.claude-alpha/skills/project-convert/notes.md'), 'mine\n');
-  assert.match(run(home, '--write', SKILLS, [SKILLS_DIR]).stdout, /changed .*project-convert\/SKILL\.md \(backup: /);
+  fs.writeFileSync(path.join(home, '.claude-alpha/skills/playwright-mcp-migrate/notes.md'), 'mine\n');
+  assert.match(run(home, '--write', SKILLS, [SKILLS_DIR]).stdout, /changed .*playwright-mcp-migrate\/SKILL\.md \(backup: /);
   assert.equal(read(mine), shipped);
-  assert.equal(read(path.join(home, '.claude-alpha/skills/project-convert/notes.md')), 'mine\n', 'files the package does not ship are left alone');
+  assert.equal(read(path.join(home, '.claude-alpha/skills/playwright-mcp-migrate/notes.md')), 'mine\n', 'files the package does not ship are left alone');
   const dev = path.join(home, 'dev-copy');
   fs.mkdirSync(dev);
   fs.writeFileSync(path.join(dev, 'SKILL.md'), 'dev\n');
-  fs.rmSync(path.join(home, '.claude-beta/skills/project-convert'), { recursive: true });
-  fs.symlinkSync(dev, path.join(home, '.claude-beta/skills/project-convert'));
+  fs.rmSync(path.join(home, '.claude-beta/skills/playwright-mcp-migrate'), { recursive: true });
+  fs.symlinkSync(dev, path.join(home, '.claude-beta/skills/playwright-mcp-migrate'));
   const l = run(home, '--write', SKILLS, [SKILLS_DIR]);
-  assert.match(l.stderr, /left alone: .*\.claude-beta\/skills\/project-convert is a symlink/);
+  assert.match(l.stderr, /left alone: .*\.claude-beta\/skills\/playwright-mcp-migrate is a symlink/);
   assert.equal(read(path.join(dev, 'SKILL.md')), 'dev\n', 'never written through a link');
+});
+
+test('install-skills: the retired project-convert copy is removed (whole when it is only ours), never through a link, never one naming another skill', (t) => {
+  const home = legacyHome(t);
+  const old = (base) => path.join(home, base, 'skills', 'project-convert');
+  const put = (file, body) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, body); };
+  const oldSkill = '---\nname: project-convert\ndescription: old\n---\n\n# old\n';
+  put(path.join(old('.claude'), 'SKILL.md'), oldSkill);
+  put(path.join(old('.claude-alpha'), 'SKILL.md'), oldSkill);
+  put(path.join(old('.claude-alpha'), 'notes.md'), 'mine\n');
+  put(path.join(old('.agents'), 'SKILL.md'), '---\nname: something-else\n---\n');
+  const dev = path.join(home, 'dev-old');
+  put(path.join(dev, 'SKILL.md'), oldSkill);
+  fs.mkdirSync(path.join(home, '.claude-beta', 'skills'), { recursive: true });
+  fs.symlinkSync(dev, old('.claude-beta'));
+  const before = treeHash(home);
+  const p = run(home, '--print', SKILLS, [SKILLS_DIR]);
+  assert.match(p.stdout, /\.claude\/skills\/project-convert\n  remove \(the project-convert skill is now playwright-mcp-migrate\)/);
+  assert.equal(treeHash(home), before, 'preview writes nothing');
+  const r = run(home, '--write', SKILLS, [SKILLS_DIR]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.existsSync(old('.claude')), false, 'only our SKILL.md: the folder goes');
+  assert.equal(fs.existsSync(path.join(old('.claude-alpha'), 'SKILL.md')), false, 'the old skill no longer loads');
+  assert.equal(read(path.join(old('.claude-alpha'), 'notes.md')), 'mine\n', 'files of yours are kept');
+  assert.match(read(path.join(old('.agents'), 'SKILL.md')), /something-else/, 'a SKILL.md naming another skill is left alone');
+  assert.match(r.stderr, /left alone: .*\.agents\/skills\/project-convert\/SKILL\.md does not name the retired project-convert skill/);
+  assert.match(r.stderr, /left alone: .*\.claude-beta\/skills\/project-convert is a symlink/);
+  assert.equal(read(path.join(dev, 'SKILL.md')), oldSkill, 'never removed through a link');
+  for (const base of ['.claude', '.claude-alpha', '.agents']) assert.ok(fs.existsSync(path.join(home, base, 'skills/playwright-mcp-migrate/SKILL.md')), base);
+  const again = treeHash(home);
+  assert.equal(run(home, '--write', SKILLS, [SKILLS_DIR]).status, 0);
+  assert.equal(treeHash(home), again, 'a second run removes nothing more');
 });
 
 // ── fail-closed order: an old deny goes only once nothing can start the old server ──

@@ -448,7 +448,7 @@ if "$NODE_CMD" "$HERE/scripts/merge-claude.mjs" "$NODE_CMD" "$HERE/dist/index.js
 else
   warn "Some Claude Code account was left unchanged (see the message above); the rest were done."
 fi
-# The skills this package ships (skills/, e.g. project-convert) go to every
+# The skills this package ships (skills/, e.g. playwright-mcp-migrate) go to every
 # account's skills folder and to ~/.agents/skills for Codex.
 say "Installing the packaged skills for Claude Code and Codex…"
 "$NODE_CMD" "$HERE/scripts/install-skills.mjs" "$HERE/skills" --write ||

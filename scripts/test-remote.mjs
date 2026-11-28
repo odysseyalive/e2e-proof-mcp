@@ -279,22 +279,22 @@ test('anchor: proof_run is hidden AND rejected on local and cloud, on tools/list
   }
 });
 
-// project_convert rewrites files in the user's project (src/tools/project-convert.ts):
+// playwright_mcp_migrate rewrites files in the user's project (src/tools/playwright-mcp-migrate.ts):
 // a host-fs write with no human gate, so ALWAYS_DENIED. Its handler ALSO refuses any
 // ctx.trust but 'stdio'; the surface match and the handler's own refusal text tell
 // the filter from the handler, as for proof_run above.
-test('anchor: project_convert is hidden AND rejected on local and cloud, on tools/list and tools/call', async () => {
-  assert.equal((await namesOn(false)).has('project_convert'), true, 'project_convert is registered (stdio lists it)');
+test('anchor: playwright_mcp_migrate is hidden AND rejected on local and cloud, on tools/list and tools/call', async () => {
+  assert.equal((await namesOn(false)).has('playwright_mcp_migrate'), true, 'playwright_mcp_migrate is registered (stdio lists it)');
   for (const [tier, options, surface] of [
     ['local', { trust: 'local' }, /not available on the local surface/],
     ['cloud', { trust: 'cloud' }, /not available on the cloud surface/],
   ]) {
-    assert.equal((await namesOn(options)).has('project_convert'), false, `project_convert hidden from tools/list on ${tier}`);
-    assert.equal((await deniedOn(options)).has('project_convert'), true, `project_convert in the derived ${tier} denied set`);
-    const res = await callOn(options, 'project_convert');
-    assert.equal(res.isError, true, `project_convert rejected by tools/call on ${tier}`);
-    assert.match(textOf(res), surface, `project_convert rejected naming the ${tier} surface`);
-    assert.doesNotMatch(textOf(res), /runs only on the local stdio surface/, `project_convert never reached its handler on ${tier}`);
+    assert.equal((await namesOn(options)).has('playwright_mcp_migrate'), false, `playwright_mcp_migrate hidden from tools/list on ${tier}`);
+    assert.equal((await deniedOn(options)).has('playwright_mcp_migrate'), true, `playwright_mcp_migrate in the derived ${tier} denied set`);
+    const res = await callOn(options, 'playwright_mcp_migrate');
+    assert.equal(res.isError, true, `playwright_mcp_migrate rejected by tools/call on ${tier}`);
+    assert.match(textOf(res), surface, `playwright_mcp_migrate rejected naming the ${tier} surface`);
+    assert.doesNotMatch(textOf(res), /runs only on the local stdio surface/, `playwright_mcp_migrate never reached its handler on ${tier}`);
   }
 });
 

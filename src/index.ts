@@ -279,10 +279,10 @@ const ALWAYS_DENIED = new Set([
   // Local stdio only; proofRunHandler also refuses any ctx.trust but 'stdio', so
   // this entry is defence in depth. scripts/test-remote.mjs anchors it on both tiers.
   'proof_run',
-  // project_convert rewrites files in the user's project (src/tools/project-convert.ts):
+  // playwright_mcp_migrate rewrites files in the user's project (src/tools/playwright-mcp-migrate.ts):
   // a host-fs write with no human gate on an HTTP surface. Its handler also refuses any
   // ctx.trust but 'stdio'; scripts/test-remote.mjs anchors it on both tiers.
-  'project_convert',
+  'playwright_mcp_migrate',
 ]);
 const CLOUD_DENIED = new Set([
   'session_login',
@@ -503,11 +503,12 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
   term_stop:
     'stopHandler (src/tools/term.ts) returns a fixed stopped/not-running/identity-check sentence about ' +
     'the caller\'s own session id; paths go to the server log, never the result. Nothing is read from the pane.',
-  project_convert:
-    'projectConvertHandler (src/tools/project-convert.ts) returns a SERVER-authored table: project-relative ' +
-    'paths with control characters replaced, line numbers, fixed place labels (permissions.deny, hooks ' +
-    'matcher, key, value), and old/new names cut to a fixed mcp__ name pattern, plus its own sentences. It reads only the project\'s own config files, never a page, and ' +
-    'quotes no line of them.',
+  playwright_mcp_migrate:
+    'playwrightMcpMigrateHandler (src/tools/playwright-mcp-migrate.ts) returns a SERVER-authored table: project-relative ' +
+    'paths with control characters replaced, line numbers, fixed place and form labels (permissions.deny, hooks ' +
+    'matcher, key, value, name, path, pattern), and old/new names cut to a fixed mcp__ name pattern or the fixed ' +
+    'playwright-mcp/e2e-proof-mcp pair, plus its own sentences and fixed left-on-purpose reasons with file:line. It reads ' +
+    'only the project\'s own config, agent, skill, workforce and test-suite files, never a page, and quotes no line of them.',
   proof_run:
     'proofRunHandler returns renderResult(s, \'mcp\') (src/proof.ts), a SERVER-authored envelope: the run ' +
     'status and summary, the run-report and proof-record paths this server chose, its own failed-step ' +

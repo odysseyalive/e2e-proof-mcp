@@ -195,7 +195,7 @@ test('install.sh --dry-run previews every config change, runs no tool and change
   assert.deepEqual(fs.readdirSync(ran), [], 'no external tool ran');
   assert.equal(treeHash(home), before, 'HOME is byte-for-byte unchanged');
   for (const want of ['Dry run:', 'mcpServers.playwright-mcp', '+ <!-- e2e-proof-mcp steering -->', '.claude-alpha',
-    'permissions.deny: mcp__e2e-proof-mcp__browser_evaluate', 'Rename mcp_servers.playwright-mcp to e2e-proof-mcp', 'mcp.playwright-mcp (removed)', 'skills/project-convert/SKILL.md', 'Dry run done.'])
+    'permissions.deny: mcp__e2e-proof-mcp__browser_evaluate', 'Rename mcp_servers.playwright-mcp to e2e-proof-mcp', 'mcp.playwright-mcp (removed)', 'skills/playwright-mcp-migrate/SKILL.md', 'Dry run done.'])
     assert.ok(r.stdout.includes(want), `dry run shows: ${want}\n${r.stdout}`);
   assert.deepEqual(fs.readdirSync(checkout).sort(), ['install.sh', 'package.json', 'scripts', 'skills', 'src'], 'nothing built in the checkout');
 });

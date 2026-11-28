@@ -334,7 +334,7 @@ Say "Registering e2e-proof-mcp with every Claude Code account in $env:USERPROFIL
 node (Join-Path $Here "scripts\merge-claude.mjs") node "$entry" --write
 if ($LASTEXITCODE -eq 0) { Say "Claude Code accounts done. Check with: claude mcp list" }
 else { Warn "Some Claude Code account was left unchanged (see the message above); the rest were done." }
-# The skills this package ships (skills\, e.g. project-convert) go to every
+# The skills this package ships (skills\, e.g. playwright-mcp-migrate) go to every
 # account's skills folder and to ~\.agents\skills for Codex. Twin of install.sh.
 Say "Installing the packaged skills for Claude Code and Codex…"
 node (Join-Path $Here "scripts\install-skills.mjs") (Join-Path $Here 'skills') --write

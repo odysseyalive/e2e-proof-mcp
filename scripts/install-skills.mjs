@@ -11,7 +11,8 @@
 // skill folder is left alone. A file that differs is backed up beside itself
 // first (config-io.mjs); a file already equal is not touched. A skill folder or
 // file that is a symlink belongs to the user (a dev checkout, say) and is left
-// alone with a note.
+// alone with a note. A skill the package has renamed (RETIRED) has its old copy
+// removed from every target, so no stale slash command stays beside the new one.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,6 +65,38 @@ for (const skill of fs.readdirSync(source).sort()) {
         console.error(`left alone: ${file}: ${err.message}`);
         failed = true;
       }
+    }
+  }
+}
+
+// Skills renamed since an earlier release: old installed name -> new name. A folder
+// that holds only the SKILL.md shipped under the old name is removed whole; one that
+// also holds other files (yours, or the backup of an edit you made) keeps them and
+// loses only that SKILL.md, so the old skill no longer loads. A symlink is yours and
+// is left alone, and so is a SKILL.md whose frontmatter names another skill.
+const RETIRED = { 'project-convert': 'playwright-mcp-migrate' };
+for (const [old, now] of Object.entries(RETIRED)) {
+  const named = new RegExp(`^---\\r?\\n(?:[^\\n]*\\n)*?name:[ \\t]*${old}[ \\t]*\\r?\\n`);
+  for (const base of targets) {
+    const dir = path.join(base, old);
+    let st;
+    try { st = fs.lstatSync(dir); } catch { continue; }
+    if (st.isSymbolicLink()) { console.error(`left alone: ${dir} is a symlink (yours); the retired ${old} skill was not removed there`); continue; }
+    if (!st.isDirectory()) continue;
+    const skill = path.join(dir, 'SKILL.md');
+    let body = null;
+    try { if (fs.lstatSync(skill).isFile()) body = fs.readFileSync(skill, 'utf8'); } catch { /* none */ }
+    if (body === null) continue;
+    if (!named.test(body)) { console.error(`left alone: ${skill} does not name the retired ${old} skill`); continue; }
+    const whole = fs.readdirSync(dir).every((n) => n === 'SKILL.md');
+    const what = whole ? dir : skill;
+    if (mode === '--print') { console.log(`${what}\n  remove (the ${old} skill is now ${now})`); continue; }
+    try {
+      fs.rmSync(what, { recursive: whole });
+      console.log(`removed ${what} (the ${old} skill is now ${now}${whole ? '' : '; the other files there are kept'})`);
+    } catch (err) {
+      console.error(`left alone: ${what}: ${err.message}`);
+      failed = true;
     }
   }
 }
