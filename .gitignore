@@ -24,5 +24,8 @@ scratch/
 screenshots/
 .cache/
 
+# Working plans/trackers: carry home paths and account names, so never committed
+plan/
+
 # @playwright/mcp run output (navigation snapshot YAMLs, generated at runtime)
 .playwright-mcp/
