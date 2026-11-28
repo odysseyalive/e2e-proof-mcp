@@ -28,7 +28,7 @@ import { createRequire } from 'node:module';
 import { customTools, callCustomTool, isCustomTool, type ToolContext } from './tools.js';
 import { guardOutbound, UNTRUSTED_NOTICE, UNTRUSTED_IMAGE_NOTICE } from './exfil.js';
 import { secretInventory } from './secrets.js';
-import { closeBrowser } from './browser.js';
+import { cleanStaleProfiles, closeBrowser } from './browser.js';
 import { startRemoteServer, type RemoteHandle } from './remote.js';
 import { buildGitHubAuth, type RemoteAuth } from './auth.js';
 import {
@@ -899,6 +899,11 @@ async function main() {
   // client, closed when idle, and killed with it (src/lifetime.ts). Also reaps
   // what dead servers left behind.
   startLifetime({ version: VERSION });
+  // Pooled profiles nobody has used for E2E_PROOF_MCP_PROFILE_STALE_DAYS (Issue i3):
+  // a browser_* profile is deleted, a web_fetch profile has its caches cleared.
+  // Here, before this server has launched any browser, and never on a profile a
+  // live Chrome holds (src/browser.ts cleanStaleProfiles). Never throws.
+  cleanStaleProfiles();
   // The term_* sessions' own lifetime (src/tools/term.ts): the idle/exit timer, the
   // 'exit' hook, and the sweep of sessions a dead server left behind (identity-
   // checked: it signals no pid it cannot positively name as that session's).

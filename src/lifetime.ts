@@ -156,7 +156,8 @@ const REAP_EVERY_MS = 5 * 60_000;
 /** How long a graceful close gets before the process group is killed. */
 export const CLOSE_GRACE_MS = 3_000;
 
-function envNumber(name: string, fallback: number): number {
+/** A positive number from E2E_PROOF_MCP_<name>, else `fallback`. Shared with src/browser.ts's profile cleanup. */
+export function envNumber(name: string, fallback: number): number {
   const raw = Number(env(name));
   return Number.isFinite(raw) && raw > 0 ? raw : fallback;
 }
@@ -620,13 +621,7 @@ export function profilePatterns(platform: Platform = PLATFORM): RegExp[] {
   // Both cache roots: a Chrome on playwright-mcp's profiles is as much ours as one on the new ones.
   const [cache, oldCache] = stateRoots(cacheRoot());
   const readProfiles = env('READ_PROFILES');
-  let msp: string | undefined;
-  try {
-    const { registry } = createRequire(import.meta.url)('playwright-core/lib/coreBundle');
-    msp = process.env.PWMCP_PROFILES_DIR_FOR_TEST ?? registry.registryDirectory;
-  } catch {
-    /* no playwright registry: that family is simply not matched */
-  }
+  const msp = playwrightRegistryDir();
   return buildPatterns(
     {
       cache,
@@ -639,6 +634,56 @@ export function profilePatterns(platform: Platform = PLATFORM): RegExp[] {
   );
 }
 
+/**
+ * Where browser_*'s pool lives: the Playwright registry dir, resolved exactly as
+ * @playwright/mcp resolves it for its own `mcp-<channel>-<hash>` profiles
+ * (src/upstream.ts upstreamProfileDir), test seam included. undefined when there
+ * is no Playwright registry: that family is then simply not matched, or cleaned.
+ */
+export function playwrightRegistryDir(): string | undefined {
+  try {
+    const { registry } = createRequire(import.meta.url)('playwright-core/lib/coreBundle');
+    return process.env.PWMCP_PROFILES_DIR_FOR_TEST ?? registry.registryDirectory;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The pool profiles' NAMES, one definition each: the reaper below anchors them
+ * under their roots, and src/browser.ts's stale-profile cleanup (Issue i3) tests
+ * a dir's own name against them, so the two can never disagree about what is a
+ * pool profile.
+ *   - FETCH_PROFILE_NAME: web_fetch's anonymous `profile`, `profile-2` …, directly
+ *     under each cache root.
+ *   - BROWSER_PROFILE_NAME: browser_*'s `mcp-chrome-<7 hex>` (or `mcp-chromium-`)
+ *     and its `-2` … slots, directly under the Playwright registry dir. Slot 1 is
+ *     byte for byte the dir @playwright/mcp itself launches on for that workspace
+ *     (src/upstream.ts), so these are shared with upstream by design. Nothing
+ *     else in that root fits: not chromium-*, chromium_headless_shell-*, ffmpeg-*,
+ *     a bare `mcp-chrome`, nor upstream's other channels (mcp-msedge-…,
+ *     mcp-chrome-beta-…).
+ *   - browserProfileName(channel): the same family for ONE channel, the one this
+ *     install launches browser_* on. The orphan-Chrome reaper matches both
+ *     channels: killing an orphaned Chrome on either is not destructive, and one
+ *     on a profile of the other channel is still one of ours, left from before
+ *     Google Chrome was installed or removed. Deleting a DIR is destructive, so the
+ *     cleanup takes only dirs this install would itself launch on (the user's rule,
+ *     Issue i3: attribute it to e2e-proof-mcp, or leave it). Both are built from
+ *     BROWSER_PROFILE_TAIL, so the hash and slot shape cannot drift apart.
+ */
+export const FETCH_PROFILE_NAME = 'profile(-\\d+)?';
+/** `<7 hex>` then an optional `-N` slot: what follows `mcp-<channel>-` in every browser_* pool dir. */
+export const BROWSER_PROFILE_TAIL = '[0-9a-f]{7}(-\\d+)?';
+export const BROWSER_PROFILE_NAME = `mcp-chrom(e|ium)-${BROWSER_PROFILE_TAIL}`;
+/** One channel's browser_* pool name; the channel is matched literally. */
+export const browserProfileName = (channel: string): string =>
+  `mcp-${channel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-${BROWSER_PROFILE_TAIL}`;
+
+/** A pool profile name as a whole-name match, case-folded on Windows as buildPatterns is. */
+export const profileNameRe = (name: string, platform: Platform = PLATFORM): RegExp =>
+  new RegExp(`^${name}$`, platform === 'win32' ? 'i' : '');
+
 /** The patterns from explicit roots, so a test can build another platform's set on this one. */
 export function buildPatterns(
   roots: { cache: string; readProfiles: string; msp?: string; tmp: string; also?: { cache: string; readProfiles: string }[] },
@@ -648,10 +693,10 @@ export function buildPatterns(
   const flags = platform === 'win32' ? 'i' : '';
   return [
     ...[roots, ...(roots.also ?? [])].flatMap((r) => [
-      new RegExp(`^${esc(r.cache)}/profile(-\\d+)?$`, flags),
+      new RegExp(`^${esc(r.cache)}/${FETCH_PROFILE_NAME}$`, flags),
       new RegExp(`^${esc(r.readProfiles)}/[^/]+$`, flags),
     ]),
-    ...(roots.msp ? [new RegExp(`^${esc(roots.msp)}/mcp-chrom(e|ium)-[0-9a-f]{7}(-\\d+)?$`, flags)] : []),
+    ...(roots.msp ? [new RegExp(`^${esc(roots.msp)}/${BROWSER_PROFILE_NAME}$`, flags)] : []),
     new RegExp(`^${esc(roots.tmp)}/(playwright_chromiumdev_profile-[^/]+|pwmcp-(fetch|browser)-[^/]+)$`, flags),
   ];
 }

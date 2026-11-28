@@ -27,7 +27,7 @@
  * IMPORTANT: never log to stdout (MCP stdio stream). Use stderr.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,9 +36,18 @@ import { chromium, type BrowserContext } from 'playwright';
 
 import { seedConsent } from './consent.js';
 import { keepSavedBotCookies, type Jar } from './extract.js';
-import { trackBrowser, type BrowserHandle } from './lifetime.js';
-import { humanCapturePath, ownerOnlyDir, reassertOwnerOnly, sessionsDir } from './secrets.js';
-import { cacheBase, findState, statePath } from './state-path.js';
+import {
+  browserProfileName,
+  envNumber,
+  FETCH_PROFILE_NAME,
+  normDir,
+  playwrightRegistryDir,
+  profileNameRe,
+  trackBrowser,
+  type BrowserHandle,
+} from './lifetime.js';
+import { humanCapturePath, ownerOnlyDir, reassertOwnerOnly, sessionsDir, sessionsDirs } from './secrets.js';
+import { cacheBase, findState, statePath, stateRoots } from './state-path.js';
 import {
   BROWSER_CHANNEL,
   browserGlibcEnv,
@@ -183,7 +192,9 @@ async function launch(): Promise<BrowserContext> {
     userDataDir: dir,
     idleClose: true,
     busy: () => users > 0,
-    close: () => closeBrowser({ keepTemp: true }),
+    // An idle close (or one to make room) also clears this profile's caches,
+    // keeping its cookies (Issue i3, pruneFetchProfile).
+    close: () => closeBrowser({ keepTemp: true, prune: dir }),
   });
   liveHandle = handle;
   context.once('close', () => {
@@ -269,12 +280,16 @@ function claimTempProfile(pool: ProfilePool, dir: string): string {
   return dir;
 }
 
-/** One headless stealth Chrome on a persistent profile: the fetch pool's, or a session's read profile. */
-async function launchStealthProfile(dir: string): Promise<BrowserContext> {
+/**
+ * One headless stealth Chrome on a persistent profile: the fetch pool's, or a
+ * session's read profile. `args` defaults to STEALTH_ARGS, which is all a read
+ * profile ever gets; the fetch pool adds its cache cap (openProfile).
+ */
+async function launchStealthProfile(dir: string, args: string[] = STEALTH_ARGS): Promise<BrowserContext> {
   const context = await chromium.launchPersistentContext(dir, {
     channel: BROWSER_CHANNEL,
     headless: true,
-    args: STEALTH_ARGS,
+    args,
     // The private glibc a legacy host's browser was patched onto (stealth.ts).
     // undefined everywhere else, which Playwright reads as "not given". This
     // launch is already unsandboxed — Playwright's chromiumSandbox default is
@@ -286,8 +301,15 @@ async function launchStealthProfile(dir: string): Promise<BrowserContext> {
   return context;
 }
 
+/**
+ * The fetch pool's HTTP disk cache cap, in bytes (Issue i3): Chrome evicts past it
+ * rather than letting `Default/Cache` grow without bound between prunes. A
+ * browser-side limit no page can read, so it is no part of the fingerprint.
+ */
+export const FETCH_DISK_CACHE_BYTES = 64 * 1024 * 1024;
+
 async function openProfile(dir: string): Promise<BrowserContext> {
-  const context = await launchStealthProfile(dir);
+  const context = await launchStealthProfile(dir, [...STEALTH_ARGS, `--disk-cache-size=${FETCH_DISK_CACHE_BYTES}`]);
   await seedConsent(context);
   return context;
 }
@@ -328,7 +350,7 @@ function pidAlive(pid: number): boolean {
  * `isStaleLock` cannot answer this alone: it reports false both for "no lock"
  * (free) and "live lock" (occupied); the difference is whether a lock exists.
  */
-function isOccupied(dir: string): boolean {
+export function isOccupied(dir: string): boolean {
   if (process.platform === 'win32') return lockfileState(dir) === 'live'; // NOT VERIFIED ON WINDOWS
   try {
     fs.readlinkSync(path.join(dir, 'SingletonLock'));
@@ -387,7 +409,8 @@ export function lockfileState(dir: string, probe: (file: string) => void = openF
  * that might still be alive is never touched — here the dir name IS the record
  * (the pid is in it), so there is no registry file to keep in sync, and no
  * process to kill: the browser is this module's own Playwright child, which dies
- * with it. Pooled profiles are persistent and are never reaped.
+ * with it. Pooled profiles are persistent and are never reaped HERE; one nobody
+ * has used for profileStaleMs() is cleanStaleProfiles' (below).
  */
 function reapOrphanTempProfiles(pool: ProfilePool): void {
   let entries: string[];
@@ -440,7 +463,7 @@ export function pace(base = 350, jitterSeed = 0.5): Promise<void> {
  *  was created. Unconditional and stateless: the path is pid-keyed, so it is
  *  ours either way, and `force` makes it a no-op when we never fell back. A hard
  *  kill that skips this is the reaper's job, not a leak. */
-export async function closeBrowser({ keepTemp = false } = {}): Promise<void> {
+export async function closeBrowser({ keepTemp = false, prune }: { keepTemp?: boolean; prune?: string } = {}): Promise<void> {
   const pending = ctxPromise;
   const handle = liveHandle;
   ctxPromise = undefined;
@@ -449,6 +472,8 @@ export async function closeBrowser({ keepTemp = false } = {}): Promise<void> {
   const done = (async () => {
     if (pending) await pending.then((ctx) => ctx.close()).catch(() => {});
     handle?.done();
+    // Inside `closing`, so the next launch waits for the prune as it waits for the close.
+    if (prune) pruneFetchProfile(prune);
   })();
   closing = done;
   await done;
@@ -465,6 +490,339 @@ export function dropTempProfile(pool: ProfilePool): void {
   } catch {
     /* best effort */
   }
+}
+
+// ── stale pool profiles (Issue i3) ──────────────────────────────────────────────
+
+/**
+ * Pooled profiles otherwise grow without bound: every workspace leaves a browser_*
+ * profile in the Playwright registry dir, and the fetch pool's caches fill up. The
+ * user's decision (Issue i3, 2026-11-28): a browser_* profile nobody has used for
+ * DEFAULT_PROFILE_STALE_DAYS is DELETED; a web_fetch profile is never deleted, but
+ * has its disposable caches cleared (PRUNE_ENTRIES), its cookie jar kept, at each
+ * idle close and once it has gone that long unused.
+ *
+ * WHOSE they are. The browser_* profiles cannot be told apart from @playwright/mcp's
+ * own: slot 1 IS the dir upstream launches on for that workspace (src/upstream.ts),
+ * so an existing browser_* login carries over, and src/lifetime.ts already treats a
+ * Chrome on them as ours. They are co-owned by design, so the safety here comes
+ * from the gate, not from attribution: a dir is touched only when no live Chrome
+ * holds it (isOccupied, the one liveness test the pools already use, SingletonLock
+ * or win32 `lockfile`) AND nothing has used it for the whole window. Either server
+ * launching on a dir refreshes its mtime (lastUsedMs) and takes its lock.
+ *
+ * WHAT can match. Only a direct child of a pool root whose own name is a pool name
+ * (src/lifetime.ts FETCH_PROFILE_NAME, or browserProfileName for the channel this
+ * install launches browser_* on: `mcp-chromium-…` is never deleted where browser_*
+ * runs on Google Chrome, nor `mcp-chrome-…` where it runs on Chromium), that is a real directory (not a symlink) owned by this user, and
+ * that does not overlap a named-state root (sessions, read-profiles,
+ * login-profiles) or a PROFILE_DIR pin. sysroot, glibc, browsers, chromium-*,
+ * ffmpeg-* and a bare `mcp-chrome` fail the name test before anything else is read.
+ */
+
+/** Days a pooled profile may go unused before it is cleaned. E2E_PROOF_MCP_PROFILE_STALE_DAYS overrides it. */
+export const DEFAULT_PROFILE_STALE_DAYS = 14;
+/** The window in ms; read per call. Anything but a positive number falls back to the default, never to "now". */
+export const profileStaleMs = (): number => envNumber('PROFILE_STALE_DAYS', DEFAULT_PROFILE_STALE_DAYS) * 86_400_000;
+
+/**
+ * What a web_fetch prune clears, relative to the profile: an allow-list, never
+ * "everything but the cookies". The HTTP and script caches, service workers and
+ * their caches, browsing history, and the GPU/shader caches Chrome rebuilds on
+ * demand. NOT in it, so kept: Cookies (Default/Cookies, or Default/Network/Cookies
+ * on newer Chrome), Local Storage, IndexedDB, Preferences, Local State: the
+ * continuity a returning visitor has.
+ */
+export const PRUNE_ENTRIES = [
+  'Default/Cache',
+  'Default/Code Cache',
+  'Default/Service Worker',
+  'Default/History',
+  'Default/History-journal',
+  'Default/GPUCache',
+  'Default/DawnCache',
+  'Default/DawnGraphiteCache',
+  'Default/DawnWebGPUCache',
+  'GrShaderCache',
+  'GraphiteDawnCache',
+  'ShaderCache',
+  'GPUPersistentCache',
+  'BrowserMetrics',
+];
+
+/** Where the pools live, and what no cleanup may overlap. */
+export interface CleanupRoots {
+  /** Cache roots whose `profile`, `profile-N` children are web_fetch's pool: e2e-proof-mcp's, then playwright-mcp's. */
+  fetch: string[];
+  /** The Playwright registry dir whose `mcp-<channel>-<hash>` children are browser_*'s pool. */
+  browser?: string;
+  /**
+   * The channel this install launches browser_* on, `chrome` or `chromium`: only
+   * `mcp-<channel>-…` dirs are ever deleted (src/lifetime.ts browserProfileName).
+   */
+  channel: string;
+  /** Paths a candidate may not equal, sit inside, or contain. */
+  protect: string[];
+}
+
+/** The real roots, from the environment, read per call. */
+export function profileCleanupRoots(): CleanupRoots {
+  const readProfiles = env('READ_PROFILES');
+  // src/tools/session.ts loginProfileRoots, restated: importing it here would be a cycle.
+  const loginProfiles = env('LOGIN_PROFILES');
+  const pin = FETCH_POOL.override?.();
+  return {
+    fetch: stateRoots(cacheBase()),
+    browser: playwrightRegistryDir(),
+    // As src/upstream.ts upstreamProfileDir names slot 1: the channel, else chromium.
+    channel: BROWSER_CHANNEL ?? 'chromium',
+    protect: [
+      ...sessionsDirs(),
+      ...(readProfiles !== undefined ? [readProfiles] : stateRoots(cacheBase(), 'read-profiles')),
+      ...(loginProfiles !== undefined ? [loginProfiles] : stateRoots(cacheBase(), 'login-profiles')),
+      // A pin is the operator's chosen dir: it keeps the cache cap, and is never pruned or deleted.
+      ...(pin ? [pin] : []),
+    ],
+  };
+}
+
+export interface CleanupCandidate {
+  dir: string;
+  family: 'fetch' | 'browser';
+  /** How long since it was last used (lastUsedMs). */
+  idleMs: number;
+  /** web_fetch only: the PRUNE_ENTRIES present, which a prune would clear. */
+  clears?: string[];
+}
+
+export interface CleanupPlan {
+  /** browser_* profiles to delete. */
+  reap: CleanupCandidate[];
+  /** web_fetch profiles to prune. */
+  prune: CleanupCandidate[];
+  /** Pool-named dirs left alone, and why. */
+  skipped: { dir: string; why: string }[];
+}
+
+type Verdict = { ok: true; family: 'fetch' | 'browser'; idleMs: number } | { ok: false; why: string };
+
+const overlaps = (a: string, b: string): boolean => {
+  const [x, y] = [normDir(path.resolve(a)), normDir(path.resolve(b))];
+  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+};
+
+/** Which pool `dir` is a slot of: a direct child of that pool's root, with that pool's name. */
+function familyOf(dir: string, roots: CleanupRoots): 'fetch' | 'browser' | undefined {
+  const parent = normDir(path.resolve(path.dirname(dir)));
+  const name = path.basename(dir);
+  const at = (root: string) => normDir(path.resolve(root)) === parent;
+  if (roots.browser && at(roots.browser) && profileNameRe(browserProfileName(roots.channel)).test(name)) return 'browser';
+  if (roots.fetch.some(at) && profileNameRe(FETCH_PROFILE_NAME).test(name)) return 'fetch';
+  return undefined;
+}
+
+/**
+ * When a profile was last used, from the filesystem: the newest mtime of the dir
+ * itself, `Local State`, `Default` and `Default/Preferences` (lstat, never
+ * followed). Chrome creates and removes its Singleton* links in the dir at every
+ * launch and close, and rewrites the other three by write-and-rename while it
+ * runs, so any launch by either server moves this forward. Not the lifetime
+ * registry's lastUsedAt: a registry lists only browsers that are up now, which
+ * isOccupied already answers, and forgets a browser when it closes. undefined
+ * when it cannot be read; such a dir is never eligible.
+ */
+function lastUsedMs(dir: string): number | undefined {
+  let newest: number;
+  try {
+    newest = fs.lstatSync(dir).mtimeMs;
+  } catch {
+    return undefined;
+  }
+  for (const f of ['Local State', 'Default', path.join('Default', 'Preferences')]) {
+    try {
+      newest = Math.max(newest, fs.lstatSync(path.join(dir, f)).mtimeMs);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    }
+  }
+  return newest;
+}
+
+/**
+ * Every gate for one dir, in order; the plan and the delete both run it, the
+ * delete again immediately before it acts. The occupancy gate comes before the
+ * idle one and does not depend on it: a dir a live Chrome holds is never
+ * eligible, however old its mtimes. `staleMs` undefined skips only the idle gate
+ * (the prune at an idle close, of the dir that was just closed).
+ */
+function judge(dir: string, roots: CleanupRoots, now: number, staleMs?: number): Verdict {
+  const family = familyOf(dir, roots);
+  if (!family) return { ok: false, why: 'not a pool profile' };
+  const hit = roots.protect.find((p) => overlaps(dir, p));
+  if (hit) return { ok: false, why: `overlaps protected ${hit}` };
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dir);
+  } catch {
+    return { ok: false, why: 'unreadable' };
+  }
+  if (!st.isDirectory()) return { ok: false, why: 'not a real directory' };
+  const uid = process.getuid?.();
+  if (uid !== undefined && st.uid !== uid) return { ok: false, why: 'owned by another user' };
+  if (isOccupied(dir)) return { ok: false, why: 'a live Chrome holds it' };
+  const last = lastUsedMs(dir);
+  if (last === undefined) return { ok: false, why: 'last use unreadable' };
+  // A mtime ahead of `now` (the filesystem's clock tick, or a skewed clock) is "just used", never negative.
+  const idleMs = Math.max(0, now - last);
+  if (staleMs !== undefined && !(idleMs > staleMs))
+    return { ok: false, why: `used ${(idleMs / 86_400_000).toFixed(1)} days ago` };
+  return { ok: true, family, idleMs };
+}
+
+/** The PRUNE_ENTRIES present in `dir`. An entry under a `Default` that is not a real dir is never listed. */
+function disposableIn(dir: string): string[] {
+  const realDir = (p: string) => {
+    try {
+      return fs.lstatSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  const defaultOk = realDir(path.join(dir, 'Default'));
+  return PRUNE_ENTRIES.filter((rel) => {
+    const parts = rel.split('/');
+    if (parts.length > 1 && !defaultOk) return false;
+    try {
+      fs.lstatSync(path.join(dir, ...parts));
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * What a cleanup pass WOULD do, deleting nothing: reads directory listings,
+ * lstat and Chrome's lock files, and writes nothing. The real pass
+ * (cleanStaleProfiles) and a dry run share it. Only a pool root's direct children
+ * whose name is a pool name are ever judged.
+ */
+export function planProfileCleanup(
+  roots: CleanupRoots = profileCleanupRoots(),
+  now = Date.now(),
+  staleMs = profileStaleMs(),
+): CleanupPlan {
+  const plan: CleanupPlan = { reap: [], prune: [], skipped: [] };
+  const scan = (root: string, family: 'fetch' | 'browser') => {
+    let names: string[];
+    try {
+      names = fs.readdirSync(root);
+    } catch {
+      return; // no such root: nothing of that pool here
+    }
+    const re = profileNameRe(family === 'browser' ? browserProfileName(roots.channel) : FETCH_PROFILE_NAME);
+    for (const name of names.sort()) {
+      if (!re.test(name)) continue;
+      const dir = path.join(root, name);
+      const v = judge(dir, roots, now, staleMs);
+      if (!v.ok) plan.skipped.push({ dir, why: v.why });
+      else if (v.family !== family) plan.skipped.push({ dir, why: 'not a pool profile' });
+      else if (family === 'browser') plan.reap.push({ dir, family, idleMs: v.idleMs });
+      else {
+        const clears = disposableIn(dir);
+        if (clears.length) plan.prune.push({ dir, family, idleMs: v.idleMs, clears });
+        else plan.skipped.push({ dir, why: 'nothing to clear' });
+      }
+    }
+  };
+  if (roots.browser) scan(roots.browser, 'browser');
+  for (const root of roots.fetch) scan(root, 'fetch');
+  return plan;
+}
+
+/** Remove what disposableIn lists. Never follows a symlink: rm removes a link, not its target. */
+function clearDisposable(dir: string): string[] {
+  const cleared: string[] = [];
+  for (const rel of disposableIn(dir)) {
+    try {
+      fs.rmSync(path.join(dir, ...rel.split('/')), { recursive: true, force: true });
+      cleared.push(rel);
+    } catch {
+      /* best effort; the next prune tries again */
+    }
+  }
+  return cleared;
+}
+
+/**
+ * Clear a web_fetch profile's caches after its idle close (closeBrowser). Only a
+ * pool slot under the cache roots that no live Chrome holds: the temp fallback, a
+ * PROFILE_DIR pin and anything protected are left as they are. Never throws.
+ */
+export function pruneFetchProfile(dir: string, roots?: CleanupRoots): string[] {
+  try {
+    const r = roots ?? profileCleanupRoots();
+    const v = judge(dir, r, Date.now());
+    if (!v.ok || v.family !== 'fetch') return [];
+    const cleared = clearDisposable(dir);
+    if (cleared.length) log(`cleared ${cleared.length} cache entries from ${dir} after its idle close; cookies kept`);
+    return cleared;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * One cleanup pass: plan, then act, each candidate judged again right before its
+ * delete (a Chrome may have taken it since the plan). Run once at server start
+ * (src/index.ts), before this server has launched anything. Returns what it did.
+ * Never throws.
+ */
+export function cleanStaleProfiles(roots?: CleanupRoots, now?: number): { reaped: string[]; pruned: string[] } {
+  const done = { reaped: [] as string[], pruned: [] as string[] };
+  try {
+    // Resolved in here, not as parameter defaults: resolving the roots can throw
+    // (os.homedir() with HOME unset and no passwd entry), and server start must not.
+    const r = roots ?? profileCleanupRoots();
+    const n = now ?? Date.now();
+    const staleMs = profileStaleMs();
+    const plan = planProfileCleanup(r, n, staleMs);
+    for (const c of plan.reap) {
+      const v = judge(c.dir, r, n, staleMs);
+      if (!v.ok || v.family !== 'browser') continue;
+      // Renamed out of the way first, then deleted. The rename is one atomic step,
+      // so a launcher that reaches the original path after it finds no dir and
+      // starts a fresh profile, never a half-deleted one. The tombstone's name ends
+      // in `.tombstone-…`, which no pool pattern matches, so nothing launches on it
+      // or judges it. What remains: a Chrome started on the original path between
+      // the re-judge above and the rename, before it took its lock, keeps running in
+      // the tombstone as it is deleted. A rename that fails (EBUSY, ENOENT: someone
+      // else moved or removed it) skips the dir.
+      const tomb = path.join(path.dirname(c.dir), `${path.basename(c.dir)}.tombstone-${process.pid}-${randomBytes(4).toString('hex')}`);
+      try {
+        fs.renameSync(c.dir, tomb);
+      } catch (err) {
+        log(`left ${c.dir} alone: ${(err as NodeJS.ErrnoException).code ?? String(err)}`);
+        continue;
+      }
+      done.reaped.push(c.dir);
+      log(`deleted browser_* profile ${c.dir}: unused for ${Math.floor(v.idleMs / 86_400_000)} days`);
+      try {
+        fs.rmSync(tomb, { recursive: true, force: true });
+      } catch (err) {
+        log(`could not finish deleting ${tomb}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    for (const c of plan.prune) {
+      const v = judge(c.dir, r, n, staleMs);
+      if (!v.ok || v.family !== 'fetch') continue;
+      if (clearDisposable(c.dir).length) done.pruned.push(c.dir);
+    }
+    if (done.pruned.length) log(`cleared the caches of ${done.pruned.length} unused web_fetch profile(s); cookies kept`);
+  } catch (err) {
+    log(`profile cleanup: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return done;
 }
 
 // ── named-session reads ─────────────────────────────────────────────────────────

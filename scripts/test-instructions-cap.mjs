@@ -6,18 +6,31 @@
 // the live text; this checks the headroom.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CAP = 4096;
 
+// The server's start-up cleanup (Issue i3) deletes stale browser_* profiles and
+// clears web_fetch caches; the stdio transport passes on only HOME, PATH and a few
+// others, so the server gets a cache and a browser_* root of this file's own.
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-cap-'));
+const SERVER_ENV = {
+  ...getDefaultEnvironment(),
+  XDG_CACHE_HOME: path.join(TMP, 'cache'),
+  PWMCP_PROFILES_DIR_FOR_TEST: path.join(TMP, 'msp'),
+};
+test.after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
 test('instructions fit the cap now, and still fit with one more single-tool prefix', async () => {
   const { toolCountLine } = await import(pathToFileURL(path.join(REPO, 'dist', 'index.js')).href);
   const client = new Client({ name: 'cap-test', version: '1' });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(REPO, 'dist', 'index.js')], stderr: 'ignore' }));
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(REPO, 'dist', 'index.js')], env: SERVER_ENV, stderr: 'ignore' }));
   try {
     const text = client.getInstructions() ?? '';
     const names = (await client.listTools()).tools.map((t) => t.name);

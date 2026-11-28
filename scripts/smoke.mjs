@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Smoke test: start dist/index.js over stdio, list tools, navigate to a data: URL.
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -8,14 +9,32 @@ import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotoc
 import { chromeRootDir, procTable, sameProcess } from '../dist/lifetime.js';
 
 const slotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-smoke-slot-'));
-process.on('exit', () => fs.rmSync(slotDir, { recursive: true, force: true }));
+// Its own browser_* profile root and cache too: the server's start-up cleanup
+// (Issue i3) deletes browser_* profiles unused for 14 days and clears web_fetch's
+// caches, and a smoke run is no reason to do either to the machine's real ones.
+// The stdio transport passes on only HOME, PATH and a few others, so each is set
+// here. The browsers stay where this process finds them: a temp XDG_CACHE_HOME
+// would otherwise move Playwright's registry, binaries and all.
+const profilesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-smoke-profiles-'));
+const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-smoke-cache-'));
+const browsersPath =
+  process.env.PLAYWRIGHT_BROWSERS_PATH ?? createRequire(import.meta.url)('playwright-core/lib/coreBundle').registry.registryDirectory;
+process.on('exit', () => {
+  for (const d of [slotDir, profilesDir, cacheDir]) fs.rmSync(d, { recursive: true, force: true });
+});
 const transport = new StdioClientTransport({
   command: process.execPath, // the Node running this test, not whatever `node` is first on PATH
   args: ['dist/index.js'],
   stderr: 'inherit',
   // Its own e2e slot directory (src/e2e-slot.ts): the smoke server's render and
   // its wrapper pointer stay out of the machine's live one.
-  env: { ...getDefaultEnvironment(), PLAYWRIGHT_MCP_E2E_SLOT_DIR: slotDir },
+  env: {
+    ...getDefaultEnvironment(),
+    PLAYWRIGHT_MCP_E2E_SLOT_DIR: slotDir,
+    PWMCP_PROFILES_DIR_FOR_TEST: profilesDir,
+    XDG_CACHE_HOME: cacheDir,
+    PLAYWRIGHT_BROWSERS_PATH: browsersPath,
+  },
 });
 const client = new Client({ name: 'smoke', version: '0.0.0' });
 await client.connect(transport);
