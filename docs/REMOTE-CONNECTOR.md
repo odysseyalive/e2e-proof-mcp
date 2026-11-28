@@ -51,8 +51,7 @@ The remote surface is deliberately different from the local one:
   bounded 300-second default because the headed window would open on the server
   host where nobody is sitting. (On the cloud surface both tools are denied
   outright, so the timeout never applies there.) `timeoutMs` is still accepted
-  as an opt-in cap on stdio and as an override on HTTP. The headless credential
-  path (`credKeys`, no human involved) keeps its 30-second default everywhere.
+  as an opt-in cap on stdio and as an override on HTTP.
 - **Authenticated** with GitHub-backed OAuth, locked to **one** GitHub login.
 - **Hardened** three ways, because the driving LLM is prompt-injectable by any
   page it visits: (1) GitHub OAuth, (2) an OS-level **egress block** to cloud

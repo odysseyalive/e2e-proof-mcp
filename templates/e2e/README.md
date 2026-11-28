@@ -37,7 +37,7 @@ npx playwright install chromium
 Use the e2e-proof-mcp tools from Claude Code:
 
 ```
-session_login({ name: "<name>", loginUrl: "<login URL>", successSignal: "<post-login selector or URL>", headed: true })
+session_login({ name: "<name>", loginUrl: "<login URL>", headed: true })
 ```
 
 ```

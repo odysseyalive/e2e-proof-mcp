@@ -39,6 +39,9 @@ const {
   wrapUntrusted,
   UNTRUSTED_NOTICE,
   UNTRUSTED_IMAGE_NOTICE,
+  redactSecretValues,
+  REDACTED_SECRET_VALUE,
+  MIN_SECRET_LEN,
 } = await import('../dist/exfil.js');
 const { withUntrustedNotice, createOutwardServer, CUSTOM_TOOL_EXEMPTIONS, exemptionDrift } =
   await import('../dist/index.js');
@@ -903,4 +906,51 @@ test('exemptionDrift: an exemption for a tool that no longer exists lands in `st
     unexempted: [],
     stale: ['suite_audit'],
   });
+});
+
+// ── secrets.env values never reach the model in a browser_* result ────────────
+// Upstream redacted them while it was handed `secrets`; it no longer is (retired
+// 2026-11-28 with credKeys: the same setting let browser_type type a value by its
+// key name). The server's own call handler scrubs upstream's TEXT blocks instead.
+
+test('redactSecretValues: whole values become a fixed label; short values, images and non-matches are left alone', () => {
+  assert.equal(MIN_SECRET_LEN, 8, 'the same threshold scanForSecrets uses');
+  const result = {
+    content: [
+      { type: 'text', text: 'token sk-live-9f3a2b7c1d and again sk-live-9f3a2b7c1d; pin 1234' },
+      { type: 'image', data: 'sk-live-9f3a2b7c1d', mimeType: 'image/png' },
+    ],
+  };
+  const out = redactSecretValues(result, ['sk-live-9f3a2b7c1d', '1234']);
+  assert.equal(out.content[0].text, `token ${REDACTED_SECRET_VALUE} and again ${REDACTED_SECRET_VALUE}; pin 1234`);
+  assert.equal(out.content[1], result.content[1], 'an image block is not text and is passed through');
+  assert.ok(!REDACTED_SECRET_VALUE.includes('API_TOKEN'), 'the label names no key');
+  // Longest first: a value that contains another is replaced whole, never half.
+  const nested = redactSecretValues({ content: [{ type: 'text', text: 'abcdefgh-XYZ12345' }] }, ['abcdefgh', 'abcdefgh-XYZ12345']);
+  assert.equal(nested.content[0].text, REDACTED_SECRET_VALUE);
+  const clean = { content: [{ type: 'text', text: 'nothing here' }] };
+  assert.equal(redactSecretValues(clean, ['sk-live-9f3a2b7c1d']), clean, 'same object when nothing matched');
+});
+
+test('no leak: a secrets.env value in an upstream browser_* result reaches the client redacted', async () => {
+  const upstream = {
+    listTools: async () => ({ tools: [{ name: 'browser_snapshot', inputSchema: { type: 'object' } }] }),
+    callTool: async () => ({
+      content: [{ type: 'text', text: '- paragraph: your key is sk-live-9f3a2b7c1d\n- paragraph: pin 1234' }],
+    }),
+  };
+  const server = createOutwardServer(() => upstream, (await upstream.listTools()).tools, {});
+  const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverT);
+  const client = new Client({ name: 'test', version: '0' });
+  await client.connect(clientT);
+  try {
+    const res = await client.callTool({ name: 'browser_snapshot', arguments: {} });
+    const text = res.content.map((c) => c.text ?? '').join('\n');
+    assert.ok(!text.includes('sk-live-9f3a2b7c1d'), 'the value never reaches the client');
+    assert.match(text, /your key is \[redacted secrets\.env value\]/);
+    assert.match(text, /pin 1234/, 'a value under MIN_SECRET_LEN is noise and stays');
+  } finally {
+    await client.close();
+  }
 });

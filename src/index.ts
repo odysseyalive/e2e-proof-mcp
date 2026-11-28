@@ -26,8 +26,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
 import { customTools, callCustomTool, isCustomTool, type ToolContext } from './tools.js';
-import { guardOutbound, UNTRUSTED_NOTICE, UNTRUSTED_IMAGE_NOTICE } from './exfil.js';
-import { secretInventory } from './secrets.js';
+import { guardOutbound, redactSecretValues, UNTRUSTED_NOTICE, UNTRUSTED_IMAGE_NOTICE } from './exfil.js';
+import { secretInventory, secretsEnvValues } from './secrets.js';
 import { cleanStaleProfiles, closeBrowser } from './browser.js';
 import { startRemoteServer, type RemoteHandle } from './remote.js';
 import { buildGitHubAuth, type RemoteAuth } from './auth.js';
@@ -858,7 +858,17 @@ export function createOutwardServer(
           touchUpstream();
         }
       }, queueTurn(ctx, name, leaseArg(args ?? {})));
-      const shown = withUntrustedNotice(withSessionBanner(result, boundSession(), remote), name);
+      // secrets.env values never reach the model in a browser_* result: a page,
+      // console line or network log that shows one gets a fixed label instead
+      // (redactSecretValues). Upstream did this while it was handed `secrets`; it no
+      // longer is, because the same setting let browser_type type a value by key.
+      // SCOPE, stated rather than fixed: only the TEXT blocks of this result are
+      // scrubbed. A file upstream writes by filename (a snapshot or console log saved
+      // to disk, a screenshot) is NOT, and an image is not. web_fetch is a custom tool
+      // and does not pass here, so this scrub does not cover it; it has its own path
+      // (src/tools/web-fetch.ts).
+      const redacted = redactSecretValues(result, secretsEnvValues());
+      const shown = withUntrustedNotice(withSessionBanner(redacted, boundSession(), remote), name);
       if (renderWait && Array.isArray(shown.content)) shown.content = [...shown.content, { type: 'text', text: renderWait }];
       return shown;
     } catch (err) {

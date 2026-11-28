@@ -184,6 +184,25 @@ test('upstreamConfig asks upstream for neither its default profile nor its own i
   assert.equal(b.launchOptions, undefined, 'launch options live in upstreamLaunch, which our launcher reads');
 });
 
+// credKeys auto-login was retired (2026-11-28). Upstream's `secrets` would let
+// browser_type type a secrets.env value by its key name: the model entering a
+// credential. So upstream is handed none, even with a secrets.env on disk.
+test('upstreamConfig hands upstream no secrets, even when a secrets.env is on disk', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-up-secrets-')), 'secrets.env');
+  fs.writeFileSync(file, 'SITE_PASS=leftover-password-value\n');
+  const prev = process.env.E2E_PROOF_MCP_SECRETS;
+  process.env.E2E_PROOF_MCP_SECRETS = file;
+  try {
+    const config = upstreamConfig();
+    assert.equal('secrets' in config, false, 'no secrets key at all');
+    assert.ok(!JSON.stringify(config).includes('leftover-password-value'), 'and no value anywhere in the config');
+  } finally {
+    if (prev === undefined) delete process.env.E2E_PROOF_MCP_SECRETS;
+    else process.env.E2E_PROOF_MCP_SECRETS = prev;
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
+
 // ── profile selection: BROWSER_POOL ──────────────────────────────────────────
 
 test('slot 1 is the exact dir @playwright/mcp itself launches browser_* on for this workspace', async () => {

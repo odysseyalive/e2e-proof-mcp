@@ -146,7 +146,7 @@ async function scaffoldHandler(args: Record<string, unknown>): Promise<CallToolR
       written.map((rel) => `  ${rel}`).join('\n') +
       `\n\nNext steps:\n` +
       `  1. Fill e2e-suite.config.json (env.up/down = what "test mode" means for this app; may stay empty).\n` +
-      `  2. Capture the login once: session_login({ name: "${session}", loginUrl: …, successSignal: …, headed: true }).\n` +
+      `  2. Capture the login once: session_login({ name: "${session}", loginUrl: …, headed: true }).\n` +
       `  3. npm i -D @playwright/test && npx playwright install chromium, then BASE_URL=… npm run test:e2e.\n` +
       `     ${scripts}\n     ${E2E_RUN_NOTE}\n` +
       `  4. The generated test-suite skill documents the run/author/audit discipline —\n` +

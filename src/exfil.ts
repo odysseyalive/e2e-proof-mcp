@@ -46,7 +46,7 @@ const SHORT_TOKEN_MAX = 3;
  */
 const SIGNATURE_MIN_NON_NUMERIC = 4;
 /** Secrets shorter than this are unmatchable noise (`id`, `db`, a 4-digit PIN). */
-const MIN_SECRET_LEN = 8;
+export const MIN_SECRET_LEN = 8;
 
 /**
  * Escape hatches are ENVIRONMENT-ONLY, never tool arguments — an injected page
@@ -383,6 +383,41 @@ function encodings(value: string): string[] {
     b64,
     b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''), // base64url
   ];
+}
+
+/**
+ * What a secrets.env value is replaced with in a browser_* result. A fixed label,
+ * not `<secret>KEY</secret>`: it names no key, and typing it back types this text.
+ */
+export const REDACTED_SECRET_VALUE = '[redacted secrets.env value]';
+
+/**
+ * Replace every whole occurrence of a known secret value in a tool result's TEXT
+ * blocks with REDACTED_SECRET_VALUE — the "it never reaches the model" layer for
+ * browser_* results, which upstream redacted itself while it was handed `secrets`
+ * (retired 2026-11-28 with credKeys, because the same setting let browser_type type
+ * a value by its key name). Whole values only, longest first so a value that
+ * contains another is replaced whole, and values under MIN_SECRET_LEN are skipped
+ * as noise: the same posture as scanForSecrets and runEnv. An encoded or split
+ * value is not caught, and nothing but `type: 'text'` blocks is read (an image is
+ * not). Returns the same object when nothing matched.
+ */
+export function redactSecretValues<T extends object>(result: T, values: readonly string[]): T {
+  const live = [...new Set(values.filter((v) => v && v.length >= MIN_SECRET_LEN))].sort((a, b) => b.length - a.length);
+  const content = (result as { content?: unknown }).content;
+  if (!live.length || !Array.isArray(content)) return result;
+  let changed = false;
+  const next = content.map((block: unknown) => {
+    if (!block || typeof block !== 'object') return block;
+    const { type, text } = block as { type?: unknown; text?: unknown };
+    if (type !== 'text' || typeof text !== 'string') return block;
+    let out = text;
+    for (const value of live) out = out.replaceAll(value, REDACTED_SECRET_VALUE);
+    if (out === text) return block;
+    changed = true;
+    return { ...block, text: out };
+  });
+  return changed ? { ...result, content: next } : result;
 }
 
 /**

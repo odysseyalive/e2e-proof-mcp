@@ -37,7 +37,6 @@ import {
   sessionsDir,
   sessionFilePath,
   sessionWritePath,
-  getSecret,
   ownerOnlyDir,
   ownerOnlyFile,
   humanCapturePath,
@@ -67,12 +66,9 @@ const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:session]', ...
 export interface LoginOptions {
   name: string;
   loginUrl: string;
-  // Optional confirmation marker: a CSS/XPath selector, visible text, or a
-  // substring of the *post-login* URL. Omit in headed mode to auto-detect login —
-  // "moved past the login page", OR (for a same-origin SPA whose URL never changes,
-  // e.g. iCloud) a newly issued auth cookie. See waitForLogin / makeAuthCookieProbe.
-  successSignal?: string;
-  headed?: boolean; // required for 2FA / SSO / hardware keys
+  // The human logs in in a SEPARATE automation window and presses "I'm signed in,
+  // save it". Every login needs it (or attach): there is no unattended login.
+  headed?: boolean;
   // Capture via a plain, human-solved Chrome (connectOverCDP) instead of a
   // Playwright-driven browser. Use for sites behind a Cloudflare/Turnstile
   // challenge that rejects CDP-driven automation (the challenge loops forever
@@ -106,8 +102,7 @@ export interface LoginOptions {
   // needs a human is exactly the wall that rejects a driven browser).
   challenge?: boolean;
   // An OPT-IN cap on the wait. Absent is the normal case for a human login: see
-  // `wait` below and resolveHumanWait(). The HEADLESS credential path still reads
-  // this directly and still defaults to 30s — there is no human there to wait for.
+  // `wait` below and resolveHumanWait().
   timeoutMs?: number;
   /**
    * The resolved human-present wait. Set by the TOOL HANDLER, which is the only
@@ -122,21 +117,18 @@ export interface LoginOptions {
    * user's REAL Chrome cookies. Absent or anything else is refused (fail closed).
    */
   trust?: SurfaceTrust;
-  credKeys?: { user: string; pass: string }; // dotenv key names (project .env / secrets.env)
-  envFile?: string; // explicit dotenv file for credKeys (default: ./.env in cwd, then secrets.env)
-  selectors?: { user?: string; pass?: string; submit?: string };
 }
 
 export interface LoginResult {
   name: string;
   path: string;
   capturedAt: string;
-  mode: 'headless' | 'headed' | 'attach' | 'challenge';
+  mode: 'headed' | 'attach' | 'challenge';
   ok: boolean;
   /**
    * Server-authored, and only that. A capture failure is diagnosed in this
-   * server's own words — including advice the model is meant to ACT on ("pass a
-   * successSignal", "complete the login in THAT window"), which is why it must
+   * server's own words — including advice the model is meant to ACT on ("press
+   * it once the site's own pages are on screen"), which is why it must
    * not be marked as untrusted data. Anything the page had a hand in goes in
    * `capturedDetail` instead.
    */
@@ -242,9 +234,6 @@ export function resolveHumanWait(explicit: number | undefined, trust: SurfaceTru
 /** `Infinity` for an unbounded budget — so one `while (Date.now() < deadline)` shape covers both. */
 const deadlineOf = (w: WaitBudget): number => (w.deadline === 'none' ? Infinity : Date.now() + w.ms);
 
-/** Playwright's own timeout convention: 0 disables it. Only reached for an unbounded budget. */
-const pwTimeout = (w: WaitBudget): number => (w.deadline === 'none' ? 0 : w.ms);
-
 /**
  * The human closed the window (or the browser went away) before the login finished.
  *
@@ -284,8 +273,8 @@ export interface CaptureCancel {
  * Grace between "a window closed" and giving up.
  *
  * Two jobs. It lets an in-flight completion win the race — the human who finishes
- * and immediately closes the window is the common case, and the 1.5s stability hold
- * in waitPastLogin has to land somewhere. And it lets an SSO POPUP appear: an
+ * and immediately closes the window is the common case, and the save it
+ * is still finishing has to land somewhere. And it lets an SSO POPUP appear: an
  * identity provider that opens a popup and closes the original tab would otherwise
  * read as "the window was closed" and cancel the very login this exists to fix.
  */
@@ -302,8 +291,8 @@ const WINDOW_CLOSE_GRACE_MS = 3000;
  * A closed PAGE is deliberately not a cancel by itself. An SSO provider that pops a
  * window and closes the original tab is a login in progress, not an abandoned one —
  * so after the grace we ask again whether ANY page is left. Fully injectable
- * (`probe` + `schedule`), the same way makeAuthCookieProbe takes its clock, so the
- * decision is testable with no browser and no wall-clock wait.
+ * (`probe` + `schedule`), so the decision is testable with no browser and no
+ * wall-clock wait.
  */
 export function makeWindowClosedWatch(
   probe: { pagesOpen: () => number; connected: () => boolean },
@@ -362,12 +351,6 @@ function cancellation(err: unknown): LoginCancelledError | undefined {
 // isBotManagerCookie; the two answer different questions, so they stay two lists.
 const CLEARANCE_COOKIES = /^(cf_clearance|__cf_bm|datadome|_abck|bm_sz|reese84|visid_incap_|incap_ses_)/i;
 
-const DEFAULT_SELECTORS = {
-  user: 'input[type="email"], input[name="username"], input[name="email"], input[type="text"]',
-  pass: 'input[type="password"]',
-  submit: 'button[type="submit"], input[type="submit"], button',
-};
-
 /**
  * Create and restrict the sessions directory before a capture writes into it.
  * Runs BEFORE the write, so a failure leaves nothing behind. On win32 the dir's
@@ -387,7 +370,7 @@ function prepareSessionsDir(): void {
 
 /**
  * Restrict a just-captured artifact to the owning account, or DELETE it and fail
- * the capture. FAIL LOUD, the same ethos as the SPA truth gate in sessionLogin:
+ * the capture. FAIL LOUD, the same ethos as the no-new-cookies check in sessionLogin:
  * never leave a bad artifact behind. A session file another account can read is
  * an impersonation credential handed to that account, and `ok:true` over it is
  * the silent failure this module refuses everywhere else. Returns the truthful
@@ -513,14 +496,26 @@ function watchDrivenWindow(
   return watch;
 }
 
+/**
+ * There is no unattended login. credKeys/envFile auto-login (a stored password
+ * typed into the form by a headless browser) was retired on 2026-11-28: every
+ * login is the human's, in a window. Exported, so the engine refuses a
+ * non-headed call itself, before any browser starts, whatever front door is used.
+ */
+export const NOT_HEADED =
+  'session_login needs headed:true: a separate window opens, the human signs in there and presses ' +
+  '"I\'m signed in, save it". Use attach:true instead for a Cloudflare/Turnstile-gated site. There is ' +
+  'no unattended login.';
+
 export async function sessionLogin(opts: LoginOptions): Promise<LoginResult> {
-  const mode: 'headless' | 'headed' = opts.headed ? 'headed' : 'headless';
+  if (!opts.headed) throw new Error(NOT_HEADED);
+  const mode = 'headed' as const;
   const out = sessionWritePath(opts.name);
   let browser: Browser | undefined;
   let button: DoneButton | undefined;
   let tracker: BrowserHandle | undefined;
   try {
-    browser = await chromium.launch({ headless: !opts.headed, ...STEALTH_LAUNCH });
+    browser = await chromium.launch({ headless: false, ...STEALTH_LAUNCH });
     // Registered so it is visible and dies with the server; NEVER idle-closed: a
     // human is logging in, with no time limit (src/lifetime.ts).
     const b = browser;
@@ -537,77 +532,38 @@ export async function sessionLogin(opts: LoginOptions): Promise<LoginResult> {
     });
     await page.goto(opts.loginUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
 
-    // An app URL usually REDIRECTS to the identity provider (apps.docusign.com/send
-    // → account.docusign.com/oauth/auth). Comparing against the caller's URL then
-    // reads that redirect as "left the login page" and completes instantly. Let the
-    // redirect chain settle and treat where we LAND as the real login page.
+    // Let the redirect chain to the identity provider settle first.
     await page.waitForLoadState('networkidle').catch(() => {});
-    const loginUrl = page.url() || opts.loginUrl;
-    if (loginUrl !== opts.loginUrl) log(`login page resolved: ${opts.loginUrl} → ${loginUrl}`);
 
     // Baseline for the auth-delta check below, taken AFTER landing on the login
     // page so cookies the site drops on arrival are already accounted for.
     const before = (await context.storageState()) as StorageState;
 
-    // Completion signal for a SAME-ORIGIN SPA login whose URL never changes
-    // (iCloud, and any app that keeps its pathname constant through sign-in): a
-    // newly issued auth-named cookie, the same authority the attach path already
-    // trusts (pollAttachedLogin / gainedAuthCookie). Consulted ONLY by the no-signal
-    // auto-detect fallback in waitForLogin — never when the caller gave an explicit
-    // successSignal, which stays authoritative.
-    const authGained = makeAuthCookieProbe(() => context.cookies(), before, loginUrl);
+    // The human logs in in the SEPARATE automation window this launched (not
+    // their everyday browser), and says when it is done with the button tab.
+    // Nothing here guesses: see login-done.ts for why. NO deadline on the stdio
+    // surface — a person typing a password, waiting for an SMS code and clicking
+    // through two SSO hops takes however long it takes. The wait ends when they
+    // press the button or when the window is gone (cancel).
+    //
+    // An absent `wait` is a DIRECT caller, not a surface: capped, never unbounded.
+    const wait = opts.wait ?? resolveHumanWait(opts.timeoutMs, 'local');
+    button = await startDoneButton(opts.name, async () =>
+      context.pages().filter((p) => !p.isClosed()).map((p) => p.url()),
+    );
+    const tab = await windowStartup(() => context.newPage());
+    await tab.goto(button.url, { waitUntil: 'domcontentloaded', timeout: 10_000 });
+    await page.bringToFront();
+    log(
+      `headed login for "${opts.name}" — a SEPARATE automation window opened; log in there, then press ` +
+        `"I'm signed in, save it" on its second tab` +
+        (wait.deadline === 'none' ? ' (no time limit; closing the window cancels)' : ''),
+    );
+    const cancel = watchDrivenWindow(browser, context, page, CANCELLED_DRIVEN);
+    await waitForButton(button, cancel, wait);
 
-    if (opts.headed) {
-      // The human logs in in the SEPARATE automation window this launched (not
-      // their everyday browser), and says when it is done with the button tab.
-      // Nothing here guesses: see login-done.ts for why. NO deadline on the stdio
-      // surface — a person typing a password, waiting for an SMS code and clicking
-      // through two SSO hops takes however long it takes. The wait ends when they
-      // press the button or when the window is gone (cancel).
-      //
-      // An absent `wait` is a DIRECT caller, not a surface: capped, never unbounded.
-      const wait = opts.wait ?? resolveHumanWait(opts.timeoutMs, 'local');
-      button = await startDoneButton(opts.name, async () =>
-        context.pages().filter((p) => !p.isClosed()).map((p) => p.url()),
-      );
-      const tab = await windowStartup(() => context.newPage());
-      await tab.goto(button.url, { waitUntil: 'domcontentloaded', timeout: 10_000 });
-      await page.bringToFront();
-      log(
-        `headed login for "${opts.name}" — a SEPARATE automation window opened; log in there, then press ` +
-          `"I'm signed in, save it" on its second tab` +
-          (wait.deadline === 'none' ? ' (no time limit; closing the window cancels)' : ''),
-      );
-      const cancel = watchDrivenWindow(browser, context, page, CANCELLED_DRIVEN);
-      await waitForButton(button, cancel, wait);
-    } else {
-      const sel = { ...DEFAULT_SELECTORS, ...opts.selectors };
-      const lookup = { envFile: opts.envFile };
-      const user = opts.credKeys ? getSecret(opts.credKeys.user, lookup) : undefined;
-      const pass = opts.credKeys ? getSecret(opts.credKeys.pass, lookup) : undefined;
-      if (!user || !pass)
-        throw new Error(
-          'missing credentials — credKeys not found in the project .env, secrets.env, or process.env (set credKeys / envFile)',
-        );
-      await page.fill(sel.user, user);
-      await page.fill(sel.pass, pass);
-      await Promise.all([
-        page.click(sel.submit).catch(() => page.keyboard.press('Enter')),
-        page.waitForLoadState('domcontentloaded').catch(() => {}),
-      ]);
-      // UNCHANGED: the credential path has no human in it, so a clock is the right
-      // instrument and 30s is still the default.
-      await waitForLogin(
-        page,
-        loginUrl,
-        opts.successSignal,
-        { deadline: 'capped', ms: opts.timeoutMs ?? 30_000 },
-        authGained,
-      );
-    }
-
-    // The wait heuristics can resolve while the human is still mid-login (see
-    // newCookies). Writing an anonymous storageState and reporting ok:true is the
+    // The human can press the button while still mid-login (see newCookies).
+    // Writing an anonymous storageState and reporting ok:true is the
     // worst outcome: every later web_fetch({session}) silently reads as a logged-out
     // visitor. Require evidence — no new cookies means no login happened.
     const after = (await context.storageState()) as StorageState;
@@ -618,11 +574,8 @@ export async function sessionLogin(opts: LoginOptions): Promise<LoginResult> {
       throw new CapturedTextError(
         `no session was captured — the browser gained no new cookies, so the login did not complete. ` +
           `Nothing was saved. The final URL is quarantined below. ` +
-          (opts.headed
-            ? `"I'm signed in, save it" was pressed before the login finished; retry and press it once ` +
-              `the site's own pages are on screen.`
-            : `If the site uses a multi-step login (email first, password/2FA after), pass a successSignal ` +
-              `naming something only visible AFTER login — e.g. a post-login URL fragment or on-page text.`),
+          `"I'm signed in, save it" was pressed before the login finished; retry and press it once ` +
+          `the site's own pages are on screen.`,
         `final URL: ${page.url()}`,
         page.url(),
       );
@@ -632,36 +585,6 @@ export async function sessionLogin(opts: LoginOptions): Promise<LoginResult> {
     await context.storageState({ path: out });
     const restriction = restrictCapturedArtifact(out); // secret: never readable by another account
     dropHumanCapture(out);
-
-    // SPA truth gate. When the login completed with NO caller marker and the URL never
-    // left the login page (the same-origin SPA path), a live-probe hit on a strong auth
-    // cookie is the ONLY completion evidence — and a transient handshake cookie can trip
-    // it and then be cleared before this write, persisting a logged-out session while the
-    // delta check above still counted "cookies gained". The durable proof is the artifact
-    // itself: it must carry a strong auth cookie for the login site, or the login had not
-    // finalized. (URL-change and marker completions never reach this branch, so no
-    // ordinary login is affected.)
-    // Only on the unattended credentials path: a human who pressed "saved" has
-    // already said the login finished, and many sites' login cookie is not
-    // auth-named (LinkedIn's li_at), so this gate would only refuse real logins.
-    if (!opts.headed && !opts.successSignal?.trim() && samePath(page.url(), loginUrl)) {
-      const saved = JSON.parse(fs.readFileSync(out, 'utf8')) as StorageState;
-      if (!artifactHasSiteAuthCookie(saved, loginUrl)) {
-        fs.rmSync(out, { force: true }); // never leave a logged-out artifact behind
-        // `loginUrl` here is the LANDED url (page.url() after the goto), so both
-        // it and the domain derived from it are page-influenced — they are
-        // reported below the sentence rather than inside it.
-        throw new CapturedTextError(
-          `login did not finalize — a same-origin SPA login (the URL never changed) completed but ` +
-            `the saved session carries no durable auth cookie for the login site, so it would read as ` +
-            `logged out. The URL and the site it was checked against are quarantined below. This usually ` +
-            `means the window closed before sign-in fully finished; retry and complete every step ` +
-            `(2FA + "trust this browser") until the app's own content is on screen.`,
-          `final URL: ${page.url()}\nauth cookie looked for on: ${siteDomain(loginUrl) || 'the site'}`,
-          page.url(),
-        );
-      }
-    }
 
     const hosts = [...new Set(gained.map((c) => (c.domain ?? '').replace(/^\./, '')))].filter(Boolean);
     log(`saved session "${opts.name}" → ${out} (${restriction}; ${gained.length} new cookies on ${hosts.join(', ')})`);
@@ -677,8 +600,8 @@ export async function sessionLogin(opts: LoginOptions): Promise<LoginResult> {
     };
   } catch (err) {
     // A CapturedTextError kept its two halves apart on the way here; every other
-    // failure on this path is server-authored (missing credentials, a bad
-    // selector, a filesystem error) and carries no captured half at all.
+    // failure on this path is server-authored (a cancel, a filesystem error) and
+    // carries no captured half at all.
     // sessionAttach has no equivalent branch on purpose: none of its throws read
     // anything from a page — they name a local profile dir or the caller's own
     // loginUrl.
@@ -1369,7 +1292,7 @@ export function clearanceSummary(state: StorageState): { expiresAt?: string; war
  * Google and Microsoft all ask for the email address on a page that has NO
  * password field, reached by redirecting to a different host AND path than the
  * one the caller passed. So `samePath()` reports "moved off the login page" and
- * `hasPasswordField()` reports "no login form present" — while the human is
+ * a password-field check reports "no login form present" — while the human is
  * still looking at step one of the login. A real login always issues at least
  * one new cookie.
  *
@@ -1386,10 +1309,9 @@ export function newCookies(before: StorageState, after: StorageState): NonNullab
 /**
  * Sign-in FLOW cookies: set by the login page itself before the human types anything
  * (CSRF, OAuth callback/state/nonce, PKCE verifier). By name they look like auth —
- * next-auth's `__Host-next-auth.csrf-token` matches both the `auth` and `token` arms of
- * isAuthCookieName — so an attach capture of chatgpt.com completed on page load and
- * saved a logged-out session reported ok:true. They are pre-login infrastructure:
- * never proof of login, and never a "real cookie change" for the settle fallback.
+ * next-auth's `__Host-next-auth.csrf-token` has both `auth` and `token` in it — so an
+ * attach capture of chatgpt.com once completed on page load and saved a logged-out
+ * session reported ok:true. They are pre-login infrastructure, never proof of login.
  */
 const PRE_LOGIN_FLOW_COOKIE = /csrf|xsrf|callback|nonce|pkce|code[-_.]?verifier|[-_.]state$/i;
 
@@ -1397,123 +1319,13 @@ const PRE_LOGIN_FLOW_COOKIE = /csrf|xsrf|callback|nonce|pkce|code[-_.]?verifier|
  * Cookies set BEFORE any login — dropped on first page load by the app, analytics
  * or the CDN. A new one of these is not evidence of authentication (an ASP.NET app
  * drops ASP.NET_SessionId and a Marketo _mkto_trk before the user has typed a
- * thing), so the attach auth-completion gate must ignore them.
+ * thing), so session_status's offline expiry verdict leaves them out.
  */
 export function isInfraCookieName(name: string): boolean {
   if (PRE_LOGIN_FLOW_COOKIE.test(name)) return true;
   return /^(?:_mkto_trk|marketo|__cf|cf_|_ga(?:$|_)|_gid|_gcl|_hj|optimizely|ai_session|ai_user|srv_id|cookiesession\d*|_fbp|_uetsid|_uetvid|visitor|_pk_|s_|utag_)/i.test(
     name,
   );
-}
-
-/**
- * A cookie NAME that looks like a real authentication ticket/token (forms-auth,
- * ASP.NET Core auth, an identity/JWT/bearer/login token). Excludes the pre-login
- * ASP.NET_SessionId, which exists before the user authenticates.
- */
-export function isAuthCookieName(name: string): boolean {
-  if (/^ASP\.NET_SessionId$/i.test(name)) return false;
-  if (PRE_LOGIN_FLOW_COOKIE.test(name)) return false;
-  return /aspxauth|\.aspnet\.|\.aspnetcore|fedauth|identity|\bauth\b|token|jwt|bearer|logintoken/i.test(name);
-}
-
-/**
- * The signal attach-login completes on — the same "a real login issues a new
- * cookie" authority the driven path uses (see newCookies), adapted for a passive
- * poll. Returns the name of a gained cookie that proves login, else null:
- *   • a STRONG auth-named cookie (isAuthCookieName) counts the instant it appears;
- *   • any other NON-infra new cookie counts only once `settled` (past the pre-login
- *     cookie-settle window), so a late CSRF/analytics drop cannot false-complete.
- * `before`/`after` are (domain|name) key sets for the login site's own cookies.
- */
-export function gainedAuthCookie(before: Set<string>, after: Set<string>, settled: boolean): string | null {
-  let fallback: string | null = null;
-  for (const k of after) {
-    if (before.has(k)) continue;
-    const name = k.slice(k.indexOf('|') + 1);
-    if (isInfraCookieName(name)) continue;
-    if (isAuthCookieName(name)) return name;
-    if (settled && fallback === null) fallback = name;
-  }
-  return fallback;
-}
-
-// How long a strong auth cookie must persist CONTINUOUSLY before the driven SPA path
-// treats it as a finalized login. A multi-redirect sign-in (iCloud's) sets transient
-// auth-named cookies mid-handshake and then clears them; the durable session ticket is
-// issued only once the login truly finalizes and then stays. Requiring continuous
-// presence across this window is what tells the two apart — a flapping handshake cookie
-// resets the timer, a settled ticket clears it. Generous because the cost is a one-time
-// few-second wait on a capture a human is already sitting through.
-const AUTH_COOKIE_SETTLE_MS = 4000;
-
-/**
- * The completion probe the DRIVEN capture path (sessionLogin) uses to recognise a
- * SAME-ORIGIN SPA login — iCloud, and any app that keeps its URL constant through
- * sign-in — where waitPastLogin's pathname-change test can never fire. It reuses the
- * exact authority the attach path trusts (gainedAuthCookie over the login site's own
- * cookies), in STRONG-ONLY form (`settled` = false): an auth-NAMED ticket completes it,
- * while an opaque analytics/CSRF cookie never does. On the driven path waitPastLogin
- * still governs the URL-change case, so the loose opaque-cookie fallback is deliberately
- * withheld here. STRONG-only is also the real safety boundary for cross-origin-iframe
- * auth (iCloud): waitPastLogin's "password field is gone" gate cannot see an iframe
- * form, so completion there rests entirely on an auth-NAMED ticket.
- *
- * DURABILITY, not mere presence. A multi-redirect sign-in issues transient auth-named
- * cookies during the handshake and clears them before the login finalizes — completing
- * on one of those saves an unauthenticated session (measured on iCloud: the cookie that
- * tripped the probe was gone by save time). So the probe fires only after a strong auth
- * cookie has been present CONTINUOUSLY for AUTH_COOKIE_SETTLE_MS: a cookie that flaps or
- * is replaced resets the clock, and only a settled ticket clears it. sessionLogin adds a
- * second, decisive gate — the PERSISTED artifact must still carry that cookie.
- *
- * `before` is the pre-login cookie floor (context.storageState() taken after landing on
- * the login page); `cookiesNow` reads the live jar each poll. Both are filtered to the
- * login site's own domain, matching pollAttachedLogin's scoping.
- */
-export function makeAuthCookieProbe(
-  cookiesNow: () => Promise<Array<{ domain?: string; name?: string }>>,
-  before: StorageState,
-  loginUrl: string,
-  now: () => number = () => Date.now(), // injectable clock so the durability logic is unit-testable
-): () => Promise<boolean> {
-  const reg = siteDomain(loginUrl);
-  const onSite = (host: string) => {
-    const h = (host ?? '').replace(/^\./, '').toLowerCase();
-    return !!reg && (h === reg || h.endsWith('.' + reg));
-  };
-  const key = (c: { domain?: string; name?: string }) =>
-    `${(c.domain ?? '').replace(/^\./, '').toLowerCase()}|${c.name ?? ''}`;
-  const base = new Set((before.cookies ?? []).filter((c) => onSite(c.domain ?? '')).map(key));
-  let trackedKey: string | null = null; // the auth cookie whose continuous presence we are timing
-  let firstSeen = 0;
-  return async () => {
-    const jar = (await cookiesNow()).filter((c) => onSite(c.domain ?? ''));
-    const names = new Set(jar.map(key));
-    const gained = gainedAuthCookie(base, names, false); // strong-named only; returns the cookie NAME
-    if (!gained) {
-      trackedKey = null; // no auth cookie present → nothing to time
-      return false;
-    }
-    const gainedKey = [...names].find((k) => k.slice(k.indexOf('|') + 1) === gained) ?? null;
-    if (gainedKey !== trackedKey) {
-      trackedKey = gainedKey; // a new/replaced auth cookie → restart the durability clock
-      firstSeen = now();
-      return false;
-    }
-    return now() - firstSeen >= AUTH_COOKIE_SETTLE_MS;
-  };
-}
-
-/** Does the persisted storageState carry a strong auth cookie for `loginUrl`'s own domain? */
-function artifactHasSiteAuthCookie(state: StorageState, loginUrl: string): boolean {
-  const reg = siteDomain(loginUrl);
-  if (!reg) return false;
-  return (state.cookies ?? []).some((c) => {
-    const h = (c.domain ?? '').replace(/^\./, '').toLowerCase();
-    const onSite = h === reg || h.endsWith('.' + reg);
-    return onSite && isAuthCookieName(c.name ?? '');
-  });
 }
 
 /**
@@ -1889,213 +1701,6 @@ function samePath(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
-/**
- * Does `sig` identify the page we LANDED on, read as a post-login URL marker?
- *
- * Matched against origin+pathname, never the query string. An OAuth login page
- * carries its own callback in the query — DocuSign's is
- * `…/oauth/auth?redirect_uri=https%3A%2F%2Fapps.docusign.com%2Fauthenticate` —
- * so a perfectly sensible marker like "apps.docusign.com" is already present on
- * the login page and matches instantly. A marker describes where the human ends
- * up, not what is embedded in the URL of where they are.
- *
- * The samePath() guard is kept for the case the marker names the login host
- * itself: the flow may walk several paths on that host before it is done.
- */
-export function urlMarkerHit(currentUrl: string, sig: string, loginUrl: string): boolean {
-  const bare = (u: string) => {
-    try {
-      const { origin, pathname } = new URL(u);
-      return (origin + pathname).toLowerCase();
-    } catch {
-      return u.toLowerCase();
-    }
-  };
-  if (!bare(currentUrl).includes(sig.toLowerCase())) return false;
-  return !samePath(currentUrl, loginUrl);
-}
-
-/** Is a password field still on the page? (⇒ almost certainly still the login form.) */
-async function hasPasswordField(page: PwPage): Promise<boolean> {
-  return (await page.locator('input[type="password"]').count().catch(() => 0)) > 0;
-}
-
-/**
- * Generic "the human got past the login page" detector — no marker needed.
- * Success = the password field is gone AND the URL is no longer the login page,
- * held stable briefly so a mid-redirect flicker doesn't false-trigger. Rejects
- * on timeout so it never counts as success in the race.
- */
-async function waitPastLogin(
-  page: PwPage,
-  loginUrl: string,
-  wait: WaitBudget,
-  authGained?: () => Promise<boolean>,
-  cancel?: CaptureCancel,
-): Promise<void> {
-  const deadline = deadlineOf(wait);
-  let stableSince = 0;
-  // `cancel.cancelled()` is in the loop condition, not just in the race: with an
-  // unbounded budget the loser of Promise.race would otherwise keep polling a dead
-  // page for the life of the process — one spinning loop per cancelled capture.
-  while (Date.now() < deadline && !cancel?.cancelled()) {
-    const url = page.url();
-    const movedOff = !samePath(url, loginUrl);
-    const noPassword = !(await hasPasswordField(page).catch(() => false));
-    // A same-origin SPA login (iCloud, and any app that keeps its URL constant
-    // through sign-in) never changes pathname, so movedOff alone can never fire.
-    // A freshly issued auth cookie is the equivalent "past the login" proof — the
-    // same authority the attach path trusts. Requiring the password field to be gone
-    // guards the pre-submit window for a MAIN-FRAME credential form; when that form
-    // lives in a cross-origin iframe (iCloud's does), this locator cannot see it, so
-    // the guard is absent there and safety rests on makeAuthCookieProbe's STRONG-name-
-    // only detection — an auth-named ticket the IdP issues only AFTER authentication.
-    const pastLogin = movedOff || (authGained ? await authGained().catch(() => false) : false);
-    if (noPassword && pastLogin) {
-      if (!stableSince) stableSince = Date.now();
-      else if (Date.now() - stableSince >= 1500) return;
-    } else {
-      stableSince = 0;
-    }
-    // A plain sleep, NOT page.waitForTimeout: on a closed page that rejects at once,
-    // and its .catch() would turn this poll into a tight CPU loop.
-    await sleep(500);
-  }
-  if (cancel?.cancelled()) throw new LoginCancelledError(CANCELLED_DRIVEN);
-  throw new Error('waitPastLogin: timed out');
-}
-
-/**
- * Wait for a successful login, robust to how the caller (often a human or an
- * LLM) phrased the confirmation. Races several interpretations; the first to
- * resolve wins. On total timeout, throws a DIAGNOSTIC error (final URL, page
- * title, whether a login form is still showing, how the marker was read) rather
- * than the opaque AggregateError "All promises were rejected".
- */
-async function waitForLogin(
-  page: PwPage,
-  loginUrl: string,
-  signal: string | undefined,
-  wait: WaitBudget,
-  authGained?: () => Promise<boolean>,
-  cancel?: CaptureCancel,
-): Promise<void> {
-  const sig = signal?.trim();
-  const timeout = pwTimeout(wait); // 0 == no Playwright timeout, for an unbounded budget
-  // The generic heuristic is a FALLBACK, not a co-equal racer. Multi-step logins
-  // walk through several pages that all satisfy it — DocuSign goes
-  // /oauth/auth → /username for email entry: new path, no password field, so
-  // waitPastLogin() calls it done while the human is still on step one. Under
-  // Promise.any the loosest signal always wins, which silently defeats the very
-  // marker the caller supplied to prevent that. When the caller has said what
-  // success looks like, only that counts; a marker that never matches must
-  // surface as a diagnostic timeout, not as a wrong success.
-  //
-  // authGained is the SPA-login completion signal (a new auth cookie) and it rides
-  // with the fallback for the same reason: it is consulted only when the caller gave
-  // no marker, so an explicit successSignal stays the sole authority.
-  const arms: Promise<unknown>[] = sig ? [] : [waitPastLogin(page, loginUrl, wait, authGained, cancel)];
-  if (sig) {
-    // (a) CSS/XPath/Playwright-engine selector, (b) visible text, (c) URL
-    // substring — but guarded so the login URL itself never counts (D).
-    arms.push(page.waitForSelector(sig, { timeout }).then(() => {}));
-    arms.push(
-      page
-        .getByText(sig)
-        .first()
-        .waitFor({ timeout })
-        .then(() => {}),
-    );
-    arms.push(
-      page
-        .waitForURL((u) => urlMarkerHit(u.toString(), sig, loginUrl), { timeout })
-        .then(() => {}),
-    );
-  }
-  // The cancel arm is RACED, never added to Promise.any: `any` waits for every arm
-  // to reject, so a cancel inside it would sit behind a marker arm that (unbounded)
-  // never settles. Promise.race lets the end signal win the instant it fires.
-  const completed = Promise.any(arms).then(() => {});
-  try {
-    await (cancel ? Promise.race([completed, cancel.promise]) : completed);
-  } catch (err) {
-    // "The window was closed" is not a diagnosis of the site — report it as itself.
-    const stopped = cancellation(err);
-    if (stopped) throw stopped;
-    throw await loginDiagnostic(page, loginUrl, sig, wait);
-  }
-}
-
-/**
- * Build an actionable timeout message instead of "All promises were rejected".
- *
- * Returns the error rather than a string, because the diagnosis has two
- * provenances and a string can only carry one. The advice — "complete the login
- * in THAT window", "pass a successSignal" — is this server's, and is meant to be
- * ACTED on; the final URL and the page's `<title>` are the page's, and the title
- * in particular is free-form attacker text on a hostile login page. The second
- * kind is carried in `captured` and fenced at the MCP boundary; it is never
- * spliced into the first.
- */
-async function loginDiagnostic(
-  page: PwPage,
-  loginUrl: string,
-  signal: string | undefined,
-  wait: WaitBudget,
-): Promise<CapturedTextError> {
-  let url = '';
-  let title = '';
-  let pw = false;
-  try {
-    url = page.url();
-  } catch {
-    /* page may be gone */
-  }
-  try {
-    title = await page.title();
-  } catch {
-    /* ignore */
-  }
-  try {
-    pw = await hasPasswordField(page);
-  } catch {
-    /* ignore */
-  }
-  // The old form was `final URL: ${url} (“${title}”)` inside this list — one
-  // string, two authors, with the title's boundary marked by curly quotes a page
-  // can simply type into its own <title>. What is observed goes below; what is
-  // advised stays here.
-  const parts = [
-    // An unbounded wait cannot have "timed out" — it ended because a completion arm
-    // failed, so the sentence must not claim a clock that was never set.
-    wait.deadline === 'capped'
-      ? `login capture timed out after ${Math.round(wait.ms / 1000)}s`
-      : 'the login capture ended without a completion signal',
-    'the final URL and page title observed at that moment are quarantined below',
-  ];
-  const observed = [`final URL: ${url || 'unknown'}`];
-  if (title) observed.push(`page title: ${title}`);
-  if (pw) {
-    parts.push(
-      'the page still shows a login form — a SEPARATE automation window was opened for this capture; ' +
-        'complete the login in THAT window (not your everyday browser), then it saves automatically',
-    );
-  } else if (samePath(url, loginUrl)) {
-    parts.push(
-      'the URL never left the login page and no new auth cookie was detected — for a single-page app whose ' +
-        'URL does not change on sign-in, pass a successSignal naming an element or text visible only after ' +
-        'login, or use attach:true',
-    );
-  }
-  if (signal) {
-    parts.push(
-      `the success marker ${JSON.stringify(signal)} never matched as a selector, visible text, or a ` +
-        'changed-URL substring — verify it against the post-login page, or omit it in headed mode to auto-detect',
-    );
-  }
-  return new CapturedTextError(parts.join('; ') + '.', observed.join('\n'), url);
-}
-
 // ── in-flight human captures ──────────────────────────────────────────────────
 // A human login can outlive the CALL that started it. Claude Code aborts a tool
 // call that stays silent (MEASURED 2026-09-29 on Claude Code 2.1.284: a silent call
@@ -2192,7 +1797,7 @@ function closeCapture(rec: CaptureProgress, state: CaptureState): void {
 function captureMode(opts: LoginOptions): LoginResult['mode'] {
   if (opts.challenge) return 'challenge';
   if (opts.attach) return 'attach';
-  return opts.headed ? 'headed' : 'headless';
+  return 'headed';
 }
 
 /**
@@ -2488,10 +2093,9 @@ const loginDefinition: Tool = {
     'and let the person handle it. The window opens with a second tab holding an "I\'m signed in, ' +
     'save it" button: the human logs in however the site needs (other sites, email links, 2FA) and ' +
     'presses it, and the session is saved then. Nothing guesses when a login is done. On the stdio ' +
-    'surface there is no time limit; closing the window cancels. successSignal applies only to the ' +
-    'unattended credKeys login. ' +
-    "Credentials are looked up by credKeys name in the project's ./.env (or envFile), then the " +
-    'user-scoped secrets.env, then process.env. Tokens are never echoed back. ' +
+    'surface there is no time limit; closing the window cancels. headed:true (or attach:true) is ' +
+    'required: there is no unattended login, and credKeys/envFile (a stored password typed into the ' +
+    'form) are retired and refused. Credentials never pass through the model; tokens are never echoed back. ' +
     'For a site fronted by Cloudflare/Turnstile or a similar human check, including one embedded in ' +
     'the login form (e.g. dash.cloudflare.com, chatgpt.com), use attach:true FROM THE START: the ' +
     'headed automation window is rejected by these checks. attach:true opens a real Chrome window ' +
@@ -2513,10 +2117,8 @@ const loginDefinition: Tool = {
       successSignal: {
         type: 'string',
         description:
-          'OPTIONAL, unattended credKeys login only: a CSS/XPath selector, the visible text of a ' +
-          'post-login element (e.g. "Sign out"), or a substring of the post-login URL. Whatever form ' +
-          'you give, all three interpretations are tried. Ignored when headed or attach: there the ' +
-          'human presses "I\'m signed in, save it".',
+          'Ignored. Accepted so older calls still validate: the human presses "I\'m signed in, save it" ' +
+          'when the login is done.',
       },
       headed: {
         type: 'boolean',
@@ -2531,7 +2133,7 @@ const loginDefinition: Tool = {
           'Playwright-driven browser. Use for Cloudflare/Turnstile-gated sites whose challenge loops ' +
           'under automation. A real Chrome window opens; the human clears the challenge, logs in and ' +
           'presses "I\'m signed in, save it" on its second tab, then the session is read out ' +
-          'passively. Ignores successSignal/credKeys.',
+          'passively.',
       },
       profile: {
         type: 'string',
@@ -2561,26 +2163,18 @@ const loginDefinition: Tool = {
         type: 'number',
         description:
           'Optional timeout cap in ms. On the stdio surface, headed and attach modes wait indefinitely ' +
-          'by default (the human takes as long as they need). On HTTP surfaces the default is 300000. ' +
-          'Headless credKeys mode defaults to 30000 everywhere.',
+          'by default (the human takes as long as they need). On HTTP surfaces the default is 300000.',
       },
       credKeys: {
         type: 'object',
         description:
-          'Dotenv key names for credentials, e.g. {user:"ACME_USER",pass:"ACME_PASS"} — resolved ' +
-          "from the project's .env, then secrets.env, then process.env. Only these keys are read.",
+          'RETIRED: a call carrying it is refused. Auto-login from stored passwords is gone; capture the ' +
+          'session with headed:true and let the human sign in.',
         properties: { user: { type: 'string' }, pass: { type: 'string' } },
       },
       envFile: {
         type: 'string',
-        description:
-          'Path to the dotenv file holding the credKeys values. Default: ./.env in the working ' +
-          'directory (the consuming project), falling back to the user-scoped secrets.env.',
-      },
-      selectors: {
-        type: 'object',
-        description: 'Optional field selectors {user,pass,submit} if the defaults do not match.',
-        properties: { user: { type: 'string' }, pass: { type: 'string' }, submit: { type: 'string' } },
+        description: 'RETIRED with credKeys: a call carrying it is refused. Use headed:true.',
       },
       lease: LEASE_PROPERTY,
     },
@@ -2611,21 +2205,43 @@ function reservedName(name: string): CallToolResult | undefined {
   };
 }
 
+/**
+ * credKeys/envFile auto-login was retired on 2026-11-28 (every login is the human's,
+ * in a window). The schema still accepts both, so the call reaches this text instead
+ * of a validation error. Static on purpose: it names no key, no path from the call
+ * and no value, and nothing reads any file to build it.
+ */
+export const CREDKEYS_RETIRED =
+  'credKeys/envFile auto-login is retired: e2e-proof-mcp no longer types a stored password into a login ' +
+  'form, so nothing was opened and nothing was read. Capture the session with ' +
+  'session_login({name, loginUrl, headed:true}) instead: a separate window opens and the human signs in ' +
+  'there (attach:true for a Cloudflare/Turnstile-gated site). If a secrets.env is still on disk ' +
+  '(~/.config/e2e-proof-mcp/secrets.env, or %APPDATA%\\e2e-proof-mcp\\secrets.env on Windows), delete it ' +
+  'yourself: it holds plaintext passwords, and no login uses it any more.';
+
+/** A retired credKeys/envFile call, as a tool error. Checked first: nothing else about such a call matters. */
+function retiredRefusal(args: Record<string, unknown>): CallToolResult | undefined {
+  if (args.credKeys == null && args.envFile == null) return undefined;
+  return { content: [{ type: 'text', text: `Error: ${CREDKEYS_RETIRED}` }], isError: true };
+}
+
+/** No human mode asked for. Checked after the name/lease/profile refusals, which say something more specific. */
+function notHeadedRefusal(args: Record<string, unknown>): CallToolResult | undefined {
+  if (args.headed || args.attach) return undefined;
+  return { content: [{ type: 'text', text: `Error: ${NOT_HEADED}` }], isError: true };
+}
+
 async function loginHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
-  const refused = refusal(args) ?? profileRefusal(args, ctx);
+  const refused = retiredRefusal(args) ?? refusal(args) ?? profileRefusal(args, ctx) ?? notHeadedRefusal(args);
   if (refused) return refused;
   const opts: LoginOptions = {
     name: String(args.name ?? ''),
     loginUrl: String(args.loginUrl ?? ''),
-    successSignal: args.successSignal != null ? String(args.successSignal) : undefined,
     headed: Boolean(args.headed),
     attach: Boolean(args.attach),
     profile: args.profile != null ? (String(args.profile) as LoginOptions['profile']) : undefined,
     profileDirectory: args.profileDirectory != null ? String(args.profileDirectory) : undefined,
     timeoutMs: args.timeoutMs != null ? Number(args.timeoutMs) : undefined,
-    credKeys: args.credKeys as LoginOptions['credKeys'],
-    envFile: args.envFile ? String(args.envFile) : undefined,
-    selectors: args.selectors as LoginOptions['selectors'],
     trust: ctx?.trust, // from the server, never from args; the engine re-checks 'system' against it
   };
   // Only the handler knows the SURFACE, so only the handler can grant an unbounded

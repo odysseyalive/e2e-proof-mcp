@@ -540,3 +540,36 @@ test('real: a loopback server that starts listening ~1.5s after navigate is reac
     await s.close();
   }
 });
+
+// ── secrets.env values in a real browser_* result, and no typing by key name ───
+// Upstream is no longer handed `secrets` (retired 2026-11-28 with credKeys), so it
+// neither redacts nor types a value by its key name; the server's call handler
+// redacts instead (src/index.ts, redactSecretValues). A TEMP secrets.env only.
+test('real: a secrets.env value shown on a page comes back redacted, and browser_type types a key NAME literally', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+  const w = world();
+  const value = 'leftover-pass-4f9c2e71';
+  const secrets = path.join(w.top, 'secrets.env');
+  fs.writeFileSync(secrets, `SITE_PASS=${value}\n`);
+  fs.writeFileSync(path.join(w.project, 'shows-secret.html'), `<title>shows</title><p>the password is ${value}</p><input id="pw" aria-label="pw">`);
+  const prev = process.env.E2E_PROOF_MCP_SECRETS;
+  process.env.E2E_PROOF_MCP_SECRETS = secrets;
+  const s = await realServer(w);
+  try {
+    await s.call('browser_navigate', { url: pathToFileURL(path.join(w.project, 'shows-secret.html')).href });
+    const snap = await s.call('browser_snapshot', {});
+    assert.ok(!text(snap).includes(value), 'the value never reaches the model');
+    assert.match(text(snap), /the password is \[redacted secrets\.env value\]/, text(snap));
+    const ref = /textbox "pw"[^\n]*\[ref=(\w+)\]/.exec(text(snap))?.[1];
+    assert.ok(ref, `a ref for the input: ${text(snap)}`);
+    const typeRes = await s.call('browser_type', { element: 'pw', target: ref, text: 'SITE_PASS' });
+    assert.ok(!typeRes.isError, `browser_type ran: ${text(typeRes)}`);
+    const typed = await s.call('browser_evaluate', { function: '() => document.getElementById("pw").value' });
+    // Typing-by-key would have put the VALUE in the field, which would read back as the label.
+    assert.match(text(typed), /"SITE_PASS"/, `the key name was typed literally: ${text(typed)}`);
+    assert.doesNotMatch(text(typed), /redacted secrets\.env value/);
+  } finally {
+    await s.close();
+    if (prev === undefined) delete process.env.E2E_PROOF_MCP_SECRETS;
+    else process.env.E2E_PROOF_MCP_SECRETS = prev;
+  }
+});

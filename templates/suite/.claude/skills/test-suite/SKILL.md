@@ -47,7 +47,7 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 
 - [ ] `e2e-suite.config.json` → `env.up` / `env.down` / `verifyUrl` / `verifyAbsent`
       (what "test mode" means for __PROJECT_NAME__, if anything)
-- [ ] Capture the login once: `session_login({ name: "__SESSION_NAME__", loginUrl: …, successSignal: …, headed: true })`
+- [ ] Capture the login once: `session_login({ name: "__SESSION_NAME__", loginUrl: …, headed: true })`
 - [ ] Replace `tests/example.spec.ts` with real specs
 - [ ] Document project fixtures/test data conventions here (IDs, seed scripts, cleanup
       boundaries — keep them in THIS repo, never in shared tooling)

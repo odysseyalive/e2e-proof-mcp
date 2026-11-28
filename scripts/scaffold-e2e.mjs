@@ -62,7 +62,7 @@ function main() {
         `  cd ${opts.out}\n` +
         `  npm install -D @playwright/test && npx playwright install chromium\n` +
         `  # capture the login once (from Claude Code):\n` +
-        `  #   session_login({ name: "${opts.session}", loginUrl, successSignal, headed: true })\n` +
+        `  #   session_login({ name: "${opts.session}", loginUrl, headed: true })\n` +
         `  BASE_URL=http://localhost:3000 npm run test:e2e\n\n` +
         `${scripts}\n${E2E_RUN_NOTE}\n\n` +
         `See the generated e2e README for CI injection and security notes.`,

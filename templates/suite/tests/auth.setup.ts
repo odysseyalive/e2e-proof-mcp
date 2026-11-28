@@ -19,7 +19,7 @@ function recaptureHint(): string {
   return (
     `Capture or refresh it with the e2e-proof-mcp tools, then re-run:\n` +
     `  session_login({ name: "${SESSION_NAME}", loginUrl: "<login URL>", ` +
-    `successSignal: "<post-login selector or URL>", headed: true })  // headed:true for 2FA/SSO\n` +
+    `headed: true })  // headed:true for 2FA/SSO\n` +
     `  session_status({ name: "${SESSION_NAME}", probeUrl: "<an authenticated URL>" })  // confirm still valid\n` +
     `Or point STORAGE_STATE at a storageState file directly (e.g. a CI secret).`
   );

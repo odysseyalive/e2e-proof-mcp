@@ -57,7 +57,7 @@ import path from 'node:path';
 
 import { dropTempProfile, launchOnPool, type ProfilePool } from './browser.js';
 import { trackBrowser, type BrowserHandle } from './lifetime.js';
-import { loadSecrets, sessionFilePath } from './secrets.js';
+import { sessionFilePath } from './secrets.js';
 import { cacheBase, statePath } from './state-path.js';
 import {
   BROWSER_CHANNEL,
@@ -241,7 +241,10 @@ export const BROWSER_POOL: ProfilePool = {
 
 /**
  * Build the @playwright/mcp config. Only what upstream applies to a context it is
- * handed: the stealth init script, secrets, and the egress block. The launch
+ * handed: the stealth init script and the egress block. No `secrets`: upstream
+ * would let browser_type type a secrets.env value by its key name, which is the
+ * model entering a credential, and every login is now the human's in a window
+ * (credKeys auto-login retired 2026-11-28). The launch
  * itself is ours (see `launchBrowser`), so there is no `isolated`/`userDataDir`
  * here: upstream would reject `isolated` alongside a context getter.
  */
@@ -251,7 +254,6 @@ export function upstreamConfig() {
       browserName: 'chromium' as const,
       initScript: [stealthInitFile()],
     },
-    secrets: loadSecrets(),
     // Upstream's file guard is all or nothing: off, it refused every file: URL and
     // every path outside the cwd, the session scratchpad included; on, it allows the
     // whole disk. The real check is src/file-roots.ts, which every surface's call

@@ -2,7 +2,8 @@
 // T1 acceptance — session_login / session_status round-trip vs a fake-login
 // localhost app. Deterministic (localhost, headless, no external network).
 // Asserts: storageState written at mode 600, tokens never echoed, fresh / stale
-// / missing / unreachable, and project-.env credential precedence. Run: node --test
+// / missing / unreachable, and that retired credKeys/envFile auto-login is refused
+// before anything starts. Run: node --test
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -20,14 +21,16 @@ process.env.E2E_PROOF_MCP_SESSIONS = path.join(TMP, 'sessions');
 process.env.E2E_PROOF_MCP_SECRETS = path.join(TMP, 'secrets.env');
 process.env.E2E_PROOF_MCP_LOGIN_PROFILES = path.join(TMP, 'login-profiles');
 process.env.E2E_PROOF_MCP_READ_PROFILES = path.join(TMP, 'read-profiles');
+// A secrets.env left over from before credKeys was retired: nothing may read a
+// login out of it, and the retirement refusal must never echo or delete it.
 fs.writeFileSync(
   process.env.E2E_PROOF_MCP_SECRETS,
   'DEMO_USER=demo\nDEMO_PASS=secret\nDEMO_BADPASS=wrong\n',
 );
 
-const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, clearanceSummary, wallUp, newCookies, siteCookies, urlMarkerHit, isInfraCookieName, isAuthCookieName, gainedAuthCookie, makeAuthCookieProbe, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool } =
+const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED } =
   await import('../dist/tools/session.js');
-const { getSecret, ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
+const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
   await import('../dist/secrets.js');
 
 /** Read once, before any test fakes it, so a leaked fake is detectable. */
@@ -151,6 +154,13 @@ function startApp() {
       );
       return;
     }
+    // What a finished human login leaves behind, minted with no form at all: the
+    // headless-chrome fixture loads this and presses the save button. Nothing types.
+    if (req.url === '/autologin') {
+      res.writeHead(302, { 'Set-Cookie': 'sid=ok; Path=/', Location: '/app' });
+      res.end();
+      return;
+    }
     if (req.method === 'POST' && req.url === '/login') {
       let body = '';
       req.on('data', (c) => (body += c));
@@ -235,15 +245,39 @@ test.after(() => {
   fs.rmSync(TMP, { recursive: true, force: true });
 });
 
-test('session_login captures an owner-only session (mode 600; win32: one-ACE protected owner DACL) without echoing tokens', async () => {
-  const r = await sessionLogin({
-    name: 'demo',
-    loginUrl: `${base}/login`,
-    successSignal: 'h1',
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' },
-  });
+// ── a SAVED capture, end to end, with the human's press and no credentials ─────
+// scripts/fixtures/headless-chrome.mjs is a real headless Chromium launched with the
+// attach arguments; it loads /autologin (which sets the cookie a finished login
+// leaves) and presses "I'm signed in, save it". Replaces the retired credKeys path
+// these tests used to mint a session with. POSIX only (the fixture's shebang).
+const HEADLESS_CHROME = fileURLToPath(new URL('./fixtures/headless-chrome.mjs', import.meta.url));
+const skipNoShebang = process.platform === 'win32' ? 'POSIX only: win32 cannot exec the fixture\'s shebang' : false;
+
+async function withHeadlessChrome(fn) {
+  const prevPath = process.env.E2E_PROOF_MCP_CHROME_PATH;
+  const prevPress = process.env.PWMCP_HEADLESS_PRESS_ON;
+  process.env.E2E_PROOF_MCP_CHROME_PATH = HEADLESS_CHROME;
+  process.env.PWMCP_HEADLESS_PRESS_ON = '/app';
+  try {
+    return await fn();
+  } finally {
+    if (prevPath === undefined) delete process.env.E2E_PROOF_MCP_CHROME_PATH;
+    else process.env.E2E_PROOF_MCP_CHROME_PATH = prevPath;
+    if (prevPress === undefined) delete process.env.PWMCP_HEADLESS_PRESS_ON;
+    else process.env.PWMCP_HEADLESS_PRESS_ON = prevPress;
+  }
+}
+
+/** One human-pressed capture of the test app, saved under `name`. Bounded: a broken fixture fails in 30s. */
+const humanCapture = (name) =>
+  withHeadlessChrome(() =>
+    sessionAttach({ name, loginUrl: `${base}/autologin`, attach: true, profile: 'temp', trust: 'stdio', timeoutMs: 30_000 }),
+  );
+
+test('session_login captures an owner-only session (mode 600; win32: one-ACE protected owner DACL) without echoing tokens', { skip: skipNoShebang }, async () => {
+  const r = await humanCapture('demo');
   assert.equal(r.ok, true, r.error ?? 'login ok');
-  assert.equal(r.mode, 'headless');
+  assert.equal(r.mode, 'attach');
   assert.ok(fs.existsSync(r.path), 'storageState file written');
   assertOwnerOnly(r.path);
   // Tool result must never echo cookie/token values.
@@ -358,7 +392,7 @@ test('win32 contract (faked platform): reassertOwnerOnly warns on stderr and nev
 // under the fake. Faking the platform around the whole sessionLogin would be
 // unsound for exactly that reason. The counters prove the window opened and
 // closed once, where claimed.
-test('capture fails LOUD when the owner-only step fails: artifact deleted, ok:false, "session not saved"', { skip: WIN32_FAILURE_PATH_SKIP }, async () => {
+test('capture fails LOUD when the owner-only step fails: artifact deleted, ok:false, "session not saved"', { skip: WIN32_FAILURE_PATH_SKIP || skipNoShebang }, async () => {
   const name = 'aclfail';
   const artifact = path.join(process.env.E2E_PROOF_MCP_SESSIONS, `${name}.json`);
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -382,12 +416,7 @@ test('capture fails LOUD when the owner-only step fails: artifact deleted, ok:fa
   };
   let r;
   try {
-    r = await sessionLogin({
-      name,
-      loginUrl: `${base}/login`,
-      successSignal: 'h1',
-      credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' },
-    });
+    r = await humanCapture(name);
   } finally {
     fs.chmodSync = chmodSync;
     fs.rmSync = rmSync;
@@ -402,120 +431,6 @@ test('capture fails LOUD when the owner-only step fails: artifact deleted, ok:fa
   assert.match(r.error ?? '', /so it was deleted rather than left readable by others/);
   assert.equal(fs.existsSync(artifact), false, 'the unrestricted artifact is gone');
   assert.ok(!JSON.stringify(r).includes('sid=ok'), 'no cookie token in the failure either');
-});
-
-test('session_login: auto-detects login with NO successSignal (moved past login page)', async () => {
-  // A: omit successSignal entirely — success is detected because after POST the
-  // app lands on /app (different path, no password field).
-  const r = await sessionLogin({
-    name: 'nosignal',
-    loginUrl: `${base}/login`,
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' },
-  });
-  assert.equal(r.ok, true, r.error ?? 'login ok without a marker');
-  assert.ok(fs.existsSync(r.path), 'storageState written');
-});
-
-test('session_login: auto-detects a SAME-ORIGIN SPA login whose URL never changes', async () => {
-  // Regression for the iCloud class of app: the pathname stays /spa through sign-in,
-  // so the URL-change heuristic (waitPastLogin's movedOff) can NEVER fire. Before the
-  // fix this timed out even though login plainly succeeded. Completion must instead
-  // come from the newly issued auth-named cookie, with NO successSignal supplied.
-  const r = await sessionLogin({
-    name: 'spa',
-    loginUrl: `${base}/spa`,
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' },
-    timeoutMs: 15_000,
-  });
-  assert.equal(r.ok, true, r.error ?? 'SPA login auto-detected via the auth-cookie signal');
-  assert.ok(fs.existsSync(r.path), 'storageState written');
-  assert.match(fs.readFileSync(r.path, 'utf8'), /X-APPLE-WEBAUTH-TOKEN/, 'the auth cookie was captured');
-});
-
-// Regression for the iCloud premature-capture failure: the sign-in handshake set an
-// auth-named cookie that tripped completion and was then cleared before the save, so an
-// unauthenticated session was written and reported ok:true. The durability probe must
-// require the auth cookie to persist CONTINUOUSLY past the settle window, and a cookie
-// that flaps (disappears and returns, as a cleared handshake cookie does) restarts the
-// clock. Driven with an injected time source so it is fully deterministic (no browser).
-test('makeAuthCookieProbe: an auth cookie completes only after CONTINUOUS presence past the settle window', async () => {
-  const SETTLE = 4000; // AUTH_COOKIE_SETTLE_MS
-  let t = 0;
-  let jar = [];
-  const probe = makeAuthCookieProbe(
-    async () => jar,
-    { cookies: [] },
-    'https://app.example.com/login',
-    () => t,
-  );
-  const auth = [{ domain: 'app.example.com', name: 'X-APPLE-WEBAUTH-TOKEN' }];
-
-  assert.equal(await probe(), false, 'no cookie yet');
-
-  jar = auth; // appears at t=0
-  assert.equal(await probe(), false, 'just appeared — not yet durable');
-  t = SETTLE - 1;
-  assert.equal(await probe(), false, 'still inside the settle window');
-  t = SETTLE;
-  assert.equal(await probe(), true, 'continuous presence past the window completes');
-
-  jar = []; // the handshake clears it
-  assert.equal(await probe(), false, 'gone → not complete, clock reset');
-  jar = auth;
-  t = SETTLE + 1; // reappears — the clock must restart, not resume
-  assert.equal(await probe(), false, 'reappeared — a fresh window has not yet elapsed');
-  t = 2 * SETTLE + 1;
-  assert.equal(await probe(), true, 'durable again after a full fresh window');
-
-  jar = [{ domain: 'app.example.com', name: '_ga' }]; // an infra cookie never qualifies
-  t = 10 * SETTLE;
-  assert.equal(await probe(), false, 'a non-auth cookie never completes');
-});
-
-test('session_login: a VISIBLE-TEXT successSignal matches (not just a CSS selector)', async () => {
-  // B: "Welcome demo" is the h1 text, not a CSS selector — must still resolve.
-  const r = await sessionLogin({
-    name: 'texttext',
-    loginUrl: `${base}/login`,
-    successSignal: 'Welcome demo',
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' },
-  });
-  assert.equal(r.ok, true, r.error ?? 'text-marker login ok');
-});
-
-test('session_login: an explicit successSignal is NOT preempted by the generic heuristic', async () => {
-  // Multi-step logins walk through pages that satisfy waitPastLogin() (new path,
-  // no password field) while the human is still mid-login. Racing the heuristic
-  // against the caller's marker means the loosest signal wins and the marker is
-  // pointless. Here /app IS reachable and DOES move off /login, so the heuristic
-  // would resolve — but the marker names something that never appears, so the
-  // call must TIME OUT rather than report a success the caller did not ask for.
-  const r = await sessionLogin({
-    name: 'signal-wins',
-    loginUrl: `${base}/login`,
-    successSignal: 'this-marker-never-appears-anywhere',
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' },
-    timeoutMs: 2500,
-  });
-  assert.equal(r.ok, false, 'an unmatched marker must not be rescued by the heuristic');
-  assert.doesNotMatch(r.error ?? '', /All promises were rejected/, 'still a readable diagnostic');
-});
-
-test('session_login: timeout yields a DIAGNOSTIC error, not "All promises were rejected"', async () => {
-  // C+D: correct key names but a WRONG password value → the form fills and
-  // submits, the app bounces back to /login (password field still present), so
-  // the marker never matches. A bounded timeout must surface an ACTIONABLE
-  // message, never the opaque AggregateError "All promises were rejected".
-  const r = await sessionLogin({
-    name: 'badcreds',
-    loginUrl: `${base}/login`,
-    successSignal: 'nonexistent-marker',
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_BADPASS' },
-    timeoutMs: 2500,
-  });
-  assert.equal(r.ok, false, 'login should fail on a wrong password');
-  assert.doesNotMatch(r.error ?? '', /All promises were rejected/, 'no opaque AggregateError');
-  assert.match(r.error ?? '', /timed out|login form/, 'actionable diagnostic message');
 });
 
 test('attach: leftLoginPage detects login-complete (host change or path off the login page)', () => {
@@ -601,73 +516,17 @@ test('siteCookies: target-site evidence, matching scopeStorageState host rules',
 // so a post-login marker naming the app host was already present ON the login
 // page and matched instantly. Markers describe where you LAND, not what is
 // embedded in the URL of where you are.
-test('urlMarkerHit: a marker in the OAuth query string is not a landing', () => {
-  const login =
-    'https://account.docusign.com/oauth/auth?redirect_uri=https%3A%2F%2Fapps.docusign.com%2Fauthenticate&state=x';
-  const step2 =
-    'https://account.docusign.com/username?redirect_uri=https%3A%2F%2Fapps.docusign.com%2Fauthenticate&state=x';
-
-  // Still mid-login: the marker appears ONLY inside the query string.
-  assert.equal(urlMarkerHit(login, 'apps.docusign.com', login), false, 'login page must not self-match');
-  assert.equal(urlMarkerHit(step2, 'apps.docusign.com', login), false, 'email step must not match either');
-
-  // Actually landed on the app.
-  assert.equal(urlMarkerHit('https://apps.docusign.com/send', 'apps.docusign.com', login), true);
-
-  // A marker naming the login HOST still needs the path to have moved on.
-  assert.equal(urlMarkerHit(login, 'account.docusign.com', login), false, 'same path = not done');
-  assert.equal(urlMarkerHit(step2, 'account.docusign.com', login), true, 'moved to a new path = done');
-
-  // Case-insensitive, and an unparseable URL must not throw.
-  assert.equal(urlMarkerHit('https://APPS.docusign.com/send', 'apps.docusign.com', login), true);
-  assert.doesNotThrow(() => urlMarkerHit('not a url', 'x', login));
-});
-
-// The unattended credentials path's completion signal (a human login ends on the
-// "I'm signed in" button instead). A same-origin SPA login can finish without the
-// URL ever leaving the login page; a new AUTH cookie is what proves it happened.
-test('gainedAuthCookie: auth-named completes at once, plain new cookie only after settle, infra never', () => {
-  const set = (a) => new Set(a);
-  const base = set(['x.test|ASP.NET_SessionId', 'x.test|srv_id', 'x.test|_mkto_trk']);
-
-  // A strong auth-named cookie counts the instant it appears (settled irrelevant).
-  assert.equal(gainedAuthCookie(base, set([...base, 'x.test|AuthToken']), false), 'AuthToken');
-  assert.equal(gainedAuthCookie(base, set([...base, 'x.test|.AspNet.Cookies']), false), '.AspNet.Cookies');
-
-  // Pure infra/marketing new cookies never count, even settled.
-  assert.equal(gainedAuthCookie(base, set([...base, 'x.test|_mkto_trk2', 'x.test|__cfruid']), true), null);
-
-  // A non-infra, non-auth-named opaque cookie counts ONLY once past the settle window.
-  assert.equal(gainedAuthCookie(base, set([...base, 'x.test|opaque42']), false), null, 'pre-settle: wait');
-  assert.equal(gainedAuthCookie(base, set([...base, 'x.test|opaque42']), true), 'opaque42', 'post-settle: accept');
-
-  // Nothing gained → null.
-  assert.equal(gainedAuthCookie(base, base, true), null);
-
-  // Name classifiers: ASP.NET_SessionId is pre-login, never the auth ticket.
-  assert.equal(isAuthCookieName('ASP.NET_SessionId'), false);
-  assert.equal(isAuthCookieName('AuthToken'), true);
-  assert.equal(isAuthCookieName('.AspNet.Cookies'), true);
-  assert.equal(isAuthCookieName('.ASPXAUTH'), true);
+// Analytics, CDN and sign-in FLOW cookies are pre-login infrastructure: session_status's
+// offline verdict never reads one as the login (measured on chatgpt.com 2026-09-14:
+// the login page sets `__Host-next-auth.csrf-token` before anyone types).
+test('isInfraCookieName: analytics, CDN and sign-in flow cookies are infrastructure, a login ticket is not', () => {
   assert.equal(isInfraCookieName('_mkto_trk'), true);
   assert.equal(isInfraCookieName('__cfruid'), true);
   assert.equal(isInfraCookieName('AuthToken'), false);
-
-  // Sign-in FLOW cookies the login page sets before anyone types (measured on
-  // chatgpt.com 2026-09-14): the attach capture completed on page load because
-  // `__Host-next-auth.csrf-token` matched both the `auth` and `token` arms. They are
-  // never login proof — not at once, and not as the post-settle fallback either.
-  const cg = set(['chatgpt.com|oai-did']);
   for (const flow of ['__Host-next-auth.csrf-token', '__Secure-next-auth.callback-url', 'XSRF-TOKEN', 'g_state', 'oauth_nonce']) {
-    assert.equal(isAuthCookieName(flow), false, `${flow} is not an auth cookie`);
-    assert.equal(gainedAuthCookie(cg, set([...cg, `chatgpt.com|${flow}`]), true), null, `${flow} never completes a login`);
+    assert.equal(isInfraCookieName(flow), true, `${flow} is pre-login infrastructure`);
   }
-  // The real next-auth session ticket still completes at once.
-  assert.equal(isAuthCookieName('__Secure-next-auth.session-token'), true);
-  assert.equal(
-    gainedAuthCookie(cg, set([...cg, 'chatgpt.com|__Host-next-auth.csrf-token', 'chatgpt.com|__Secure-next-auth.session-token']), false),
-    '__Secure-next-auth.session-token',
-  );
+  assert.equal(isInfraCookieName('__Secure-next-auth.session-token'), false, 'the real session ticket is not');
 });
 
 // attach must never hold a CDP connection while the human signs in (measured on
@@ -848,7 +707,9 @@ test('attach (profile:system): scopeStorageState keeps ONLY the login domain —
 });
 
 test('session_status: fresh for a valid saved session', async () => {
-  const s = await sessionStatus({ name: 'demo', probeUrl: `${base}/app`, loginIndicator: '/login' });
+  // Its own artifact, so this never depends on a capture test having run (or on win32, where they skip).
+  writeArtifact('fresh-demo', { cookies: [{ name: 'sid', value: 'ok', domain: '127.0.0.1', path: '/', expires: Math.floor(Date.now() / 1000) + 86_400, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] });
+  const s = await sessionStatus({ name: 'fresh-demo', probeUrl: `${base}/app`, loginIndicator: '/login' });
   assert.equal(s.state, 'fresh');
   // Live-path guard: a real probeUrl must NOT take the offline branch.
   assert.equal(s.check, undefined);
@@ -947,15 +808,10 @@ test('session_status: a read profile another process holds falls back to an ephe
   }
 });
 
-test('a new capture drops the copy kept of the last one', async () => {
+test('a new capture drops the copy kept of the last one', { skip: skipNoShebang }, async () => {
   const human = `${sessionFilePath('demo')}.human`;
   fs.writeFileSync(human, '{"cookies":[],"origins":[]}', { mode: 0o600 });
-  const r = await sessionLogin({
-    name: 'demo',
-    loginUrl: `${base}/login`,
-    successSignal: 'h1',
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' },
-  });
+  const r = await humanCapture('demo');
   assert.equal(r.ok, true, r.error ?? 'login ok');
   assert.equal(fs.existsSync(human), false);
 });
@@ -975,7 +831,8 @@ test('session_status: stale when the saved session has no valid cookie', async (
 
 test('session_status: unreachable when the probe cannot complete (not stale)', async () => {
   // .invalid is reserved (RFC 2606): resolution always fails, no external network.
-  const s = await sessionStatus({ name: 'demo', probeUrl: 'http://nonexistent.invalid/' });
+  writeArtifact('unreachable-demo', { cookies: [{ name: 'sid', value: 'ok', domain: '127.0.0.1', path: '/', expires: Math.floor(Date.now() / 1000) + 86_400, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] });
+  const s = await sessionStatus({ name: 'unreachable-demo', probeUrl: 'http://nonexistent.invalid/' });
   assert.equal(s.state, 'unreachable');
 });
 
@@ -1174,44 +1031,83 @@ test('session_status handler: a real probeUrl still takes the live branch', asyn
   assert.equal(verdict.state, 'fresh');
 });
 
-// ── credential precedence (project .env → secrets.env → process.env) ──────────
+// ── credKeys / envFile auto-login: retired, refused before anything starts ───
+// Retired 2026-11-28: every login is the human's, in a window. The schema still
+// accepts both fields, so the call must reach a clear refusal rather than a
+// validation error, and it must stop BEFORE a browser, a capture record or any read
+// of the leftover secrets.env. Fake-chrome only for the attach case: nothing here
+// needs PLAYWRIGHT_MCP_TEST_BROWSER, and nothing here can open a real window.
 
-test('getSecret: project .env in cwd wins over user secrets.env', async () => {
-  fs.appendFileSync(process.env.E2E_PROOF_MCP_SECRETS, 'OVERRIDE_KEY=from-secrets\n');
-  await withProjectDir({ '.env': 'OVERRIDE_KEY=from-project\n' }, (dir) => {
-    const prev = process.cwd();
-    try {
-      process.chdir(dir);
-      assert.equal(getSecret('OVERRIDE_KEY'), 'from-project');
-    } finally {
-      process.chdir(prev);
-    }
-  });
-  assert.equal(getSecret('OVERRIDE_KEY'), 'from-secrets');
+/** The refusal, the proof nothing started, and the proof the leftover file was neither echoed nor touched. */
+function assertRetired(res, name) {
+  assert.equal(res.isError, true, 'a refusal, not a silent default');
+  const text = res.content.map((c) => c.text).join('\n');
+  assert.match(text, /credKeys\/envFile auto-login is retired/);
+  assert.match(text, /session_login\(\{name, loginUrl, headed:true\}\)/, 'it names the replacement');
+  assert.match(text, /delete it yourself: it holds plaintext passwords/, 'it tells the human to delete the file');
+  assert.equal(text, `Error: ${CREDKEYS_RETIRED}`, 'static text: nothing from the call or the file is in it');
+  // The values in the temp secrets.env are demo / secret / wrong; "secret" may appear only inside the file's name.
+  const bare = text.replaceAll('secrets.env', '');
+  for (const value of ['DEMO_USER', 'demo', 'secret', 'wrong']) assert.ok(!bare.includes(value), `no secrets.env content (${value})`);
+  assert.equal(captureProgress(name), undefined, 'no capture record: nothing was started');
+  assert.ok(fs.existsSync(process.env.E2E_PROOF_MCP_SECRETS), 'the leftover secrets.env is never deleted by the server');
+  assert.equal(fs.existsSync(sessionFilePath(name)), false, 'nothing saved');
+}
+
+test('retired: session_login with credKeys returns the retirement message before any browser launches', async () => {
+  const name = 'retired-credkeys';
+  assertRetired(
+    await sessionLoginTool.handler({ name, loginUrl: `${base}/login`, credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' } }, { trust: 'stdio' }),
+    name,
+  );
 });
 
-test('getSecret: explicit envFile is honored; a missing envFile throws', async () => {
-  await withProjectDir({ 'creds.env': 'PROJ_ONLY=yes\n' }, (dir) => {
-    assert.equal(getSecret('PROJ_ONLY', { envFile: path.join(dir, 'creds.env') }), 'yes');
-    assert.throws(
-      () => getSecret('PROJ_ONLY', { envFile: path.join(dir, 'missing.env') }),
-      /envFile not found/,
+test('retired: session_login with envFile alone returns the retirement message before any browser launches', async () => {
+  const name = 'retired-envfile';
+  const envFile = path.join(TMP, 'project-creds.env');
+  fs.writeFileSync(envFile, 'PROJ_PASS=hunter2-do-not-echo\n');
+  const res = await sessionLoginTool.handler({ name, loginUrl: `${base}/login`, envFile }, { trust: 'stdio' });
+  assertRetired(res, name);
+  const text = res.content[0].text;
+  assert.ok(!text.includes(envFile) && !text.includes('hunter2'), 'neither the envFile path nor its contents');
+  assert.ok(fs.existsSync(envFile), 'and the envFile is left alone');
+});
+
+test('retired: credKeys is refused even beside a human mode (attach), before Chrome is spawned', { skip: skipNoShebang }, async () => {
+  const name = 'retired-credkeys-attach';
+  const prevPath = process.env.E2E_PROOF_MCP_CHROME_PATH;
+  const report = path.join(TMP, `${name}.launch.json`);
+  process.env.E2E_PROOF_MCP_CHROME_PATH = fileURLToPath(new URL('./fixtures/fake-chrome.mjs', import.meta.url));
+  process.env.PWMCP_FAKE_CHROME_REPORT = report;
+  try {
+    assertRetired(
+      await sessionLoginTool.handler(
+        { name, loginUrl: `${base}/login`, attach: true, timeoutMs: 3000, credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' } },
+        { trust: 'stdio' },
+      ),
+      name,
     );
-  });
+  } finally {
+    if (prevPath === undefined) delete process.env.E2E_PROOF_MCP_CHROME_PATH;
+    else process.env.E2E_PROOF_MCP_CHROME_PATH = prevPath;
+    delete process.env.PWMCP_FAKE_CHROME_REPORT;
+  }
+  assert.equal(fs.existsSync(report), false, 'no Chrome was launched');
 });
 
-test('session_login: credentials from a project envFile, tokens still not echoed', async () => {
-  await withProjectDir({ '.env': 'PROJ_USER=demo\nPROJ_PASS=secret\n' }, async (dir) => {
-    const r = await sessionLogin({
-      name: 'projenv',
-      loginUrl: `${base}/login`,
-      successSignal: 'h1',
-      credKeys: { user: 'PROJ_USER', pass: 'PROJ_PASS' },
-      envFile: path.join(dir, '.env'),
-    });
-    assert.equal(r.ok, true, r.error ?? 'login ok');
-    assert.ok(!JSON.stringify(r).includes('sid'), 'no cookie token in tool result');
-  });
+test('no unattended login: neither headed nor attach is an error pointing at headed:true, at the tool and in the engine', async () => {
+  const name = 'not-headed';
+  const res = await sessionLoginTool.handler({ name, loginUrl: `${base}/login` }, { trust: 'stdio' });
+  assert.equal(res.isError, true);
+  assert.equal(res.content[0].text, `Error: ${NOT_HEADED}`);
+  assert.match(NOT_HEADED, /needs headed:true/);
+  assert.equal(captureProgress(name), undefined, 'refused before a capture record');
+  // A leftover successSignal/selectors from an old call does not turn it back on.
+  const old = await sessionLoginTool.handler({ name, loginUrl: `${base}/login`, successSignal: 'h1', selectors: { user: '#u' } });
+  assert.equal(old.content[0].text, `Error: ${NOT_HEADED}`);
+  // The exported engine refuses too, before chromium.launch, whatever front door is used.
+  await assert.rejects(sessionLogin({ name, loginUrl: `${base}/login` }), (err) => err.message === NOT_HEADED);
+  assert.equal(fs.existsSync(sessionFilePath(name)), false);
 });
 
 // ── the human wait: no deadline, and what ends it instead ─────────────────────
@@ -1603,36 +1499,6 @@ test(
   },
 );
 
-test('headless credKeys: the 30s default is unchanged and cannot be reached by an unbounded budget', async () => {
-  // There is no human on the credential path, so a clock is the right instrument
-  // there and 30s is still the default. The load-bearing half is that the headed
-  // rule cannot LEAK onto it: the headless arm builds its own capped budget and
-  // ignores `wait` entirely, so even an explicitly unbounded budget stays bounded.
-  const started = Date.now();
-  const r = await sessionLogin({
-    name: 'headless-stays-capped',
-    loginUrl: `${base}/login`,
-    successSignal: 'nonexistent-marker',
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_BADPASS' },
-    wait: { deadline: 'none' }, // what a stdio human capture would have been handed
-    timeoutMs: 2500,
-  });
-  assert.equal(r.ok, false);
-  assert.ok(Date.now() - started < 25_000, 'the headless arm ignored the unbounded budget');
-  assert.notEqual(r.cancelled, true, 'no window-close machinery is wired on the credential path');
-  assert.match(r.error ?? '', /timed out|login form/, 'still the bounded diagnostic');
-
-  // The default itself, and the wiring, read from the source: the headless arm has
-  // no exported seam, and a structural read is how this file already guards drift.
-  const src = fs.readFileSync(new URL('../src/tools/session.ts', import.meta.url), 'utf8');
-  const headlessDefaults = src.match(/opts\.timeoutMs \?\? 30_000/g) ?? [];
-  assert.equal(headlessDefaults.length, 1, 'exactly one 30s credential default, still 30_000');
-  // ...and it is NOT resolveHumanWait: the surface rule must stay unreachable from here.
-  const headlessArm = src.slice(src.indexOf('const sel = { ...DEFAULT_SELECTORS'), src.indexOf('// The wait heuristics can resolve'));
-  assert.doesNotMatch(headlessArm, /resolveHumanWait/, 'the credential path never consults the surface');
-  assert.match(headlessArm, /deadline: 'capped'/, 'and it builds a capped budget of its own');
-});
-
 test('DRIFT GUARD: the unbounded wait is granted by the SURFACE only, and fails closed', () => {
   // Two ways this feature turns into a vulnerability by accident: a handler that
   // defaults an unknown surface to 'stdio' (permissive), or a second hard-coded
@@ -1662,7 +1528,21 @@ test('DRIFT GUARD: the unbounded wait is granted by the SURFACE only, and fails 
   // window needs a display the gate has not got), so the wiring is pinned here:
   // the branch must take the resolved budget AND arm the end signal, because with
   // no deadline the watch is the only thing that can end the wait.
-  const headedArm = src.slice(src.indexOf('if (opts.headed) {'), src.indexOf('const sel = { ...DEFAULT_SELECTORS'));
+  // Bounded by code that exists: sessionLogin's own body, from its declaration to
+  // the attach section that follows it. Both anchors are asserted, so a renamed
+  // marker fails here instead of widening the slice to the rest of the file.
+  const headedStart = src.indexOf('export async function sessionLogin(');
+  const headedEnd = src.indexOf('// ── session_login (attach mode)', headedStart);
+  assert.ok(headedStart > 0 && headedEnd > headedStart, 'both anchors of the headed engine exist');
+  const headedArm = src.slice(headedStart, headedEnd);
+  assert.ok(headedArm.length < 8000, `the slice is sessionLogin alone (${headedArm.length} chars)`);
+  assert.match(headedArm, /if \(!opts\.headed\) throw new Error\(NOT_HEADED\)/, 'a non-headed call is refused before any launch');
+  assert.ok(headedArm.indexOf('throw new Error(NOT_HEADED)') < headedArm.indexOf('chromium.launch('), 'and the refusal comes first');
+  assert.doesNotMatch(headedArm, /page\.fill|getSecret|credKeys/, 'no form-fill path is left');
+  // The headed engine cannot run on the gate (no display), so its save tail is pinned
+  // here: the no-new-cookies proof, then the owner-only write the attach tests exercise.
+  for (const step of ['newCookies(before, after)', 'prepareSessionsDir()', 'restrictCapturedArtifact(out)', 'dropHumanCapture(out)'])
+    assert.ok(headedArm.includes(step), `sessionLogin still runs ${step}`);
   assert.match(headedArm, /opts\.wait \?\? resolveHumanWait\(opts\.timeoutMs, 'local'\)/, 'headed takes the resolved budget, capped for a direct caller');
   assert.match(headedArm, /watchDrivenWindow\(/, 'and arms the window-close end signal');
   assert.match(headedArm, /waitForButton\(button, cancel, wait\)/, 'the wait is raced against the cancel');
@@ -1704,17 +1584,17 @@ test(
   },
 );
 
-test('session_status reports a COMPLETED capture, so an abandoned call is still recoverable', async () => {
+test('session_status reports a COMPLETED capture, so an abandoned call is still recoverable', { skip: skipNoShebang }, async () => {
   // The other half of the recovery path: the capture outlives the call that started
   // it, so an agent whose call was cut short must be able to learn it SUCCEEDED —
   // "poll session_status" is worthless if a finished capture leaves no record.
   const name = 'capture-saved';
-  const res = await sessionLoginTool.handler({
-    name,
-    loginUrl: `${base}/login`,
-    successSignal: 'h1',
-    credKeys: { user: 'DEMO_USER', pass: 'DEMO_PASS' },
-  });
+  const res = await withHeadlessChrome(() =>
+    sessionLoginTool.handler(
+      { name, loginUrl: `${base}/autologin`, attach: true, profile: 'temp', timeoutMs: 30_000 },
+      { trust: 'stdio' },
+    ),
+  );
   const env = envelopeOf(res);
   assert.equal(env.ok, true, env.error ?? 'login ok');
 

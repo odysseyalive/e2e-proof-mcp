@@ -33,7 +33,7 @@ Fill `e2e-suite.config.json` (`env.up`/`env.down` can stay empty if no mode swit
 Then capture the login once with the e2e-proof-mcp tools.
 
 ```
-session_login({ name: "__SESSION_NAME__", loginUrl: "…", successSignal: "…", headed: true })
+session_login({ name: "__SESSION_NAME__", loginUrl: "…", headed: true })
 ```
 
 Run the suite.

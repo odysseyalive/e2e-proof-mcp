@@ -283,35 +283,36 @@ function parseDotenv(file: string): Record<string, string> | undefined {
   return secrets;
 }
 
-/** The user-scoped secrets.env, parsed (undefined if absent). */
+/**
+ * The user-scoped secrets.env, parsed (undefined if absent).
+ *
+ * DEFENSIVE ONLY. No login reads it: credKeys/envFile auto-login was retired
+ * (2026-11-28) and every login is now captured by the human in a window. A file
+ * left from before still holds live passwords, so it is read for two guards and
+ * nothing else: secretInventory below (outbound URLs carrying one of its values
+ * are refused) and runEnv (src/run-env.ts: its keys and values are stripped from
+ * every command the proof loop runs). It is never written and never deleted here;
+ * deleting it is the human's call.
+ */
 export function loadSecrets(): Record<string, string> | undefined {
   return parseDotenv(secretsPath());
 }
 
-export interface GetSecretOptions {
-  /** Explicit dotenv file to read first (e.g. session_login's envFile). Throws if missing. */
-  envFile?: string;
-}
-
 /**
- * Read a single secret by key. Precedence — most specific scope wins:
- *   1. the consuming project's .env: opts.envFile if given, else ./.env in the
- *      server's working directory (the project Claude Code was launched in)
- *   2. the user-scoped secrets.env
- *   3. process.env
- * Only the named key is read out; file contents are never logged or returned.
+ * The secrets.env VALUES, for redacting browser_* results (src/exfil.ts
+ * redactSecretValues). That runs on every upstream result, so the parse is cached
+ * briefly, keyed by the file's path so pointing E2E_PROOF_MCP_SECRETS elsewhere is
+ * a fresh read. A value added to the file is covered within a minute.
  */
-export function getSecret(key: string, opts: GetSecretOptions = {}): string | undefined {
-  if (opts.envFile) {
-    const explicit = path.resolve(opts.envFile);
-    const parsed = parseDotenv(explicit);
-    if (!parsed) throw new Error(`envFile not found: ${explicit}`);
-    if (parsed[key] !== undefined) return parsed[key];
-  } else {
-    const projectEnv = parseDotenv(path.join(process.cwd(), '.env'));
-    if (projectEnv?.[key] !== undefined) return projectEnv[key];
-  }
-  return loadSecrets()?.[key] ?? process.env[key];
+const secretValuesCache = new TtlCache<string[]>(60_000);
+
+export function secretsEnvValues(): string[] {
+  const file = secretsPath();
+  const cached = secretValuesCache.get(file);
+  if (cached) return cached;
+  const values = Object.values(loadSecrets() ?? {});
+  secretValuesCache.set(file, values);
+  return values;
 }
 
 /**
