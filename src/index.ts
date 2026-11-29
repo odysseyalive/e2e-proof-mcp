@@ -75,8 +75,10 @@ function buildInstructions(
 ): string {
   const names = new Set([...upstreamTools, ...custom].map((t) => t.name));
   const lines = [
-    'e2e-proof-mcp provides headless Playwright browsing for web work:',
-    'reviewing/debugging local dev servers (localhost) and live sites, screenshots, and page fetch/render.',
+    'e2e-proof-mcp proves code works: browser testing for web apps, terminal testing for CLIs/TUIs, ' +
+      'a test-suite proof loop, and page fetching with citations.',
+    'It wraps a real Chromium and a sandboxed terminal. Use it after a code change to verify a fix, ' +
+      'run regression tests, audit failing tests, or fetch a page.',
     '',
   ];
   if (names.has('web_fetch')) {
@@ -103,43 +105,37 @@ function buildInstructions(
     lines.push(
       '',
       'SITE BEHIND A LOGIN: call session_login({name, loginUrl, headed:true}) and let the human do the whole ' +
-        'login in the headed window; do NOT probe the login form with browser_* tools. The human ' +
-        'has no time limit, presses "I\'m signed in, save it" on the window\'s second tab when done, and ' +
-        'cancels by closing the window. ' +
-        'Credentials never pass through the model. Identity-provider redirects are followed, and the capture ' +
-        'FAILS LOUDLY rather than save an unauthenticated session. Then read authenticated pages with ' +
-        'web_fetch({url, session:"name"}). Check session_status({name}) BEFORE proposing a login: OFFLINE (no ' +
-        'browser) it says whether the session exists and which domains it covers (probeUrl live-probes it), and ' +
-        'it reports a capture still in progress, so a call cut short mid-login is recovered by polling it, not by ' +
-        'logging in again. The capture BINDS the browser, so browser_* are authenticated too; ' +
-        'session_attach({name}) re-binds an earlier session, session_attach({name:null}) returns to anonymous.',
+        'login in the headed window; do NOT probe the login form with browser_* tools. ' +
+        'Credentials never pass through the model. The capture FAILS LOUDLY rather than save an ' +
+        'unauthenticated session. Check session_status({name}) BEFORE proposing a login: it reports whether ' +
+        'the session exists and which domains it covers. Then read authenticated pages with ' +
+        'web_fetch({url, session:"name"}) or bind the browser with session_attach({name}).',
     );
   }
   if (names.has('session_solve_challenge')) {
     lines.push(
       '',
-      'BLOCKED BY A CAPTCHA / BOT WALL: session_solve_challenge opens a real Chrome for the human to solve it ' +
-        'once, ' +
-        'with no time limit, ' +
-        'then saves and binds the cleared session as session_login does, for browser_* and ' +
-        'web_fetch({url, session}). Short-lived (minutes); re-solve when it lapses. web_fetch does this itself: ' +
-        'a walled fetch opens that window, waits up to 90s, then returns awaiting-human. NEVER drop that source: ' +
-        'report the URL to your parent/the user, retry later; the clearance is reused as wall-<host>.',
+      'BLOCKED BY A CAPTCHA / BOT WALL: session_solve_challenge opens a real Chrome for the human to solve ' +
+        'it once; web_fetch does this itself on a walled page (returns awaiting-human). NEVER drop that source: ' +
+        'report the URL and retry later; the clearance is reused.',
     );
   }
   if (names.has('session_scaffold_tests')) {
     lines.push(
       '',
-      'AUTHENTICATED E2E TESTS: capture a login once with session_login, then call session_scaffold_tests to ' +
-        'generate a deterministic Playwright suite (setup-project + dependencies) that reuses it — no model in the loop.',
+      'AUTHENTICATED E2E TESTS: capture a login once with session_login, then session_scaffold_tests ' +
+        'generates a deterministic Playwright suite that reuses it.',
     );
   }
   if (names.has('suite_scaffold') || names.has('suite_methodology')) {
     lines.push(
       '',
-      'TEST-SUITE WORK (create/edit/audit e2e suites): read suite_methodology FIRST; suite_scaffold builds a full ' +
-        'suite + project-local AI test-suite skill into a project; suite_audit runs/parses a suite and returns ' +
-        'per-failure dossiers for TEST-DEFECT vs PRODUCT-BUG adjudication (fix scripts only — never paper over product bugs).',
+      'TEST-SUITE WORK: when tests fail after a code change, suite_audit classifies each failure as ' +
+        'TEST-DEFECT (fix the script) or PRODUCT-BUG (report it). When a project has no e2e tests, ' +
+        'suite_scaffold builds a full suite (browser, terminal or CLI driver) + a project-local AI skill. ' +
+        'Read suite_methodology FIRST. suite_audit parses Playwright JSON, TAP and check()-style reports. ' +
+        'proof_run runs the full suite, audits the report and writes a proof record; use it after a change ' +
+        'to prove the suite still passes. Fix scripts only; never paper over product bugs.',
     );
   }
   if (names.has('movie_record')) {
@@ -147,18 +143,18 @@ function buildInstructions(
       '',
       'SHOW A GUI CHANGE AS A VIDEO: movie_record renders a mock-up (HTML file or string) or a live local page, ' +
         'runs a step list (click/type/hover/press/wait/scroll + caption + highlight) and writes captioned ' +
-        'desktop/phone, light/dark clips into one job folder (.webm + .png poster; .mp4/.gif/before-after with ' +
-        'ffmpeg). movie_script_save keeps steps for re-runs; movie_list shows paths and sizes. ' +
-        'Own browser, NOT queued. A job ends once its clips are delivered and verified, then movie_clean: with ' +
-        'Artifact tools, add them to the claude.ai Artifact this work already has and confirm its files list shows them; ' +
-        'else publish elsewhere or keep durable local copies outside the job folder. ' +
-        'movie_record\'s share line has the steps.',
+        'desktop/phone, light/dark clips (.webm + .png poster; .mp4/.gif/before-after with ffmpeg). ' +
+        'movie_script_save keeps steps for re-runs; movie_list shows paths and sizes. Own browser, NOT queued. ' +
+        'Deliver clips (claude.ai Artifact, or durable local copies), verify they landed, then movie_clean.',
     );
   }
   if (names.has('term_start')) {
     lines.push(
       '',
-      'TERMINAL: the term_* tools drive a program in a sandboxed tmux pane (stdio only).',
+      'TERMINAL AND CLI TESTING: term_start, term_keys, term_shot, term_settle, term_stop drive a local ' +
+        'program (CLI, TUI, any terminal app) in a sandboxed tmux pane for e2e testing without a browser. ' +
+        'Use after a code change to verify the program still works or to build regression tests. ' +
+        'suite_scaffold with driver "terminal" or "cli" sets up the suite.',
     );
   }
   lines.push(

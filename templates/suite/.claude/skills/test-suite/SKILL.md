@@ -1,6 +1,7 @@
 ---
 name: test-suite
 description: "E2E regression suite for __PROJECT_NAME__ (scaffolded by e2e-proof-mcp suite_scaffold). Modes: run [spec|grep], author <what to cover>, audit [spec] (run e2e + fix test scripts only). Usage: /test-suite [mode] [args]"
+when_to_use: "After changing code, before claiming a fix works, when tests fail, when adding a feature with no test coverage, when a test failure needs TEST-DEFECT vs PRODUCT-BUG classification"
 ---
 
 # Test Suite — __PROJECT_NAME__
@@ -43,7 +44,14 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
    Classify by artifacts, server state, and reproduction under clean conditions —
    never by message string alone.
 
-## Project blanks (fill these in — the scaffold cannot know them)
+## Coexisting with other test setups
+
+If this project already has e2e tests in another framework (Cypress, Jest, Vitest,
+pytest), use `suite_audit` with `reportPath` to audit them: it parses Playwright JSON,
+TAP (node --test, TAP 13/14) and check()-style pass/FAIL logs. Do not scaffold a
+parallel suite for a driver the project already covers.
+
+## Project blanks (fill these in -- the scaffold cannot know them)
 
 - [ ] `e2e-suite.config.json` → `env.up` / `env.down` / `verifyUrl` / `verifyAbsent`
       (what "test mode" means for __PROJECT_NAME__, if anything)

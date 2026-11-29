@@ -5,7 +5,7 @@
   <img alt="e2e-proof-mcp: a browser and a terminal feeding the run, audit, fix, rerun loop that ends in a proven check" src="docs/assets/hero-light.svg" width="1280">
 </picture>
 
-One install and every Claude Code or Codex project gets a real browser. Page fetching with citations already attached, site debugging with persistent logins, and the full Playwright toolset underneath. Wire it up once at user scope and stop thinking about it.
+One install and every Claude Code or Codex project gets e2e testing: a real browser for web apps, a sandboxed terminal for CLIs and TUIs, a proof loop that runs your suite and classifies every failure, and page fetching with citations. Wire it up once at user scope and stop thinking about it.
 
 MCP (Model Context Protocol) lets an AI assistant call tools provided by an external server. Claude Code (Anthropic) and Codex (OpenAI) are AI coding assistants that run in your terminal. This server is an MCP server: install it once and every project Claude works in gets a browser, page fetcher, test runner and more.
 
