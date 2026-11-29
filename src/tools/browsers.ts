@@ -22,6 +22,7 @@ import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { slotStatus } from '../e2e-slot.js';
 import { renderStatus } from '../render-lane.js';
 import { browserStatus, idleMs } from '../lifetime.js';
+import { browserQueue } from '../queue.js';
 import { pendingWalls } from './web-fetch.js';
 
 const definition: Tool = {
@@ -33,7 +34,10 @@ const definition: Tool = {
     'pendingWalls lists bot-wall windows web_fetch opened that wait on the human (host, opened at, cleared, ' +
     'fetches waiting); once cleared, retry those fetches. e2eSlot shows the machine-wide e2e suite slot: ' +
     'holder (session/cwd, command, held for, overdue) and the queue; renderLane shows the machine-wide render ' +
-    'slots every browser_* call and web_fetch render takes (holders, waiters by session). Renders never wait for a suite.',
+    'slots every browser_* call and web_fetch render takes (holders, waiters by session) and a log summary of ' +
+    'recorded turns and their waits. Renders never wait for a suite. queue is THIS server\'s browser_* queue only ' +
+    '(serverPid): the running call and its age, waiter count and oldest wait, and the lease holder with idle and ' +
+    'max time left.',
   inputSchema: { type: 'object', properties: {} },
   annotations: { readOnlyHint: true },
 };
@@ -53,6 +57,8 @@ async function handler(): Promise<CallToolResult> {
             pendingWalls: walls,
             e2eSlot,
             renderLane,
+            // In memory, so only the server answering this call: its pid ties it to the browsers rows.
+            queue: { serverPid: process.pid, ...browserQueue.snapshot() },
             note: rows.length
               ? 'serverAlive:false marks an owner that is gone; its browsers are reaped on the next pass.'
               : 'no e2e-proof-mcp browser is running',

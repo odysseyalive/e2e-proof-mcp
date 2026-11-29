@@ -115,10 +115,40 @@ export class BrowserQueueError extends Error {
   override name = 'BrowserQueueError';
 }
 
+/**
+ * This queue's state, for browser_status (src/tools/browsers.ts). Numbers and two
+ * slugs only: the lease token is never in it, and no URL or other call argument
+ * (the running label is a tool name or rebind-to-<session name>).
+ * Seconds, rounded, named like renderLane's fields (src/render-lane.ts).
+ */
+export interface QueueSnapshot {
+  /** The call on the browser now, or null. `leased` says whether it carries the lease. */
+  running: { label: string; runningSec: number; leased: boolean } | null;
+  /** Callers waiting their turn; oldestWaitSec is null when nobody waits. */
+  waiting: { count: number; oldestWaitSec: number | null };
+  /**
+   * The lease, or null. idleLeftSec is null while the holder's own call runs (its
+   * idle clock is paused then); maxLeftSec counts down from the grant regardless.
+   */
+  lease: { holder: string; heldSec: number; idleLeftSec: number | null; maxLeftSec: number } | null;
+}
+
+/** Longest running label a snapshot shows: tool names and "rebind-to-<session>" fit. */
+const LABEL_MAX = 64;
+/**
+ * The running label as a slug, on cleanHolder's rule: a proxied call's label is
+ * the client's tool name, unchecked, and a snapshot echoes it to everyone.
+ */
+const cleanLabel = (raw: string) =>
+  raw.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, LABEL_MAX).replace(/[-.]+$/, '');
+const wholeSecs = (ms: number) => Math.max(0, Math.round(ms / 1000));
+
 interface Waiter {
   kind: 'call' | 'acquire';
   label: string;
   lease?: string;
+  /** clock.now() when it joined the queue, for the snapshot's oldest wait. */
+  enqueuedAt: number;
   /** Take the turn. Called with the waiter already out of the queue and cleaned up. */
   dispatch: () => void;
   /** Leave the queue with this error. */
@@ -291,6 +321,30 @@ export class BrowserQueue {
     return parts.join('; ');
   }
 
+  /**
+   * The same state describe() tells in a sentence, as numbers (browser_status).
+   * Read-only: it changes no timer, lease or waiter. Built field by field, so the
+   * token (on the lease, the running call and the waiters) never reaches it.
+   */
+  snapshot(): QueueSnapshot {
+    const now = this.clock.now();
+    const r = this.running;
+    const l = this.lease;
+    const oldest = this.waiting.reduce<number | undefined>((min, w) => (min === undefined || w.enqueuedAt < min ? w.enqueuedAt : min), undefined);
+    return {
+      running: r ? { label: cleanLabel(r.label), runningSec: wholeSecs(now - r.startedAt), leased: r.lease !== undefined } : null,
+      waiting: { count: this.waiting.length, oldestWaitSec: oldest === undefined ? null : wholeSecs(now - oldest) },
+      lease: l
+        ? {
+            holder: l.holder,
+            heldSec: wholeSecs(now - l.grantedAt),
+            idleLeftSec: r?.lease === l.token ? null : wholeSecs(this.limits.idleMs - (now - l.lastUsedAt)),
+            maxLeftSec: wholeSecs(this.limits.maxLeaseMs - (now - l.grantedAt)),
+          }
+        : null,
+    };
+  }
+
   /** The heartbeat line a waiter sends while it waits. */
   waitMessage(what: string, elapsedMs: number): string {
     const who = this.describe() || 'the caller ahead of you';
@@ -311,7 +365,7 @@ export class BrowserQueue {
   }
 
   private enqueue(
-    w: Omit<Waiter, 'cleanup'>,
+    w: Omit<Waiter, 'cleanup' | 'enqueuedAt'>,
     opts: WaitOptions,
   ): void {
     if (opts.signal?.aborted) {
@@ -326,6 +380,7 @@ export class BrowserQueue {
     };
     const waiter: Waiter = {
       ...w,
+      enqueuedAt: this.clock.now(),
       cleanup: () => {
         if (timer !== undefined) this.clock.clearTimeout(timer);
         timer = undefined;
