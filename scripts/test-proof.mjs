@@ -222,18 +222,6 @@ test('2. verdicts with an unknown, foreign or duplicate id, or a value outside t
   assert.throws(() => parseVerdictFile('x'.repeat(70 * 1024)), /over/);
 });
 
-test('3. proof_run refuses a local, a cloud and a missing ctx in its own handler', async () => {
-  const mark = path.join(OUTSIDE, 'ctx-ran');
-  const dir = project({ app: GOOD_APP, checks: GOOD_CHECKS, env: { up: `echo ran > ${JSON.stringify(mark)}` } });
-  for (const ctx of [{ trust: 'local' }, { trust: 'cloud' }, undefined, {}, { trust: 'STDIO' }]) {
-    const r = await proofRunTool.handler({ project: dir }, ctx);
-    assert.equal(r.isError, true);
-    assert.match(textOf(r), /only on the local stdio surface/);
-  }
-  assert.equal(fs.existsSync(mark), false, 'nothing ran');
-  assert.equal(fs.existsSync(path.join(dir, '.e2e-proof')), false, 'nothing was written');
-});
-
 test('4. a symlinked .e2e-proof, runs or proof folder, or a symlinked target file, is refused; nothing lands outside', async () => {
   const outsideEmpty = () => fs.readdirSync(OUTSIDE).filter((f) => !f.startsWith('flake-') && !f.startsWith('ctx-'));
   const before = outsideEmpty();

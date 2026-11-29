@@ -309,13 +309,8 @@ test('F3: an injection-shaped settings key never reaches the result; places are 
   assert.doesNotMatch(await plan(root), /SYSTEM|already approved/, 'refusal text quotes nothing either');
 });
 
-test('the handler refuses off stdio, an unknown key, a bad mode or id, and a root outside the allowed roots', async () => {
+test('the handler refuses an unknown key, a bad mode or id, and a root outside the allowed roots', async () => {
   const root = fixture('p5');
-  for (const ctx of [undefined, { trust: 'local' }, { trust: 'cloud' }]) {
-    const r = await handler({ project: root }, ctx);
-    assert.equal(r.isError, true);
-    assert.match(text(r), /runs only on the local stdio surface/);
-  }
   assert.match(text(await handler({ project: root, force: true }, STDIO)), /takes only project, mode and plan/);
   assert.match(text(await handler({ project: root, mode: 'go' }, STDIO)), /mode is "plan" or "apply"/);
   assert.match(text(await handler({ project: root, mode: 'apply' }, STDIO)), /apply needs the plan id/);

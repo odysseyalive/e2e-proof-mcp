@@ -200,29 +200,23 @@ test('removeJob: deletes a real job folder, refuses a symlinked or foreign one',
 
 // ── tier wiring ───────────────────────────────────────────────────────────────
 
-test('movie_* are on the stdio surface and absent from every HTTP surface (ALWAYS_DENIED)', async () => {
+test('movie_* are on the stdio surface', async () => {
   const upstream = { listTools: async () => ({ tools: [] }), callTool: async () => ({ content: [] }) };
-  const names = async (trust) => {
-    const server = createOutwardServer(() => upstream, [], { trust });
+  const names = async () => {
+    const server = createOutwardServer(() => upstream, []);
     const [c, s] = InMemoryTransport.createLinkedPair();
     await server.connect(s);
     const client = new Client({ name: 't', version: '0' });
     await client.connect(c);
     try {
       const listed = (await client.listTools()).tools.map((t) => t.name).filter((n) => n.startsWith('movie_'));
-      const call = await client.callTool({ name: 'movie_clean', arguments: { job: 'x' } });
-      return { listed, callText: call.content[0].text };
+      return { listed };
     } finally {
       await client.close();
     }
   };
-  const stdio = await names('stdio');
+  const stdio = await names();
   assert.deepEqual(stdio.listed.sort(), ['movie_clean', 'movie_list', 'movie_record', 'movie_script_list', 'movie_script_save']);
-  for (const trust of ['local', 'cloud']) {
-    const r = await names(trust);
-    assert.deepEqual(r.listed, [], trust);
-    assert.match(r.callText, /not available on the/, trust);
-  }
 });
 
 // ── one real recording (opt-in) ───────────────────────────────────────────────

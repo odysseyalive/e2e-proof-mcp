@@ -656,13 +656,6 @@ class TermError extends Error {
   }
 }
 
-function needStdio(ctx: ToolContext | undefined, tool: string): void {
-  // An omitted ctx is an UNKNOWN surface (src/tools.ts), never stdio. term_* go in
-  // ALWAYS_DENIED as well (order 3); this keeps the tool shut if it ever reaches
-  // another surface by mistake.
-  if (ctx?.trust !== 'stdio') throw new TermError(`${tool} runs only on the local stdio surface.`);
-}
-
 function parseSize(raw: unknown): string {
   if (raw === undefined || raw === null || raw === '') return DEFAULT_SIZE;
   if (typeof raw !== 'string' || !SIZE_RE.test(raw)) throw new TermError('size must be WIDTHxHEIGHT in digits, e.g. "130x40".');
@@ -849,7 +842,6 @@ const startDefinition: Tool = {
 async function startHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
   let reserved = false;
   try {
-    needStdio(ctx, 'term_start');
     const command = args.command;
     if (typeof command !== 'string' || !command.trim()) throw new TermError('command must be a non-empty string.');
     if (command.includes('\0')) throw new TermError('command may not contain a NUL byte.');
@@ -916,7 +908,6 @@ const stopDefinition: Tool = {
 
 async function stopHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
   try {
-    needStdio(ctx, 'term_stop');
     const id = args.session;
     if (typeof id !== 'string' || !ID_RE.test(id)) throw new TermError('session must be an id term_start returned (term-<16 hex digits>).');
     const s = sessions.get(id);
@@ -1100,7 +1091,6 @@ const keysDefinition: Tool = {
 
 async function keysHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
   try {
-    needStdio(ctx, 'term_keys');
     const id = sessionArg(args);
     const typed = args.text;
     if (typed !== undefined && typeof typed !== 'string') throw new TermError('text must be a string.');
@@ -1157,7 +1147,6 @@ const shotDefinition: Tool = {
 
 async function shotHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
   try {
-    needStdio(ctx, 'term_shot');
     const id = sessionArg(args);
     const target = await termSocketFor(id); // identity check BEFORE the shot's tmux calls
     const r = await runFixed(
@@ -1205,7 +1194,6 @@ const settleDefinition: Tool = {
 
 async function settleHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
   try {
-    needStdio(ctx, 'term_settle');
     const id = sessionArg(args);
     const want = args.text;
     if (typeof want !== 'string' || !want) throw new TermError('text must be a non-empty string.');

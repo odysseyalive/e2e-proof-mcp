@@ -29,8 +29,6 @@ import { customTools, callCustomTool, isCustomTool, type ToolContext } from './t
 import { guardOutbound, redactSecretValues, UNTRUSTED_NOTICE, UNTRUSTED_IMAGE_NOTICE } from './exfil.js';
 import { secretInventory, secretsEnvValues } from './secrets.js';
 import { cleanStaleProfiles, closeBrowser } from './browser.js';
-import { startRemoteServer, type RemoteHandle } from './remote.js';
-import { buildGitHubAuth, type RemoteAuth } from './auth.js';
 import {
   armFileGuard,
   initUpstream,
@@ -38,7 +36,6 @@ import {
   closeUpstream,
   boundSession,
   releaseBrowser,
-  shedStdioFiles,
   touchUpstream,
 } from './upstream.js';
 import {
@@ -58,7 +55,6 @@ import { isLoopbackUrl, loopbackWaitMs, withLoopbackWait } from './loopback-wait
 import { formatSlotStatus, slotStatus, writeWrapperPointer } from './e2e-slot.js';
 import { slotMain } from './slot-cli.js';
 import { formatRenderStatus, renderNote, renderStatus, takeRender } from './render-lane.js';
-import { env } from './env.js';
 
 // package.json is the one place the version lives. dist/index.js and
 // src/index.ts both sit one level below it, so the same relative path serves
@@ -76,23 +72,7 @@ const log = (...args: unknown[]) => console.error('[e2e-proof-mcp]', ...args);
 function buildInstructions(
   upstreamTools: { name: string }[],
   custom: { name: string }[],
-  /**
-   * The rendering surface's trust tier, because one line differs by surface: the
-   * human-present captures wait with NO deadline on stdio and keep the bounded
-   * 300s default on an HTTP surface (the headed window opens on the SERVER host
-   * there). This map is the only always-visible discovery surface once tool
-   * schemas are deferred (DEC-2026-07-28), so it is the one string that must be
-   * TRUE on the surface that renders it — an unqualified "no time limit" here
-   * would be a lie on the local tier.
-   *
-   * REQUIRED, with no default, deliberately. A default here could only be the
-   * permissive one, and that is the inverse of the fail-closed rule the wait itself
-   * follows (`?? 'local'` in the session handlers): a caller who forgot the tier
-   * would ship "no time limit" to a surface that caps. Let the compiler ask.
-   */
-  trust: SurfaceTrust,
 ): string {
-  const noTimeLimit = trust === 'stdio';
   const names = new Set([...upstreamTools, ...custom].map((t) => t.name));
   const lines = [
     'e2e-proof-mcp provides headless Playwright browsing for web work:',
@@ -124,10 +104,8 @@ function buildInstructions(
       '',
       'SITE BEHIND A LOGIN: call session_login({name, loginUrl, headed:true}) and let the human do the whole ' +
         'login in the headed window; do NOT probe the login form with browser_* tools. The human ' +
-        (noTimeLimit
-          ? 'has no time limit, presses "I\'m signed in, save it" on the window\'s second tab when done, and ' +
-            'cancels by closing the window. '
-          : 'has this surface\'s bounded 300000ms default (pass timeoutMs to change it). ') +
+        'has no time limit, presses "I\'m signed in, save it" on the window\'s second tab when done, and ' +
+        'cancels by closing the window. ' +
         'Credentials never pass through the model. Identity-provider redirects are followed, and the capture ' +
         'FAILS LOUDLY rather than save an unauthenticated session. Then read authenticated pages with ' +
         'web_fetch({url, session:"name"}). Check session_status({name}) BEFORE proposing a login: OFFLINE (no ' +
@@ -142,7 +120,7 @@ function buildInstructions(
       '',
       'BLOCKED BY A CAPTCHA / BOT WALL: session_solve_challenge opens a real Chrome for the human to solve it ' +
         'once, ' +
-        (noTimeLimit ? 'with no time limit, ' : 'within this surface\'s bounded 300000ms default, ') +
+        'with no time limit, ' +
         'then saves and binds the cleared session as session_login does, for browser_* and ' +
         'web_fetch({url, session}). Short-lived (minutes); re-solve when it lapses. web_fetch does this itself: ' +
         'a walled fetch opens that window, waits up to 90s, then returns awaiting-human. NEVER drop that source: ' +
@@ -208,118 +186,14 @@ export function toolCountLine(names: Iterable<string>): string {
 }
 
 /**
- * The HTTP surface has two trust tiers, and the denylist is split to match.
- *
- * `ALWAYS_DENIED` — silent, ungated power: arbitrary code execution, host-fs
- * writes, and test/suite scaffolding. These have no human in the loop, so a
- * prompt-injectable driver (a cloud LLM, OR a local model steered by untrusted
- * page content) could wield them invisibly. Denied on EVERY non-stdio surface,
- * local-trusted included.
- *
- * `browser_evaluate` belongs here for that reason and NOT in `CLOUD_DENIED`: it
- * executes page JS with no human gate, so it is the same capability as
- * `browser_run_code_unsafe` by a quieter name. This REVERSES DEC-2026-06-26 §4,
- * which put it in that decision's *expose* clause; DEC-2026-07-29 then accepted
- * residual exfiltration risk on the stated premise that it was "already in
- * REMOTE_DENYLIST", which it never was. Rendering and interaction are unaffected —
- * headless chromium renders JS unaided, and browser_click/type/fill_form/
- * select_option/press_key/snapshot stay exposed. Evaluate only *injects* script.
- *
- * `CLOUD_DENIED` — the `session_*` login/challenge/attach handoff family. Each
- * one opens a HEADED window the human must act in (log in, solve a CAPTCHA), so
- * injection can at most pop a visible window, never silently exfiltrate. That
- * human gate is exactly what makes them safe on a LOCAL trusted surface (the
- * no-auth loopback the operator explicitly opted into via
- * E2E_PROOF_MCP_ALLOW_NOAUTH=1) yet unsafe on the public claude.ai surface,
- * where the client is a prompt-injectable cloud LLM behind OAuth. Denied on the
- * cloud surface only.
- *
- * `REMOTE_DENYLIST` (the union) is the CLOUD denylist — the claude.ai surface
- * drops every name either tier lists (no count here: it went stale twice).
- * scripts/test-remote.mjs derives each tier's set from the live filter. Filtering is
- * applied to BOTH tools/list and tools/call: hiding alone is insufficient since a
- * client can still name a hidden tool, so the call handler rejects them too.
- * (Filter design per ledger DEC-2026-06-26; `browser_evaluate`'s membership above
- * reverses that decision's §4, which had exposed it.)
+ * Trust of the outward surface. There is one: `stdio`, the local Claude Code
+ * process, with the full toolset. A human-present capture waits with no deadline
+ * there. The value travels to the tools through ToolContext (src/tools.ts), never
+ * through a tool argument, which a caller could simply set; a caller with no
+ * ToolContext is an unknown surface, and src/file-roots.ts and src/queue.ts tell a
+ * stdio turn from one that named no tier.
  */
-const ALWAYS_DENIED = new Set([
-  'browser_run_code_unsafe',
-  'browser_evaluate',
-  'browser_file_upload',
-  'session_scaffold_tests',
-  'suite_scaffold',
-  'suite_audit',
-  // Reads this host's process table and every server's registry: other sessions'
-  // client pids and session ids, profile paths. No human gate, and nothing an
-  // HTTP client needs to drive a browser (src/tools/browsers.ts).
-  'browser_status',
-  // The movie_* family reads local files (a mock-up and its folder), writes and
-  // deletes under the host's config dir, spawns ffmpeg, and can load a captured
-  // session — host-fs power with no human gate, the same class as suite_scaffold.
-  // Local stdio only (DEC-2026-11-16-movie-tools-scripted-recorder).
-  'movie_script_save',
-  'movie_script_list',
-  'movie_record',
-  'movie_list',
-  'movie_clean',
-  // The term_* family runs a command the model names in a shell, as the user, in a
-  // tmux server of its own (src/tools/term.ts): arbitrary code execution with no
-  // human gate, the browser_run_code_unsafe class. The sandbox keeps it off the real
-  // HOME and tmux server; it is not a jail. Local stdio only, and the handlers also
-  // refuse any ctx.trust but 'stdio'. scripts/test-remote.mjs denies every term_*
-  // name the stdio surface lists, on both tiers, so a sixth one is caught too.
-  'term_start',
-  'term_keys',
-  'term_shot',
-  'term_settle',
-  'term_stop',
-  // proof_run runs the project's own commands (e2e-suite.config.json proof.run,
-  // env.up, env.down) through the e2e slot, as the user (src/proof.ts): code
-  // execution with no human gate, the browser_run_code_unsafe / term_* class.
-  // Local stdio only; proofRunHandler also refuses any ctx.trust but 'stdio', so
-  // this entry is defence in depth. scripts/test-remote.mjs anchors it on both tiers.
-  'proof_run',
-  // playwright_mcp_migrate rewrites files in the user's project (src/tools/playwright-mcp-migrate.ts):
-  // a host-fs write with no human gate on an HTTP surface. Its handler also refuses any
-  // ctx.trust but 'stdio'; scripts/test-remote.mjs anchors it on both tiers.
-  'playwright_mcp_migrate',
-]);
-const CLOUD_DENIED = new Set([
-  'session_login',
-  'session_status',
-  'session_solve_challenge',
-  'session_attach',
-]);
-const REMOTE_DENYLIST = new Set([...ALWAYS_DENIED, ...CLOUD_DENIED]);
-
-/**
- * Trust tier of an outward surface:
- * - `stdio`  — the local Claude Code process; full toolset.
- * - `local`  — a no-auth loopback HTTP surface an operator opted into; full
- *              toolset minus `ALWAYS_DENIED` (keeps the human-gated `session_*`).
- * - `cloud`  — the public OAuth claude.ai surface; full toolset minus
- *              `REMOTE_DENYLIST`.
- *
- * Exported because the tier is no longer only a denylist selector: it also decides
- * how long a HUMAN-PRESENT capture may wait. `stdio` means a person is at THIS
- * display, so session_login/session_solve_challenge wait with no deadline there; on
- * an HTTP surface the headed window opens on the server host, where an unbounded
- * wait is an unreclaimable browser, so the bounded default stays. The tier travels
- * to the tools through ToolContext (src/tools.ts) — never through a tool argument,
- * which a caller could simply set.
- */
-export type SurfaceTrust = 'stdio' | 'local' | 'cloud';
-
-interface OutwardServerOptions {
-  /** Trust tier governing the denylist. Defaults from `remote` for back-compat. */
-  trust?: SurfaceTrust;
-  /**
-   * Legacy switch: `true` == `trust: 'cloud'`, `false`/absent == `trust: 'stdio'`.
-   * Retained so existing call sites and tests keep working; `trust` wins if both
-   * are given.
-   */
-  remote?: boolean;
-}
+export type SurfaceTrust = 'stdio';
 
 /**
  * Disclose the ambient browser binding on every result it affects.
@@ -332,24 +206,17 @@ interface OutwardServerOptions {
  * ledger DEC-2026-07-28). The binding stays, because it is what makes "log in
  * once" cover interactive debugging; it just stops being invisible.
  *
- * The remote surface gets a name-free notice: it shares this browser but cannot
- * rebind it (session_* is denylisted), so the name would be disclosure to a
- * prompt-injectable client with nothing actionable attached.
- *
  * Takes the session as an argument rather than reading boundSession() itself, so
  * it stays a pure function the T1 tier can exercise without a live browser.
  */
 export function withSessionBanner<T extends object>(
   result: T,
   session: string | null,
-  remote: boolean,
 ): T {
   if (!session) return result;
   const banner = {
     type: 'text' as const,
-    text: remote
-      ? '[e2e-proof-mcp] this browser is running an authenticated session.'
-      : `[e2e-proof-mcp] browser is authenticated as session "${session}" — session_attach({name:null}) returns it to the anonymous profile.`,
+    text: `[e2e-proof-mcp] browser is authenticated as session "${session}" — session_attach({name:null}) returns it to the anonymous profile.`,
   };
   // callTool's compatibility result is a union (modern `content` vs legacy
   // `toolResult`), so read the field defensively and re-widen on the way out.
@@ -618,17 +485,16 @@ const QUEUED_NOTE =
 /**
  * Appended to upstream tools whose file limits are now this server's, not
  * upstream's (src/file-roots.ts), so the description says where files may go.
- * Keyed by argument, like the check itself; the surface decides the wording.
+ * Keyed by argument, like the check itself.
  */
-function fileNote(t: { name: string; inputSchema: { properties?: Record<string, unknown> } }, trust: SurfaceTrust): string {
+function fileNote(t: { name: string; inputSchema: { properties?: Record<string, unknown> } }): string {
   const props = t.inputSchema.properties ?? {};
   const notes: string[] = [];
-  const scratch = trust === 'stdio' ? ' or the Claude session scratchpad (/tmp/claude-<uid>/<project>/<session>/scratchpad)' : '';
+  const scratch = ' or the Claude session scratchpad (/tmp/claude-<uid>/<project>/<session>/scratchpad)';
   if ('filename' in props || 'paths' in props)
     notes.push(`(e2e-proof-mcp: files must resolve, symlinks followed, inside the project${scratch}.)`);
   if (t.name === 'browser_navigate') {
-    if (trust === 'stdio')
-      notes.push('(e2e-proof-mcp: a file:// URL opens when the file is inside the project or the session scratchpad.)');
+    notes.push('(e2e-proof-mcp: a file:// URL opens when the file is inside the project or the session scratchpad.)');
     const wait = loopbackWaitMs();
     if (wait > 0)
       notes.push(
@@ -646,7 +512,7 @@ type ProgressSend = (notification: {
 }) => Promise<void>;
 
 /**
- * The per-call context a custom tool receives: the surface's trust tier, plus a
+ * The per-call context a custom tool receives: the surface's trust, plus a
  * progress channel WHEN the client asked for one.
  *
  * Why a heartbeat exists at all. A headed session_login now waits as long as the
@@ -685,12 +551,11 @@ type ProgressSend = (notification: {
  * abort behaviour are testable without a live client.
  */
 export function callContext(
-  trust: SurfaceTrust,
   token: string | number | undefined,
   signal: AbortSignal,
   send: ProgressSend,
 ): ToolContext {
-  if (token === undefined) return { trust, signal };
+  if (token === undefined) return { trust: 'stdio', signal };
   let live = true;
   // Here extra.signal is read for HEARTBEAT HYGIENE ONLY. The capture deliberately
   // keeps going when the client abandons the call — that is what makes a long human
@@ -701,7 +566,7 @@ export function callContext(
   signal.addEventListener('abort', () => (live = false), { once: true });
   let sent = 0;
   return {
-    trust,
+    trust: 'stdio',
     signal,
     progress: (message: string) => {
       if (!live) return;
@@ -717,11 +582,10 @@ export function callContext(
 /**
  * Build one outward-facing MCP Server bound to the shared upstream proxy. A
  * Server owns exactly one transport (SDK contract: connect() assumes sole
- * ownership), so each binding — stdio and every HTTP session — gets its own
- * Server from this factory, all delegating to the SAME single @playwright/mcp
- * chromium via `upstream`. The `instructions` capability map is rendered from the
- * (mode-filtered) live toolset so it never drifts and reflects what the surface
- * actually exposes.
+ * ownership), so each binding gets its own Server from this factory, all
+ * delegating to the SAME single @playwright/mcp chromium via `upstream`. The
+ * `instructions` capability map is rendered from the live toolset so it never
+ * drifts and reflects what the surface actually exposes.
  */
 export function createOutwardServer(
   /**
@@ -731,25 +595,12 @@ export function createOutwardServer(
    */
   upstreamOf: () => Client,
   upstreamTools: { name: string }[],
-  options: OutwardServerOptions = {},
 ): Server {
-  const trust: SurfaceTrust = options.trust ?? (options.remote ? 'cloud' : 'stdio');
-  // The local tier still owes the session banner a truthful "can this surface
-  // rebind?" answer; only the cloud tier gets the name-free variant, because only
-  // it hides the session_* family.
-  const remote = trust === 'cloud';
-  const denied =
-    trust === 'stdio' ? null : trust === 'local' ? ALWAYS_DENIED : REMOTE_DENYLIST;
-  const allow = (name: string) => denied === null || !denied.has(name);
-
-  const visibleUpstream = upstreamTools.filter((t) => allow(t.name));
-  const visibleCustom = customTools.filter((t) => allow(t.name));
-
   const server = new Server(
     { name: 'e2e-proof-mcp', version: VERSION },
     {
       capabilities: { tools: {} },
-      instructions: buildInstructions(visibleUpstream, visibleCustom, trust),
+      instructions: buildInstructions(upstreamTools, customTools),
     },
   );
 
@@ -762,25 +613,17 @@ export function createOutwardServer(
     // Every upstream tool takes the optional `lease` (src/queue.ts); it is stripped
     // again before the call is forwarded. Copied, never edited in place: the list
     // belongs to the upstream client.
-    const leased = tools.filter((t) => allow(t.name)).map((t) => ({
+    const leased = tools.map((t) => ({
       ...t,
-      description: [t.description ?? '', fileNote(t, trust), QUEUED_NOTE].filter(Boolean).join(' ').trim(),
+      description: [t.description ?? '', fileNote(t), QUEUED_NOTE].filter(Boolean).join(' ').trim(),
       inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, lease: LEASE_PROPERTY } },
     }));
-    return { tools: [...leased, ...visibleCustom] };
+    return { tools: [...leased, ...customTools] };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args } = request.params;
-    if (!allow(name)) {
-      return {
-        content: [
-          { type: 'text', text: `Error: tool "${name}" is not available on the ${trust} surface.` },
-        ],
-        isError: true,
-      };
-    }
-    const ctx = callContext(trust, request.params._meta?.progressToken, extra.signal, extra.sendNotification);
+    const ctx = callContext(request.params._meta?.progressToken, extra.signal, extra.sendNotification);
     try {
       // Custom tools skip the SESSION BANNER: web_fetch takes an explicit
       // `session` argument and runs the outbound guard itself, and the session_*
@@ -798,8 +641,8 @@ export function createOutwardServer(
         );
 
       // Files and file: URLs (src/file-roots.ts). Upstream's own check is switched
-      // off (src/upstream.ts), so this is the only one, on every surface.
-      const fileRefusal = argsRefusal(args, trust);
+      // off (src/upstream.ts), so this is the only one.
+      const fileRefusal = argsRefusal(args, 'stdio');
       if (fileRefusal) {
         return {
           content: [{ type: 'text', text: `Error in ${name}: ${fileRefusal}` }],
@@ -839,9 +682,6 @@ export function createOutwardServer(
         const turn = await takeRender(name, { signal: ctx.signal, progress: ctx.progress });
         renderWait = renderNote(turn);
         try {
-          // A remote or local-HTTP caller never sees a browser stdio has opened
-          // local files in (src/upstream.ts shedStdioFiles, 2026-11-24).
-          if (trust !== 'stdio') await shedStdioFiles();
           if (opensFile) await armFileGuard();
           const call = () => upstreamOf().callTool({ name, arguments: forward });
           // A dev server started a moment ago may not be listening yet (src/loopback-wait.ts).
@@ -869,7 +709,7 @@ export function createOutwardServer(
       // (src/tools/web-fetch.ts). The term_*, movie_* and session_* tools do not pass
       // here either and are likewise unredacted (not a regression: they never were).
       const redacted = redactSecretValues(result, secretsEnvValues());
-      const shown = withUntrustedNotice(withSessionBanner(redacted, boundSession(), remote), name);
+      const shown = withUntrustedNotice(withSessionBanner(redacted, boundSession()), name);
       if (renderWait && Array.isArray(shown.content)) shown.content = [...shown.content, { type: 'text', text: renderWait }];
       return shown;
     } catch (err) {
@@ -885,16 +725,6 @@ export function createOutwardServer(
   return server;
 }
 
-/** Read the remote-auth environment (GitHub OAuth app creds + dev opt-out). */
-function remoteAuthEnv() {
-  return {
-    clientId: process.env.GITHUB_CLIENT_ID,
-    clientSecret: process.env.GITHUB_CLIENT_SECRET,
-    allowedLogin: process.env.GITHUB_ALLOWED_LOGIN,
-    allowNoAuth: env('ALLOW_NOAUTH') === '1',
-  };
-}
-
 async function main() {
   // 1-2. Spin up the official @playwright/mcp server in-process (headless) and
   //      connect to it over an in-memory transport. It lives behind a mutable
@@ -902,8 +732,8 @@ async function main() {
   //      captured login without anything reconnecting — see src/upstream.ts.
   const upstream = await initUpstream();
 
-  // 3. Snapshot the live upstream toolset once for the instructions map; each
-  //    outward Server (stdio + every HTTP session) is built from the factory.
+  // 3. Snapshot the live upstream toolset once for the instructions map; the
+  //    outward Server is built from the factory.
   const { tools: upstreamTools } = await upstream.listTools();
 
   // Every browser launched from here on is registered to this server and its
@@ -929,49 +759,8 @@ async function main() {
   await stdioServer.connect(new StdioServerTransport());
   log(`v${VERSION} ready (stdio, wrapping @playwright/mcp, headless chromium)`);
 
-  // 3b. Remote (claude.ai) surface — ONLY when the public URL is configured.
-  //     Remote sessions get the denylisted toolset (remote:true). stdio above is
-  //     untouched whether or not this runs.
-  let remote: RemoteHandle | undefined;
-  const publicUrl = env('PUBLIC_URL');
-  if (publicUrl) {
-    const { clientId, clientSecret, allowedLogin, allowNoAuth } = remoteAuthEnv();
-    let auth: RemoteAuth | undefined;
-    let start = true;
-    if (clientId && clientSecret && allowedLogin) {
-      auth = buildGitHubAuth({ publicUrl, clientId, clientSecret, allowedLogin });
-      log(`remote auth: GitHub proxy-OAuth (allowed login: ${allowedLogin})`);
-    } else if (allowNoAuth) {
-      log('WARNING: remote transport starting WITHOUT auth (E2E_PROOF_MCP_ALLOW_NOAUTH=1) — localhost/dev only, never expose publicly. Serving the LOCAL trust tier (session_* handoff tools available; arbitrary-code tools still denied).');
-    } else {
-      start = false;
-      log('remote requested (E2E_PROOF_MCP_PUBLIC_URL set) but GitHub OAuth is not configured — refusing to start the remote transport. Set GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET/GITHUB_ALLOWED_LOGIN, or E2E_PROOF_MCP_ALLOW_NOAUTH=1 for localhost dev.');
-    }
-    if (start) {
-      const port = Number(env('PORT') ?? 8765);
-      // OAuth present → public cloud surface (cloud denylist). No-auth loopback
-      // opt-in → local trusted surface (keeps the human-gated session_* handoff
-      // the krull-web-broker needs for inline CAPTCHA solving).
-      const trust: SurfaceTrust = auth ? 'cloud' : 'local';
-      remote = startRemoteServer({
-        makeServer: () => createOutwardServer(getUpstream, upstreamTools, { trust }),
-        publicUrl,
-        port,
-        authRouter: auth?.router,
-        requireAuth: auth?.requireAuth,
-      });
-    }
-  }
-
-  // Tidy both browsers + the remote host on shutdown (best-effort).
-  //
-  // ONE handler covers BOTH surfaces: this is a single process that always serves
-  // stdio and additionally serves the HTTP port when E2E_PROOF_MCP_PUBLIC_URL is
-  // set, and every binding — stdio and each HTTP session — resolves the SAME
-  // upstream chromium through getUpstream(). There is no port-only teardown to
-  // write; closing that one upstream covers the local and served cases alike.
+  // Tidy both browsers on shutdown (best-effort).
   const shutdown = async () => {
-    remote?.close(); // stop accepting before tearing anything down
     // The term_* sessions stop alongside (their tmux servers and sandboxes); what a
     // slow reap leaves at the deadline, term.ts's synchronous 'exit' hook ends.
     // Two independent browsers: the wrapped @playwright/mcp chromium (upstream,
@@ -995,10 +784,8 @@ async function main() {
   // this one is needed), stdin ending, the transport closing, and the client
   // process dying without a word. The SDK's stdio transport ignores stdin EOF,
   // and Chrome's pipes keep the event loop alive, so before this a server
-  // outlived its client with its browsers up (2026-11-24). An HTTP-serving
-  // instance does not read stdin or its parent as its client: Docker's CMD has
-  // neither.
-  const leave = watchOwner(() => void shutdown(), { stdio: !remote });
+  // outlived its client with its browsers up (2026-11-24).
+  const leave = watchOwner(() => void shutdown(), { stdio: true });
   stdioServer.onclose = () => leave('the stdio transport closed');
 }
 

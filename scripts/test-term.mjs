@@ -427,14 +427,8 @@ test('the default project is the server cwd', needsTmux, async () => {
   }
 });
 
-test('only the stdio surface; arguments are checked before anything runs', async () => {
+test('arguments are checked before anything runs', async () => {
   const dir = project();
-  for (const ctx of [undefined, { trust: 'local' }, { trust: 'cloud' }]) {
-    const r = await termStartTool.handler({ command: 'true', project: dir }, ctx);
-    assert.ok(r.isError);
-    assert.match(textOf(r), /only on the local stdio surface/);
-    assert.match(textOf(await termStopTool.handler({ session: 'term-0000000000000000' }, ctx)), /only on the local stdio surface/);
-  }
   for (const [args, re] of [
     [{}, /command must be/],
     [{ command: '   ' }, /command must be/],
@@ -666,10 +660,8 @@ for (const [name, call] of [
   });
 }
 
-test('term_keys, term_shot, term_settle: stdio only, a real session id only', async () => {
+test('term_keys, term_shot, term_settle: a real session id only', async () => {
   for (const tool of [termKeysTool, termShotTool, termSettleTool]) {
-    for (const ctx of [undefined, { trust: 'local' }])
-      assert.match(textOf(await tool.handler({ session: 'term-0000000000000000', text: 'a' }, ctx)), /only on the local stdio surface/);
     const bad = await tool.handler({ session: '../x;ECHOED-ID', text: 'a' }, STDIO);
     assert.ok(bad.isError);
     assert.doesNotMatch(textOf(bad), /ECHOED-ID/, 'a bad id is not echoed');

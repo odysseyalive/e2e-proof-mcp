@@ -51,7 +51,7 @@
  *
  * THE RUN ENVIRONMENT. runEnv(): this process's environment minus every
  * E2E_PROOF_MCP_* and PLAYWRIGHT_MCP_* variable (this server's switches,
- * DISABLE_EXFIL_GUARD, ALLOW_NOAUTH and FETCH_LIMIT among them) and minus every
+ * DISABLE_EXFIL_GUARD and FETCH_LIMIT among them) and minus every
  * secrets.env key and every variable whose value equals one (whole values; see
  * runEnv). That also drops the slot's holder marker (src/e2e-slot.ts holderEnv),
  * so a run command that called the slot wrapper again would queue behind this
@@ -70,7 +70,6 @@ import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { SlotError, acquireSlot, heldByAncestor, type SlotHandle } from './e2e-slot.js';
 import { DEFAULT_SUITE } from './change-paths.js';
-import { assertEgressAllowed, egressRestricted } from './egress.js';
 import { env } from './env.js';
 import { guardOutbound, wrapUntrusted } from './exfil.js';
 import { pathRefusal, realLanding } from './file-roots.js';
@@ -511,8 +510,7 @@ const procText = (r: ProcResult) =>
 /**
  * Fetch the configured verifyUrl after env.up and compare verifyAbsent locally.
  * The ONE network call in this module: the URL passes guardOutbound (the shared
- * exfil guard, src/exfil.ts) first, and the egress guard when this process is a
- * remote instance. Redirects are refused, not followed; the body is capped.
+ * exfil guard, src/exfil.ts) first. Redirects are refused, not followed; the body is capped.
  * Returns why the environment is not up, or null.
  */
 async function fetchVerifyUrl(url: string, absent: string): Promise<string | null> {
@@ -525,13 +523,6 @@ async function fetchVerifyUrl(url: string, absent: string): Promise<string | nul
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'env.verifyUrl must be http or https.';
   const guard = guardOutbound(url, secretInventory());
   if (!guard.ok) return `env.verifyUrl refused by the exfil guard: ${guard.reason}`;
-  if (egressRestricted()) {
-    try {
-      await assertEgressAllowed(url);
-    } catch (err) {
-      return `env.verifyUrl refused by the egress guard: ${err instanceof Error ? err.message : String(err)}`;
-    }
-  }
   let res: Response;
   try {
     res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS) });
@@ -1568,10 +1559,6 @@ export const proofRunDefinition: Tool = {
 const resultText = (t: string, isError = false): CallToolResult => ({ content: [{ type: 'text', text: t }], ...(isError ? { isError } : {}) });
 
 export async function proofRunHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
-  // CODE EXECUTION: the run command and env.up/down are the project's shell. An
-  // omitted ctx is an unknown surface, never stdio. Checked HERE, whatever the
-  // registry or the denylist say, so the tool stays shut if it reaches another surface.
-  if (ctx?.trust !== 'stdio') return resultText('proof_run runs only on the local stdio surface: it runs the project\'s commands.', true);
   let key: string | undefined;
   let beat: NodeJS.Timeout | undefined;
   try {
@@ -1586,11 +1573,12 @@ export async function proofRunHandler(args: Record<string, unknown>, ctx?: ToolC
     busy.add(project);
     key = project;
     let phase = 'starting';
-    if (ctx.progress) {
-      beat = setInterval(() => ctx.progress!(`proof_run: ${phase}`), HEARTBEAT_MS);
+    const progress = ctx?.progress;
+    if (progress) {
+      beat = setInterval(() => progress(`proof_run: ${phase}`), HEARTBEAT_MS);
       beat.unref();
     }
-    const s = await proofLoop({ project, verdicts, store: mcpStore, signal: ctx.signal, progress: (p) => (phase = p) });
+    const s = await proofLoop({ project, verdicts, store: mcpStore, signal: ctx?.signal, progress: (p) => (phase = p) });
     return resultText(renderResult(s, 'mcp'));
   } catch (err) {
     return resultText(`proof_run: ${err instanceof Error ? err.message : String(err)}`, true);

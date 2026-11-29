@@ -88,3 +88,12 @@ for (const name of ['codex-mcp-client', 'claude-code']) {
     assert.equal(calls.length, 2, 'cancelled queued call never reaches upstream');
   });
 }
+
+// Moved from scripts/test-remote.mjs when the remote transport was removed.
+test('anchor: browser_evaluate is UNTOUCHED on stdio — visible and reaching upstream', async (t) => {
+  const { client, calls } = await connect(t, 'claude-code');
+  assert.equal((await client.listTools()).tools.some((tool) => tool.name === 'browser_evaluate'), true, 'visible on stdio');
+  const res = await client.callTool({ name: 'browser_evaluate', arguments: {} });
+  assert.notEqual(res.isError, true, 'not rejected on stdio');
+  assert.equal(calls.at(-1)?.name, 'browser_evaluate', 'the call reached upstream');
+});

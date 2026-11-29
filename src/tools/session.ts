@@ -108,7 +108,7 @@ export interface LoginOptions {
    * The resolved human-present wait. Set by the TOOL HANDLER, which is the only
    * layer that knows the surface trust tier, and therefore the only layer that can
    * ask for `{ deadline: 'none' }`. Absent means the surface is unknown, and an
-   * unknown surface is treated as a non-stdio one — capped, not unbounded.
+   * unknown surface is capped, not unbounded.
    */
   wait?: WaitBudget;
   /**
@@ -204,8 +204,8 @@ class CapturedTextError extends Error {
 export type WaitBudget = { deadline: 'none' } | { deadline: 'capped'; ms: number };
 
 /**
- * The bounded default kept for every surface that is NOT stdio, and the fail-closed
- * default anywhere the surface is unknown.
+ * The fail-closed default anywhere the surface is unknown: a caller with no
+ * ToolContext.
  */
 export const CAPPED_HUMAN_WAIT_MS = 300_000;
 
@@ -216,16 +216,14 @@ export const CAPPED_HUMAN_WAIT_MS = 300_000;
  *  • an explicit positive `timeoutMs` always arms a real deadline — an opt-in cap;
  *  • otherwise `stdio` (the local Claude Code process, a human at this display)
  *    waits with no deadline;
- *  • otherwise — `local` and `cloud` HTTP surfaces — the 300s cap STAYS. The headed
- *    window opens on the SERVER host, so on a non-stdio surface there is nobody at
- *    that display and an unbounded wait is an unreclaimable browser.
+ *  • otherwise — no ToolContext, an unknown surface — the 300s cap STAYS.
  *
  * NaN / zero / negative are treated as ABSENT (the surface decides) rather than as
  * Playwright's "0 means forever": a caller that passes garbage asked for nothing.
  *
  * Pure, so the tier rule is testable without a surface or a browser.
  */
-export function resolveHumanWait(explicit: number | undefined, trust: SurfaceTrust): WaitBudget {
+export function resolveHumanWait(explicit: number | undefined, trust: SurfaceTrust | undefined): WaitBudget {
   if (explicit !== undefined && Number.isFinite(explicit) && explicit > 0)
     return { deadline: 'capped', ms: explicit };
   return trust === 'stdio' ? { deadline: 'none' } : { deadline: 'capped', ms: CAPPED_HUMAN_WAIT_MS };
@@ -442,7 +440,7 @@ async function windowStartup<T>(open: () => Promise<T>): Promise<T> {
 
 /**
  * Wait for the human's "I'm signed in" button (login-done.ts), or the window to
- * go. A capped budget (an HTTP surface, or a direct caller) still applies there.
+ * go. A capped budget (a direct caller) still applies there.
  */
 async function waitForButton(button: DoneButton, cancel: CaptureCancel, wait: WaitBudget): Promise<void> {
   const arms: Promise<void>[] = [button.pressed, cancel.promise];
@@ -547,7 +545,7 @@ export async function sessionLogin(opts: LoginOptions): Promise<LoginResult> {
     // press the button or when the window is gone (cancel).
     //
     // An absent `wait` is a DIRECT caller, not a surface: capped, never unbounded.
-    const wait = opts.wait ?? resolveHumanWait(opts.timeoutMs, 'local');
+    const wait = opts.wait ?? resolveHumanWait(opts.timeoutMs, undefined);
     button = await startDoneButton(opts.name, async () =>
       context.pages().filter((p) => !p.isClosed()).map((p) => p.url()),
     );
@@ -951,8 +949,8 @@ export const DEFAULT_PROFILE_DIRECTORY = 'Default';
  * Separators of EVERY platform are refused on every platform, so a name that is
  * harmless here cannot become a traversal on Windows. A symlink is refused too:
  * the copy must come from the profile Chrome itself keeps, not wherever a link
- * points. The error never lists the profiles that do exist — this runs on the
- * local HTTP surface too, and the names are the user's, not the caller's.
+ * points. The error never lists the profiles that do exist — the names are the
+ * user's, not the caller's.
  * Returns the absolute profile path.
  */
 export function validateProfileDirectory(userDataDir: string, name: unknown): string {
@@ -979,8 +977,8 @@ export function validateProfileDirectory(userDataDir: string, name: unknown): st
 /**
  * profile:'system' copies the user's REAL Chrome cookies into a capture, for any
  * site. That is only acceptable where a person is at this display and the caller is
- * the local Claude Code process: the stdio surface. On every other surface, and when
- * the surface is unknown (missing or unrecognised trust), it is refused — the same
+ * the local Claude Code process: the stdio surface. When the surface is unknown
+ * (missing or unrecognised trust), it is refused — the same
  * fail-closed rule as resolveHumanWait. Checked before any profile name is looked up,
  * so a refused caller learns nothing about which profiles exist or where.
  * Returns the refusal message, or undefined when allowed.
@@ -990,14 +988,14 @@ export function systemProfileRefusal(
   profileDirectory: unknown,
   trust: SurfaceTrust | undefined,
 ): string | undefined {
-  // Only e2e-proof-mcp's own profiles are safe off stdio. 'system' and an explicit
-  // <path> both reach a real browser profile's cookies, so both need stdio.
+  // Only e2e-proof-mcp's own profiles are safe without a stdio ToolContext. 'system'
+  // and an explicit <path> both reach a real browser profile's cookies, so both need stdio.
   const ownProfile = profile === undefined || profile === 'temp' || profile === 'dedicated';
   if (ownProfile && profileDirectory == null) return undefined;
   if (trust === 'stdio') return undefined;
   return (
     'profile:"system", an explicit profile path, and profileDirectory reach a real browser profile\'s ' +
-    'cookies, so they are accepted only on the local stdio surface, never over HTTP. Use profile:"temp" ' +
+    'cookies, so they are accepted only on the local stdio surface. Use profile:"temp" ' +
     'or "dedicated" instead.'
   );
 }
@@ -1561,7 +1559,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     // takes as long as it takes. An absent `wait` is a direct caller, not a surface,
     // so it stays capped (resolveHumanWait).
     const w: AttachWait = {
-      wait: opts.wait ?? resolveHumanWait(opts.timeoutMs, 'local'),
+      wait: opts.wait ?? resolveHumanWait(opts.timeoutMs, undefined),
       chromeExited: () => chromeExited,
     };
     if (w.wait.deadline === 'none') log('attach: no time limit — closing the Chrome window cancels the capture');
@@ -2148,7 +2146,7 @@ const loginDefinition: Tool = {
           'site that rejects a fresh profile. Chrome 136+ blocks the debug port on its default ' +
           'user-data-dir, hence a copy rather than driving it. Works while that Chrome is running; ' +
           'the export is auto-scoped to the login site\'s domain and the copy is deleted afterwards. ' +
-          'STDIO ONLY: refused on any HTTP surface; it saves only when the human presses "I\'m signed in, ' +
+          'It saves only when the human presses "I\'m signed in, ' +
           'save it". Or an explicit user-data-dir path, driven in place (that one must not be open in Chrome).',
       },
       profileDirectory: {
@@ -2163,7 +2161,7 @@ const loginDefinition: Tool = {
         type: 'number',
         description:
           'Optional timeout cap in ms. On the stdio surface, headed and attach modes wait indefinitely ' +
-          'by default (the human takes as long as they need). On HTTP surfaces the default is 300000.',
+          'by default (the human takes as long as they need).',
       },
       credKeys: {
         type: 'object',
@@ -2247,7 +2245,7 @@ async function loginHandler(args: Record<string, unknown>, ctx?: ToolContext): P
   // Only the handler knows the SURFACE, so only the handler can grant an unbounded
   // wait; a missing ctx is an unknown surface, and an unknown surface is capped.
   const human = opts.headed === true || opts.attach === true;
-  if (human) opts.wait = resolveHumanWait(opts.timeoutMs, ctx?.trust ?? 'local');
+  if (human) opts.wait = resolveHumanWait(opts.timeoutMs, ctx?.trust);
   return bindAndReport(await runCapture(opts, ctx, human), ctx, args);
 }
 
@@ -2520,7 +2518,7 @@ const solveChallengeDefinition: Tool = {
           "of the host's REAL Chrome (cookies, prefs, Local State) into the driven profile so whatever " +
           'that browser has earned with the site carries past a HARD wall. Works while that Chrome is ' +
           'running; the export is auto-scoped to the site\'s domain and the copy is deleted afterwards. ' +
-          'STDIO ONLY (refused on any HTTP surface), and never saved passively: the human must press ' +
+          'Never saved passively: the human must press ' +
           '"I\'m signed in, save it" in the window. Or an explicit user-data-dir path, driven in place (that one must not be open in Chrome).',
       },
       profileDirectory: {
@@ -2535,7 +2533,7 @@ const solveChallengeDefinition: Tool = {
         type: 'number',
         description:
           'Optional timeout cap in ms. On the stdio surface the default is no limit (the human takes ' +
-          'as long as they need to clear the challenge). On HTTP surfaces the default is 300000.',
+          'as long as they need to clear the challenge).',
       },
       lease: LEASE_PROPERTY,
     },
@@ -2598,7 +2596,7 @@ export function solveChallenge(
       timeoutMs,
       trust: ctx?.trust, // the engine refuses profile:'system' unless this is 'stdio'
       // Always human-present: the whole point is a person clearing the wall by hand.
-      wait: resolveHumanWait(timeoutMs, ctx?.trust ?? 'local'),
+      wait: resolveHumanWait(timeoutMs, ctx?.trust),
     },
     ctx,
     true,

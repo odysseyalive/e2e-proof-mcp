@@ -50,9 +50,6 @@
  * The token rename is the one scripts/merge-claude.mjs uses for hook matchers
  * (its MATCHER_RE): duplicated, not shared, because that file is a script outside
  * this rootDir. scripts/test-playwright-mcp-migrate.mjs runs both on the same vectors.
- *
- * Stdio only: it writes into the user's project. The handler refuses any other
- * surface itself; ALWAYS_DENIED in src/index.ts strips it from the HTTP tiers.
  */
 
 import crypto from 'node:crypto';
@@ -967,8 +964,6 @@ const definition: Tool = {
 const resultText = (t: string, isError = false): CallToolResult => ({ content: [{ type: 'text', text: t }], ...(isError ? { isError } : {}) });
 
 export async function playwrightMcpMigrateHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
-  // It writes into the user's project: an omitted ctx is an unknown surface, never stdio.
-  if (ctx?.trust !== 'stdio') return resultText(`${TOOL} runs only on the local stdio surface: it edits the project's files.`, true);
   try {
     const extra = Object.keys(args ?? {}).find((k) => !['project', 'mode', 'plan'].includes(k));
     if (extra) throw new ProofError(`refused: ${TOOL} takes only project, mode and plan (got ${shownPath(extra).slice(0, 40)}).`);
