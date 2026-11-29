@@ -98,7 +98,8 @@ function buildInstructions(
     lines.push(
       'SHARED BROWSER, QUEUED: every browser_* call and session rebind waits its turn, one at a time. For a ' +
         'multi-step turn no other agent may interleave, browser_lease_acquire → pass `lease` on each call → ' +
-        'browser_lease_release. web_fetch is NOT queued (its own browser; each fetch gets its own page).',
+        'browser_lease_release. web_fetch is not in this queue (its own browser; each fetch gets its own page), but ' +
+        'each render takes a slot in the machine-wide render lane (half the cores; 1 while a suite holds the e2e slot).',
     );
   }
   if (names.has('session_login')) {
@@ -325,7 +326,11 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
     'plus numbers read from /proc, and pendingWalls() (src/tools/web-fetch.ts): hosts parsed from ' +
     'URLs callers asked web_fetch for, times and counts, never page content. Its e2eSlot field is slotStatus() ' +
     '(src/e2e-slot.ts) and renderLane is renderStatus() (src/render-lane.ts): ticket and claim files other local processes wrote — pids, timestamps, a session id, and a cwd and ' +
-    'command clamped to 200 printable characters — never page content. No browser is touched and no page is read.',
+    'command clamped to 200 printable characters — never page content. renderLane.log is the turn log as its path ' +
+    'and numbers (turn counts, waits), no session, tool or URL. queue is browserQueue.snapshot() (src/queue.ts), ' +
+    'this server only: its pid, ages and counts, the running call’s label (the client’s tool name, or ' +
+    'rebind-to-<session name>) as a slug of at most 64, and the lease holder slug — never the lease token, a URL ' +
+    'or any other call argument. No browser is touched and no page is read.',
   browser_lease_release:
     'releaseHandler (src/tools/lease.ts) returns BrowserQueue.release’s fixed notes (src/queue.ts) ' +
     'about the caller’s own token. No browser is touched.',

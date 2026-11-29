@@ -23,15 +23,28 @@
  *     is the waiting session served longest ago, read from render/served/<key>.
  *   - A wait is bounded (10 min by default). Past it the call goes ahead anyway
  *     and says so: a user's page check is never failed by this lane.
- *   - Cheap when uncontended: no waiters and a free slot is a couple of readdirs
- *     and one rename, no ticket file, no process table. Liveness checks and the
- *     stale sweep run only on the slow path, when the lane looks full.
+ *   - Cheap when uncontended: no waiters and a free slot is a couple of readdirs,
+ *     one rename and one appended log line, no ticket file, no process table.
+ *     Liveness checks and the stale sweep run only on the slow path, when the
+ *     lane looks full.
+ *   - Every turn is logged, waited or not (2026-11-29): a peer had to grep agent
+ *     transcripts for "[render slot: waited" to measure lane waits. The log holds
+ *     shortened session ids and tool names only, never a URL or page content, and
+ *     a log that cannot be written costs the render nothing.
  *
  * Layout under <slot dir>/render/:
  *   slots/<i>/<id>        a claim; the file holds the holder's JSON (session,
- *                         pid, start, tool, since), so the fast path writes nothing else
+ *                         pid, start, tool, since), so the fast path writes nothing
+ *                         else but its log line
  *   tickets/<id>.json     a waiter (slow path only); id sorts by enqueue time
  *   served/<session key>  when that session last got a slot, for the round-robin
+ *   log/turns.jsonl       one JSON line per granted turn (ts, session, tool,
+ *                         waitedMs, behind, unslotted), appended with O_APPEND;
+ *                         past E2E_PROOF_MCP_RENDER_LOG_MAX_BYTES (1 MiB) renamed to
+ *   log/turns.1.jsonl     the one previous generation. Directory 0700, files 0600.
+ *                         Outside slots/, tickets/ and served/ on purpose: nothing
+ *                         sweeps it, and no reader of those (here or in an older
+ *                         playwright-mcp sharing this directory) sees it.
  */
 
 import fs from 'node:fs';
@@ -61,6 +74,10 @@ const SUITE_SWEEP_EVERY_MS = 5_000;
 const SERVED_KEEP_MS = 3_600_000;
 /** Waits shorter than this are not mentioned in a result. */
 const NOTE_AFTER_MS = 1_000;
+/** The turn log's size cap; one line is ~150 bytes, so ~7000 turns a generation. */
+const DEFAULT_LOG_MAX_BYTES = 1024 * 1024;
+/** At most this many "behind" sessions per log line, so a line stays one small write. */
+const LOG_BEHIND_MAX = 16;
 
 function envPositive(name: string, fallback: number): number {
   const raw = Number(env(name));
@@ -85,6 +102,22 @@ const laneDir = () => path.join(slotDir(), 'render');
 const slotsDir = () => path.join(laneDir(), 'slots');
 const ticketsDir = () => path.join(laneDir(), 'tickets');
 const servedDir = () => path.join(laneDir(), 'served');
+const logDir = () => path.join(laneDir(), 'log');
+const logFile = () => path.join(logDir(), 'turns.jsonl');
+const rotatedLogFile = () => path.join(logDir(), 'turns.1.jsonl');
+
+/** E2E_PROOF_MCP_RENDER_LOG_MAX_BYTES: past it the turn log is rotated; at most two generations are kept. */
+export const renderLogMaxBytes = () => envPositive('RENDER_LOG_MAX_BYTES', DEFAULT_LOG_MAX_BYTES);
+
+/** One line of the turn log. Session ids are short() values; no URL, no page content. */
+export interface RenderLogRecord {
+  ts: string;
+  session: string;
+  tool: string;
+  waitedMs: number;
+  behind: string[];
+  unslotted: boolean;
+}
 
 export interface RenderHolder {
   id: string;
@@ -287,6 +320,98 @@ export interface RenderTurn {
 
 const short = (key: string) => (key.startsWith('pid-') ? `server ${key.slice(4)}` : `session ${key.slice(0, 8)}`);
 
+// ── turn log ────────────────────────────────────────────────────────────────
+
+/**
+ * A session key as the log holds it: short()'s form, from a file-safe spelling.
+ * Only a real `pid-<n>` key keeps more than eight characters.
+ */
+const logSession = (key: string) => (/^pid-\d{1,10}$/.test(key) ? short(key) : `session ${fileKey(key).slice(0, 8)}`);
+/** Tool names are this server's own; anything else (a URL passed by mistake) is not written. */
+const logTool = (tool: string) => (/^[\w.-]{1,64}$/.test(tool) ? tool : 'unknown');
+
+function openLog(file: string): number {
+  const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT;
+  try {
+    return fs.openSync(file, flags, 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.dirname(file), 0o700); // not left to the umask
+    return fs.openSync(file, flags, 0o600);
+  }
+}
+
+/**
+ * Append one turn. One write(2) of one line under O_APPEND, so servers appending
+ * at once never interleave inside a line. Past the cap the file is renamed to the
+ * previous generation. Never throws: the log is for measuring the lane, and a
+ * state directory that cannot be written means no log line, not no page.
+ */
+function logTurn(key: string, tool: string, waitedMs: number, behind: Iterable<string>, unslotted: boolean): void {
+  try {
+    const rec: RenderLogRecord = {
+      ts: new Date().toISOString(),
+      session: logSession(key),
+      tool: logTool(tool),
+      waitedMs: Math.max(0, Math.round(waitedMs)),
+      behind: [...behind].slice(0, LOG_BEHIND_MAX).map(logSession),
+      unslotted,
+    };
+    const line = `${JSON.stringify(rec)}\n`;
+    const file = logFile();
+    const fd = openLog(file);
+    let size: number;
+    let ino: number;
+    try {
+      const st = fs.fstatSync(fd);
+      if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
+      fs.writeSync(fd, line);
+      size = st.size + Buffer.byteLength(line);
+      ino = st.ino;
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (size > renderLogMaxBytes()) rotateLog(file, ino);
+  } catch {
+    /* measurement only */
+  }
+}
+
+/**
+ * Many servers may cross the cap at the same moment. Each renames only the file
+ * it just wrote to, and only while that file is still over the cap, so a loser
+ * of the race finds a fresh file (or none) and leaves it alone: a lost race costs
+ * nothing, and the worst a narrower race can cost is one generation of history.
+ */
+function rotateLog(file: string, ino: number): void {
+  const st = fs.statSync(file);
+  if (st.ino !== ino || st.size <= renderLogMaxBytes()) return;
+  fs.renameSync(file, rotatedLogFile());
+}
+
+function readLog(): RenderLogRecord[] {
+  const out: RenderLogRecord[] = [];
+  for (const file of [rotatedLogFile(), logFile()]) {
+    let text: string;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const l of text.split('\n')) {
+      if (!l) continue;
+      try {
+        const r = JSON.parse(l) as RenderLogRecord;
+        if (typeof r.waitedMs === 'number' && Number.isFinite(r.waitedMs) && !Number.isNaN(Date.parse(r.ts))) out.push(r);
+      } catch {
+        /* a torn or foreign line */
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Take a render slot for one call. Never rejects except on abort: past the max
  * wait it resolves unslotted. The handle's release is idempotent and also runs
@@ -300,6 +425,7 @@ export async function takeRender(tool: string, opts: RenderOptions = {}): Promis
     // A page check is never failed by this lane: a state directory that cannot
     // be written (read-only home, full disk) means no slot, not no page.
     const reason = err instanceof Error ? err.message : String(err);
+    logTurn(sessionKey(), clamp(tool), 0, [], true); // usually unwritable too; tried, never thrown
     return { waitedMs: 0, behind: [], unslotted: true, unavailable: reason, release: () => {} };
   }
 }
@@ -325,7 +451,9 @@ async function queueForRender(tool: string, opts: RenderOptions): Promise<Render
   };
   const granted = (unslotted: boolean, behind: Set<string>): RenderTurn => {
     if (!unslotted) process.on('exit', release);
-    return { waitedMs: Date.now() - started, behind: [...behind].map(short), unslotted, release };
+    const waitedMs = Date.now() - started;
+    logTurn(key, holder.tool, waitedMs, behind, unslotted);
+    return { waitedMs, behind: [...behind].map(short), unslotted, release };
   };
   const claimAny = (slots: number[]): boolean => {
     holder.since = new Date().toISOString();
@@ -414,6 +542,41 @@ export interface RenderStatus {
   limitDuringSuite: number;
   holders: { session: string; pid: number; tool: string; since: string; heldSec: number }[];
   waiting: { session: string; count: number; oldestWaitSec: number; tools: string[] }[];
+  /** The turn log (log/turns.jsonl and its previous generation), as numbers: no session, tool or URL. */
+  log: RenderLogSummary;
+}
+
+export interface RenderLogSummary {
+  file: string;
+  maxBytes: number;
+  /** Turns on record, waited or not. */
+  turns: number;
+  /** The oldest turn on record, or null when there is none. */
+  since: string | null;
+  /** Turns that waited NOTE_AFTER_MS or more (the ones a result mentions). */
+  waited: number;
+  /** Turns whose bounded wait ran out and went ahead without a slot. */
+  unslotted: number;
+  /** Wait per turn in seconds, over every turn on record. */
+  waitSec: { p50: number; p95: number; max: number; total: number };
+}
+
+/** Read-only: a missing or unreadable log is zeros; nothing is created or rotated. */
+export function renderLogSummary(): RenderLogSummary {
+  const recs = readLog();
+  const ms = recs.map((r) => Math.max(0, r.waitedMs)).sort((a, b) => a - b);
+  const sec = (v: number) => Math.round(v / 100) / 10;
+  const pct = (p: number) => (ms.length ? sec(ms[Math.min(ms.length - 1, Math.ceil(p * ms.length) - 1)]) : 0);
+  const oldest = recs.reduce((m, r) => Math.min(m, Date.parse(r.ts)), Infinity);
+  return {
+    file: logFile(),
+    maxBytes: renderLogMaxBytes(),
+    turns: recs.length,
+    since: Number.isFinite(oldest) ? new Date(oldest).toISOString() : null,
+    waited: ms.filter((v) => v >= NOTE_AFTER_MS).length,
+    unslotted: recs.filter((r) => r.unslotted === true).length,
+    waitSec: { p50: pct(0.5), p95: pct(0.95), max: ms.length ? sec(ms[ms.length - 1]) : 0, total: sec(ms.reduce((a, b) => a + b, 0)) },
+  };
 }
 
 /** The render lane as it stands. Read-only: dead entries are left out, not removed. */
@@ -444,6 +607,7 @@ export async function renderStatus(now = Date.now()): Promise<RenderStatus> {
     limitDuringSuite: renderSlotsDuringSuite(),
     holders,
     waiting: [...bySession.values()],
+    log: renderLogSummary(),
   };
 }
 
@@ -456,5 +620,12 @@ export function formatRenderStatus(r: RenderStatus): string {
   for (const w of r.waiting)
     lines.push(`  WAIT    ${short(w.session)}: ${w.count} call${w.count === 1 ? '' : 's'} (${w.tools.join(', ')}), oldest ${w.oldestWaitSec}s`);
   if (!r.holders.length && !r.waiting.length) lines.push('  idle');
+  const g = r.log;
+  lines.push(
+    g.turns
+      ? `  LOG     ${g.turns} turn${g.turns === 1 ? '' : 's'} since ${g.since}: ${g.waited} waited 1s+, ${g.unslotted} ran without a slot; ` +
+          `wait p50 ${g.waitSec.p50}s, p95 ${g.waitSec.p95}s, max ${g.waitSec.max}s, total ${g.waitSec.total}s [${g.file}]`
+      : `  LOG     no turns on record [${g.file}]`,
+  );
   return lines.join('\n') + '\n';
 }

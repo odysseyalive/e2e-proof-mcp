@@ -260,3 +260,156 @@ test('a lane that cannot be written never fails the page check', async (t) => {
   assert.ok(turn.unavailable);
   assert.equal(renderNote(turn), undefined, 'no "waited" note for a wait that never happened');
 });
+
+// ── the turn log (render/log/turns.jsonl) ───────────────────────────────────
+// Every granted turn is one JSON line: ts, session, tool, waitedMs, behind,
+// unslotted. Session ids only, never a URL or page content; 0700/0600; rotated
+// at a size cap with one previous generation kept.
+const LOG_KEYS = ['behind', 'session', 'tool', 'ts', 'unslotted', 'waitedMs'];
+const logDirOf = (dir) => path.join(dir, 'render', 'log');
+const logFiles = (dir) => [path.join(logDirOf(dir), 'turns.1.jsonl'), path.join(logDirOf(dir), 'turns.jsonl')];
+/** Every record on file, oldest generation first; a line that does not parse fails the test. */
+function logRecords(dir) {
+  const out = [];
+  for (const f of logFiles(dir)) {
+    if (!fs.existsSync(f)) continue;
+    for (const l of fs.readFileSync(f, 'utf8').split('\n')) if (l) out.push(JSON.parse(l));
+  }
+  return out;
+}
+function assertRecord(r) {
+  assert.deepEqual(Object.keys(r).sort(), LOG_KEYS, `exact field set: ${JSON.stringify(r)}`);
+  assert.equal(new Date(r.ts).toISOString(), r.ts, 'ts is an ISO timestamp');
+  assert.match(r.session, /^(session|server) [\w.-]+$/, 'session is a short() id');
+  assert.equal(typeof r.tool, 'string');
+  assert.ok(Number.isInteger(r.waitedMs) && r.waitedMs >= 0, 'waitedMs is whole ms');
+  assert.ok(Array.isArray(r.behind) && r.behind.every((b) => /^(session|server) [\w.-]+$/.test(b)), 'behind holds short() ids only');
+  assert.equal(typeof r.unslotted, 'boolean');
+}
+
+test('turn log: a zero-wait turn and an unslotted turn are both logged, with exactly their fields', async (t) => {
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200' });
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200', E2E_PROOF_MCP_RENDER_POLL_MS: '20', CLAUDE_CODE_SESSION_ID: 'abcd1234-log-test' });
+  const { takeRender } = await import('../dist/render-lane.js');
+  (await takeRender('browser_snapshot')).release();
+  const [held, release] = gate(l.dir);
+  const holder = server('h', held, l, { session: 'hold5678-other' });
+  await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
+  const turn = await takeRender('browser_click');
+  turn.release();
+  assert.equal(turn.unslotted, true);
+  release();
+  await holder.done;
+  const recs = logRecords(l.dir);
+  recs.forEach(assertRecord);
+  const mine = recs.filter((r) => r.session === 'session abcd1234');
+  assert.equal(mine.length, 2, 'both of this session\'s turns are on record');
+  assert.deepEqual({ ...mine[0], ts: 0, waitedMs: 0 }, { ts: 0, session: 'session abcd1234', tool: 'browser_snapshot', waitedMs: 0, behind: [], unslotted: false });
+  assert.ok(mine[0].waitedMs < 1000, 'the uncontended turn barely waited');
+  assert.deepEqual({ ...mine[1], ts: 0 }, { ts: 0, session: 'session abcd1234', tool: 'browser_click', waitedMs: mine[1].waitedMs, behind: ['session hold5678'], unslotted: true });
+  assert.ok(mine[1].waitedMs >= 200, 'the unslotted turn waited out its bound');
+  assert.ok(recs.some((r) => r.session === 'session hold5678' && !r.unslotted), 'the other server\'s turn is on record too');
+});
+
+test('turn log: directory 0700 and file 0600, set explicitly, not left to the umask', { skip: !POSIX && 'POSIX modes' }, async (t) => {
+  const l = lane();
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir });
+  const { takeRender } = await import('../dist/render-lane.js');
+  (await takeRender('browser_snapshot')).release();
+  const [, file] = logFiles(l.dir);
+  assert.equal(fs.statSync(logDirOf(l.dir)).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  fs.chmodSync(file, 0o644); // as a loose umask or an editor might leave it
+  (await takeRender('browser_snapshot')).release();
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'a loose mode is put back');
+  assert.equal(logRecords(l.dir).length, 2);
+});
+
+test('turn log: the size cap rotates the file and keeps it bounded', async (t) => {
+  const l = lane();
+  const CAP = 1000;
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_LOG_MAX_BYTES: String(CAP) });
+  const { takeRender, renderStatus } = await import('../dist/render-lane.js');
+  for (let i = 0; i < 100; i++) (await takeRender('browser_snapshot')).release();
+  const [old, cur] = logFiles(l.dir);
+  const line = Math.max(...[old, cur].flatMap((f) => fs.readFileSync(f, 'utf8').split('\n').map((s) => s.length + 1)));
+  assert.ok(fs.statSync(old).size <= CAP + line, `rotated generation bounded: ${fs.statSync(old).size}`);
+  assert.ok(fs.statSync(cur).size <= CAP + line, `current file bounded: ${fs.statSync(cur).size}`);
+  assert.deepEqual(fs.readdirSync(logDirOf(l.dir)).sort(), ['turns.1.jsonl', 'turns.jsonl'], 'two generations, nothing else');
+  if (POSIX) assert.equal(fs.statSync(old).mode & 0o777, 0o600, 'the rotated file stays 0600');
+  const recs = logRecords(l.dir);
+  recs.forEach(assertRecord);
+  assert.ok(recs.length < 100 && recs.length > 0, 'older turns rotated out');
+  assert.equal((await renderStatus()).log.turns, recs.length, 'the summary reads both generations');
+});
+
+test('turn log: servers appending at once never tear a line, and a rotation race is harmless', async () => {
+  // No cap in play: every turn of eight servers x 8 concurrent calls (more than 10 in one
+  // process trips Node's exit-listener warning, one per held turn) is on record, each line whole.
+  const a = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '200' });
+  const runsA = await Promise.all(['p', 'q', 'r', 's', 't', 'u', 'v', 'w'].map((n) => server(n, 0, a, { n: 8 }).done));
+  assert.deepEqual(runsA.map((r) => r.code), Array(8).fill(0), runsA.map((r) => r.stderr).join(''));
+  const all = logRecords(a.dir);
+  all.forEach(assertRecord);
+  assert.equal(all.length, 64, 'one line per turn, none lost or torn');
+  // A tiny cap: every server crosses it at once, over and over.
+  const CAP = 400;
+  const b = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '200', E2E_PROOF_MCP_RENDER_LOG_MAX_BYTES: String(CAP) });
+  const runsB = await Promise.all(['p', 'q', 'r', 's', 't', 'u', 'v', 'w'].map((n) => server(n, 0, b, { n: 8 }).done));
+  assert.deepEqual(runsB.map((r) => [r.code, r.stderr]), Array(8).fill([0, '']), 'no server crashed on a lost race');
+  assert.equal(marks(b.log).filter((m) => m.kind === 'enter').length, 64, 'every render ran');
+  logRecords(b.dir).forEach(assertRecord);
+  for (const f of logFiles(b.dir)) if (fs.existsSync(f)) assert.ok(fs.statSync(f).size <= CAP + 8 * 200, `${path.basename(f)} bounded: ${fs.statSync(f).size}`);
+  assert.deepEqual(fs.readdirSync(logDirOf(b.dir)).filter((n) => !/^turns(\.1)?\.jsonl$/.test(n)), [], 'no stray files');
+});
+
+test('turn log: no URL or page content ever reaches a record', async (t) => {
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200' });
+  const [held, release] = gate(l.dir);
+  // A holder whose "session id" is a URL lands in the waiter's behind list.
+  const holder = server('h', held, l, { session: 'https://holder.example:8443/x?token=SECRET' });
+  await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '200', E2E_PROOF_MCP_RENDER_POLL_MS: '20', CLAUDE_CODE_SESSION_ID: 'pid-http://me.example/page?q=PRIVATE' });
+  const { takeRender } = await import('../dist/render-lane.js');
+  const turn = await takeRender('https://page.example/path?q=CONTENT <h1>Page body text</h1>');
+  turn.release();
+  release();
+  await holder.done;
+  const text = logFiles(l.dir).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'utf8')).join('');
+  const recs = logRecords(l.dir);
+  assert.equal(recs.length, 2, 'the holder\'s turn and the unslotted one');
+  recs.forEach(assertRecord);
+  const mine = recs.find((r) => r.unslotted);
+  assert.equal(mine.tool, 'unknown', 'a URL-shaped tool name is not written');
+  assert.equal(mine.behind.length, 1, 'the holder is on record as a short id');
+  for (const r of recs) for (const v of [r.session, r.tool, ...r.behind]) assert.doesNotMatch(v, /[/:?=<>]/, `no URL syntax in ${v}`);
+  for (const bad of ['holder.example', 'me.example', 'page.example', 'SECRET', 'PRIVATE', 'CONTENT', 'Page body', '://']) assert.ok(!text.includes(bad), `"${bad}" is not in the log`);
+});
+
+test('turn log: --slot-status and the status JSON carry a summary in seconds', async () => {
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1' });
+  const [held, release] = gate(l.dir);
+  const holder = server('h', held, l, { session: 'session-hold' });
+  await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
+  const w = server('w', 10, l, { session: 'session-wait' });
+  await until(() => waiters(l.dir) === 1, 10_000, 'the waiter');
+  await sleep(1_200);
+  release();
+  await Promise.all([holder.done, w.done]);
+  const run = (args) =>
+    new Promise((resolve) => {
+      const c = spawn(process.execPath, [SLOT_BIN, ...args], { env: l.env });
+      let s = '';
+      c.stdout.on('data', (d) => (s += d));
+      c.on('close', () => resolve(s));
+    });
+  const out = await run(['--status']);
+  assert.match(out, /LOG {5}2 turns since \S+Z: 1 waited 1s\+, 0 ran without a slot; wait p50 \d+(\.\d)?s, p95 \d+(\.\d)?s, max \d+(\.\d)?s/);
+  const { render } = JSON.parse(await run(['--status', '--json']));
+  assert.equal(render.log.turns, 2);
+  assert.equal(render.log.waited, 1);
+  assert.equal(render.log.unslotted, 0);
+  assert.ok(render.log.waitSec.max >= 1.2, `max wait ${render.log.waitSec.max}s`);
+  assert.equal(render.log.file, path.join(l.dir, 'render', 'log', 'turns.jsonl'));
+  assert.doesNotMatch(JSON.stringify({ ...render.log, file: '' }), /session-|browser_/, 'the summary is numbers, no ids or tools');
+});
