@@ -30,15 +30,19 @@ The remote surface is deliberately different from the local one:
   `browser_evaluate` injects script into page context. It does neither, so the
   connector keeps its stated purpose without it.
 - **Denylisted remotely** (filtered from `tools/list` **and** rejected by
-  `tools/call`), in two tiers. Twelve are denied on every non-stdio surface,
+  `tools/call`), in two tiers. Nineteen are denied on every non-stdio surface,
   including the local no-auth option: `browser_run_code_unsafe`,
   `browser_evaluate`, `browser_file_upload`, `session_scaffold_tests`,
   `suite_scaffold`, `suite_audit`, `browser_status` (it reads the host's
-  process table and other sessions' client ids), and the five `movie_*` tools
+  process table and other sessions' client ids), the five `movie_*` tools
   (they read local files, write and delete under the config dir, run ffmpeg,
-  and can load a saved session). Four more are denied only on the cloud (OAuth)
+  and can load a saved session), the five `term_*` tools (they run a command in
+  a shell as the user), `proof_run` (it runs the project's own commands) and
+  `playwright_mcp_migrate` (it rewrites files in the user's project). The list
+  is `ALWAYS_DENIED` in `src/index.ts`. `suite_methodology` stays exposed: it
+  only returns text. Four more are denied only on the cloud (OAuth)
   surface: `session_login`, `session_status`, `session_solve_challenge`,
-  `session_attach`. So the cloud surface drops all sixteen. The no-auth surface
+  `session_attach`. So the cloud surface drops all twenty-three. The no-auth surface
   keeps the second group because none of them act autonomously. Three open a
   headed window for the human, and `session_status` only reports whether a saved
   session exists. None of this touches the local stdio surface. Claude Code on
