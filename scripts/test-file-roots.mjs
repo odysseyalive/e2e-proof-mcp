@@ -429,38 +429,12 @@ test('real: file:// inside the project opens; outside, through a symlink, /etc/p
   }
 });
 
-test('real: a cloud or local-HTTP turn after a stdio file: page sees none of it; stdio still opens and follows in-root links', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+test('real: stdio opens a file: page and follows its in-root links', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
   const w = world();
   const s = await realServer(w);
   const home = pathToFileURL(path.join(w.project, 'home.html')).href;
-  const leaked = /HOME-MARK|LINKED-MARK|file:\/\//;
   try {
-    for (const trust of ['cloud', 'local']) {
-      const remote = await s.surface({ trust });
-      // stdio opens a page from disk, then moves the tab on, so the file: page is
-      // only in its history.
-      const opened = await s.call('browser_navigate', { url: home });
-      assert.match(tree(w, opened), /HOME-MARK/, text(opened));
-      await s.call('browser_navigate', { url: 'about:blank' });
-      await s.call('browser_tabs', { action: 'new' });
-      await s.call('browser_navigate', { url: home });
-      await s.call('browser_navigate', { url: 'about:blank' });
-      // No tab shows a file: URL now, so it is the guard's record of the load,
-      // not the page URLs, that makes the next turn start on a fresh browser.
-
-      const snap = await remote('browser_snapshot', {});
-      assert.doesNotMatch(tree(w, snap), leaked, `${trust}: snapshot`);
-      const tabs = await remote('browser_tabs', { action: 'list' });
-      assert.doesNotMatch(text(tabs), leaked, `${trust}: tabs`);
-      const back = await remote('browser_navigate_back', {});
-      assert.doesNotMatch(text(back), leaked, `${trust}: history`);
-      assert.doesNotMatch(tree(w, await remote('browser_snapshot', {})), leaked, `${trust}: snapshot after back`);
-      const nav = await remote('browser_navigate', { url: home });
-      assert.ok(nav.isError, `${trust}: file: navigation is refused`);
-      assert.doesNotMatch(text(nav), /HOME-MARK/);
-    }
-
-    // stdio afterwards: the page opens again and its in-root link is followed.
+    // stdio opens the page and its in-root link is followed.
     const again = await s.call('browser_navigate', { url: home });
     assert.ok(!again.isError, text(again));
     const ref = /link "in" \[ref=(\w+)\]/.exec(tree(w, await s.call('browser_snapshot', {})))?.[1];

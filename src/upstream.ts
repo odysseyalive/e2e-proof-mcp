@@ -67,9 +67,8 @@ import {
   STEALTH_INIT,
   stealthContextOptions,
 } from './stealth.js';
-import { egressRestricted, installContextEgressGuard, BLOCKED_ORIGIN_PATTERNS } from './egress.js';
 import { browserQueue, type RunOptions } from './queue.js';
-import { fileUrlPath, pageFileAllowed } from './file-roots.js';
+import { pageFileAllowed } from './file-roots.js';
 
 const log = (...args: unknown[]) => console.error('[e2e-proof-mcp]', ...args);
 
@@ -90,8 +89,6 @@ interface Bound {
   touch: () => void;
   /** Put the file: guard on the live browser, if one is up. */
   guardFiles: () => Promise<void>;
-  /** Whether the live browser has loaded a file: URL, or shows one now. */
-  holdsFiles: () => boolean;
 }
 
 let current: Bound | undefined;
@@ -241,7 +238,7 @@ export const BROWSER_POOL: ProfilePool = {
 
 /**
  * Build the @playwright/mcp config. Only what upstream applies to a context it is
- * handed: the stealth init script and the egress block. No `secrets`: upstream
+ * handed: the stealth init script. No `secrets`: upstream
  * would let browser_type type a secrets.env value by its key name, which is the
  * model entering a credential, and every login is now the human's in a window
  * (credKeys auto-login retired 2026-11-28). The launch
@@ -260,32 +257,16 @@ export function upstreamConfig() {
     // handler runs before a call reaches here (src/index.ts), so this is safe only
     // because nothing reaches this connection except through that handler (i19).
     allowUnrestrictedFileAccess: true,
-    // Remote instance: upstream's own host block, a coarse second layer under the
-    // context guard `launchBrowser` installs (SSRF backstop; OS-level is primary).
-    ...(egressRestricted() ? { network: { blockedOrigins: BLOCKED_ORIGIN_PATTERNS } } : {}),
   };
 }
 
 /**
  * Launch one browser_* browser. Unbound: a persistent profile from BROWSER_POOL.
  * Bound: an in-memory context seeded with the capture, on a browser of its own
- * that goes down with the context. On the remote instance the context gets the
- * in-process egress guard before upstream ever sees it; if the guard cannot be
- * installed, the browser is closed and the launch fails rather than running
- * unguarded.
+ * that goes down with the context.
  */
 export async function launchBrowser(storageState?: string): Promise<BrowserContext> {
-  const context = await openBrowser(storageState);
-  if (egressRestricted()) {
-    try {
-      await installContextEgressGuard(context);
-    } catch (err) {
-      await context.close().catch(() => {});
-      await context.browser()?.close().catch(() => {});
-      throw err;
-    }
-  }
-  return context;
+  return openBrowser(storageState);
 }
 
 function openBrowser(storageState?: string): Promise<BrowserContext> {
@@ -305,15 +286,10 @@ function openBrowser(storageState?: string): Promise<BrowserContext> {
  * which would change what a localhost dev page does for everyone who never opens
  * a file.
  *
- * Judged by whose TURN it is (pageFileAllowed), not as stdio for everyone: the
- * HTTP surfaces share this browser, and until 2026-11-24 a remote caller after a
- * stdio file: page could follow its links as stdio (automated review of f4fdef6).
- * Every file: load the guard lets through marks the context in `fileLoaded`, so
- * shedStdioFiles knows the browser has disk content in it.
+ * Judged by whose TURN it is (pageFileAllowed).
  */
 let fileGuardArmed = false;
 const fileGuarded = new WeakSet<BrowserContext>();
-const fileLoaded = new WeakSet<BrowserContext>();
 
 /** The URL of the page a request came from, or undefined when it cannot be told (a worker). */
 function requestingPage(route: Route): string | undefined {
@@ -331,7 +307,6 @@ async function installFileGuard(context: BrowserContext): Promise<void> {
     (route) => {
       if (!pageFileAllowed(route.request().url(), browserQueue.turnTrust(), requestingPage(route)))
         return route.abort('accessdenied');
-      fileLoaded.add(context);
       return route.fallback();
     },
   );
@@ -410,22 +385,17 @@ export function browserOwner(storageState?: string, launch = launchBrowser, sess
   const guardFiles = async (): Promise<void> => {
     if (live) await installFileGuard(live);
   };
-  // The page URLs are a second belt under `fileLoaded`, for a file: page that
-  // somehow came up without the route seeing it: refuse when unsure.
-  const holdsFiles = (): boolean =>
-    !!live && (fileLoaded.has(live) || live.pages().some((p) => fileUrlPath(p.url()) !== undefined));
   return {
     getContext,
     closeBrowser,
     guardFiles,
-    holdsFiles,
     isLive: () => live !== undefined,
     touch: () => handle?.touch(),
   };
 }
 
 async function connect(session: string | null, storageState?: string): Promise<Bound> {
-  const { getContext, closeBrowser, guardFiles, holdsFiles, isLive, touch } = browserOwner(
+  const { getContext, closeBrowser, guardFiles, isLive, touch } = browserOwner(
     storageState,
     launchBrowser,
     session,
@@ -435,7 +405,7 @@ async function connect(session: string | null, storageState?: string): Promise<B
   await server.connect(serverTransport);
   const client = new Client({ name: 'e2e-proof-mcp-proxy', version: '0.4.0' });
   await client.connect(clientTransport);
-  return { server, client, session, storageState, closeBrowser, guardFiles, holdsFiles, isLive, touch };
+  return { server, client, session, storageState, closeBrowser, guardFiles, isLive, touch };
 }
 
 /**
@@ -446,33 +416,6 @@ async function connect(session: string | null, storageState?: string): Promise<B
 async function replaceConnection(previous: Bound): Promise<void> {
   current = await connect(previous.session, previous.storageState);
   await disconnect(previous);
-}
-
-/**
- * A non-stdio turn is about to use the browser: if a stdio call left disk content
- * in it, start that caller on a fresh browser instead. Called INSIDE the turn
- * (src/index.ts), after the queue has recorded its tier.
- *
- * Why the whole browser, not just the file: tabs (2026-11-24, automated review of
- * f4fdef6). The page-side guard stops a remote caller from LOADING a file: URL,
- * but a file: page stdio already opened needs no load to leak: a remote
- * browser_snapshot or browser_take_screenshot reads it as it stands, and so do
- * upstream's per-tab console and network logs. Closing the file: tabs would not
- * reach a file: entry in another tab's history, which a remote
- * browser_navigate_back might bring back from the back-forward cache without a
- * request the route sees (not measured; a fresh browser makes it moot). Measured
- * 2026-11-24 with this replacement switched off: a cloud browser_snapshot read
- * the stdio page's text, while a cloud click on its in-root link was turned into
- * chrome-error:// by the route. A fresh browser has none of it. What it costs: stdio's
- * open tabs, and when bound, cookies the site set after the capture, the same
- * loss as an idle close, paid only after stdio opened a file and a remote caller
- * came next.
- */
-export async function shedStdioFiles(): Promise<void> {
-  const previous = current;
-  if (!previous?.holdsFiles()) return;
-  await replaceConnection(previous);
-  log('browser_* browser replaced: a non-stdio turn followed a stdio one that opened local files');
 }
 
 /** Restart the browser_* browser's idle clock. Called after every browser_* call (src/index.ts). */

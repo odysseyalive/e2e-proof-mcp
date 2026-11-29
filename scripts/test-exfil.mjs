@@ -954,3 +954,46 @@ test('no leak: a secrets.env value in an upstream browser_* result reaches the c
     await client.close();
   }
 });
+
+// ── the private-range host check isLocalTarget delegates to (src/egress.ts) ────
+// Moved from scripts/test-remote.mjs when the remote transport was removed.
+
+const { isBlockedIp, isBlockedHostSync } = await import('../dist/egress.js');
+
+test('egress: private/loopback/link-local/metadata IPs are blocked, public allowed', () => {
+  for (const ip of ['169.254.169.254', '127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '::1', 'fe80::1', 'fd00::1'])
+    assert.equal(isBlockedIp(ip), true, `${ip} blocked`);
+  for (const ip of ['8.8.8.8', '1.1.1.1', '172.32.0.1', '2606:4700::1111'])
+    assert.equal(isBlockedIp(ip), false, `${ip} allowed`);
+});
+
+test('egress: localhost + internal suffixes blocked by host', () => {
+  for (const h of ['localhost', 'foo.internal', 'svc.local', 'metadata.google.internal'])
+    assert.equal(isBlockedHostSync(h), true, `${h} blocked`);
+  assert.equal(isBlockedHostSync('example.com'), false);
+});
+
+// ── ambient session-binding disclosure (ledger DEC-2026-07-28) ────────────────
+// Moved from scripts/test-remote.mjs when the remote transport was removed.
+
+const { withSessionBanner } = await import('../dist/index.js');
+const SESSION = 'acme-portal';
+
+test('binding banner: anonymous browser leaves the result untouched', () => {
+  const result = { content: [{ type: 'text', text: 'snapshot' }] };
+  assert.deepEqual(withSessionBanner(result, null), result);
+});
+
+test('binding banner: local surface names the session and says how to unbind', () => {
+  const out = withSessionBanner({ content: [{ type: 'text', text: 'snapshot' }] }, SESSION);
+  assert.equal(out.content.length, 2, 'appends rather than replaces');
+  assert.equal(out.content[0].text, 'snapshot', 'original content is first and unmodified');
+  assert.match(out.content[1].text, new RegExp(`session "${SESSION}"`));
+  assert.match(out.content[1].text, /session_attach\(\{name:null\}\)/);
+});
+
+test('binding banner: a result with no content array still gets the notice', () => {
+  const out = withSessionBanner({ isError: true }, SESSION);
+  assert.equal(out.isError, true, 'other fields survive');
+  assert.equal(out.content.length, 1);
+});

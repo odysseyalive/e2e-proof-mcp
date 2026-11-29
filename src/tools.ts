@@ -13,19 +13,18 @@
 
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-// Type-only: the trust tiers are DEFINED and documented in src/index.ts, which owns
-// the outward surfaces. Nothing is imported at runtime, so the registry stays free
+// Type-only: the trust type is DEFINED and documented in src/index.ts, which owns
+// the outward surface. Nothing is imported at runtime, so the registry stays free
 // of a require cycle with the server that imports it.
 import type { SurfaceTrust } from './index.js';
 
 /**
  * What a custom tool gets to know about the CALL, as opposed to its arguments.
  *
- * `trust` exists because two tools must behave differently per surface: a human-
- * present capture waits with no deadline on `stdio`, where the person is at this
- * display, and keeps a bounded default on an HTTP surface, where the headed window
- * would open on the server host with nobody in front of it. Arguments cannot carry
- * that — a caller could simply ask for the unbounded wait.
+ * `trust` is always `stdio`, set by the server (src/index.ts callContext). Its
+ * presence is what marks a call as the server's: a human-present capture waits with
+ * no deadline only then, and a caller with no ToolContext keeps the bounded default.
+ * Arguments cannot carry that — a caller could simply ask for the unbounded wait.
  *
  * `progress` is present ONLY when the incoming request carried an
  * `_meta.progressToken`. A long human wait uses it as a heartbeat so the client's

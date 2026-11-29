@@ -18,13 +18,6 @@ import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { getStealthContext, openSessionContext, pace, useStealthContext, writeBackSessionJar } from '../browser.js';
 import { dismissConsent } from '../consent.js';
-import {
-  egressRestricted,
-  assertEgressAllowed,
-  installEgressGuard,
-  EgressBlockedError,
-  type EgressGuardHandle,
-} from '../egress.js';
 import { guardOutbound, sessionAllowsUrl, wrapUntrusted } from '../exfil.js';
 import { TtlCache, canonicalUrl } from '../cache.js';
 import { sessionFilePath, secretInventory } from '../secrets.js';
@@ -32,7 +25,6 @@ import type { ToolContext } from '../tools.js';
 import {
   solveChallenge,
   startHeartbeat,
-  CAPPED_HUMAN_WAIT_MS,
   WALL_SESSION_PREFIX,
   type LoginResult,
 } from './session.js';
@@ -98,7 +90,7 @@ export interface FetchOptions {
    * e.g. "ft" or "nyt". Read in that name's own persistent read profile (an
    * ephemeral context when the profile is busy), seeded from the file, with its
    * own cookie jar — the authed identity never touches the shared scraping profile
-   * (the storageState-isolation rule). Local instance only (refused on remote).
+   * (the storageState-isolation rule).
    */
   session?: string;
   /**
@@ -118,10 +110,8 @@ export interface FetchOptions {
  * having to ask: the clearance a human produced for a host is saved as
  * `wall-<host>` and replayed by every later fetch there; when there is none, or it
  * has lapsed, the same real Chrome window opens on the walled page for the human to
- * clear, and the fetch retries once it is. Only where session_solve_challenge
- * itself is allowed (stdio and the local surface, never cloud), and never for a
- * caller that named its own session. A direct caller with no ctx is an unknown
- * surface and gets the plain render.
+ * clear, and the fetch retries once it is. Never for a caller that named its own
+ * session. A direct caller with no ctx gets the plain render.
  *
  * Unlike session_solve_challenge, nobody asked this call to wait for a person, and
  * an unattended fetch once sat on a window for 3.5 hours (atergolupi.com,
@@ -134,7 +124,7 @@ export interface FetchOptions {
  * captchas himself; what he doesn't want is research silently losing a page". A
  * plain 'blocked' read the same as a hard 403, and an agent (a background subagent
  * most of all) dropped the source. 'blocked' is kept for a wall no window can open
- * for (no display, the cloud surface) and for refusals.
+ * for (no display) and for refusals.
  */
 export async function fetchUrl(
   opts: FetchOptions,
@@ -146,7 +136,7 @@ export async function fetchUrl(
   // in milliseconds and without a real notification on the user's screen.
   seams: WallSeams = {},
 ): Promise<FetchResult> {
-  const trusted = ctx?.trust === 'stdio' || ctx?.trust === 'local';
+  const trusted = ctx?.trust === 'stdio';
   const wall = wallSessionName(opts.url);
   // A caller-named session never opens the window (see above), so a wall it meets
   // has to say what happened and how to get back in. A `wall-<host>` name is a
@@ -177,7 +167,6 @@ export async function fetchUrl(
   // The capture gets no `progress`: its own heartbeat would keep this call open for as
   // long as the window is, which is the hang this bound exists to end. This call
   // heartbeats only for the wait it does itself.
-  const windowMs = ctx.trust === 'stdio' ? WALL_WINDOW_MS : CAPPED_HUMAN_WAIT_MS;
   const notify = seams.notify ?? notifyWallWindow;
   const stop = startHeartbeat(ctx, `bot wall at ${host}`, wallHeartbeat);
   let waited: WallWait;
@@ -189,7 +178,7 @@ export async function fetchUrl(
           // The name, not the url: a query string can carry a token, and stderr is a log.
           log(`${wall}: bot wall; opening a window for the human to clear it`);
           notify(host, { force: true });
-          return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, windowMs);
+          return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS);
         }),
       seams.boundMs,
     );
@@ -206,7 +195,7 @@ export async function fetchUrl(
     return {
       ...first,
       fetchStatus: 'awaiting-human',
-      error: awaitingHumanAdvice(host, wall, windowMs),
+      error: awaitingHumanAdvice(host, wall, WALL_WINDOW_MS),
     };
   }
   const solved = waited.result;
@@ -511,7 +500,7 @@ export function wallSessionName(url: string): string | undefined {
  * Server-authored only. `wall` comes from the URL the caller asked for, never the
  * one the page redirected to, since this text lands outside the quarantine.
  * `canOpenWindow` is false where a sessionless fetch could not open the window
- * either (an HTTP surface, no display), so the advice never promises one.
+ * either (no ToolContext, no display), so the advice never promises one.
  */
 export function sessionWallAdvice(session: string, wall: string | undefined, canOpenWindow: boolean): string {
   const name = JSON.stringify(session);
@@ -569,37 +558,18 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
   const cached = cache.get(cacheKey);
   if (cached) return cached;
 
-  // Outbound exfiltration guards (ledger DEC-2026-07-29). Runs on EVERY instance,
-  // unlike the egress check below — this watches what leaves, not what we can be
-  // pointed at. A cache hit skips it: that URL already shipped, so there is
+  // Outbound exfiltration guards (ledger DEC-2026-07-29). A cache hit skips it: that URL already shipped, so there is
   // nothing left to prevent.
   const guard = guardOutbound(url, secretInventory());
   if (!guard.ok) {
     return errorResult(url, 'blocked', guard.reason ?? 'refused by the exfiltration guard', opts.links);
   }
 
-  // Remote (claude.ai) instance: refuse SSRF to metadata/localhost/private nets.
-  if (egressRestricted()) {
-    try {
-      await assertEgressAllowed(url);
-    } catch (err) {
-      return errorResult(
-        url,
-        'blocked',
-        'refused by the egress guard: the reason is quarantined below as `errorDetail` — ' +
-          'it is a caught error message, not this server speaking',
-        opts.links,
-        briefly(err),
-      );
-    }
-  }
-
   // Pick the render context. Anonymous → the shared persistent stealth profile.
   // Authenticated (opts.session) → that name's own read profile, seeded from its
   // storageState (browser.ts openSessionContext), so authed cookies live in their
   // own jar and never bleed into the shared scraping profile (the
-  // storageState-isolation rule). Local-only:
-  // a captured session is never loaded on the prompt-injectable remote surface.
+  // storageState-isolation rule).
   //
   // Acquiring the page is inside the try: a browser that will not start is a
   // fetch failure like any other, and must come back as a FetchResult. It used
@@ -607,9 +577,6 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
   // the model as a bare `Error in web_fetch:` with no fetchStatus.
   let page: Page;
   let cleanup: (() => Promise<void>) | undefined;
-  // Set only on the remote instance; reads back the reason a redirect hop was
-  // refused, which page.goto reports only as net::ERR_ACCESS_DENIED.
-  let egressGuard: EgressGuardHandle | undefined;
   // Whether a session read may write its jar back; set once the result is known.
   let keepJar = false;
   // Whether the navigation got an answer. A throw before that never reached the
@@ -617,9 +584,6 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
   let navigated = false;
   try {
     if (opts.session) {
-      if (egressRestricted()) {
-        return errorResult(url, 'blocked', 'authenticated web_fetch (session) is disabled on the remote instance', opts.links);
-      }
       const file = sessionFilePath(opts.session);
       if (!fs.existsSync(file)) {
         return errorResult(url, 'blocked', `session "${opts.session}" not found — capture it with session_login first`, opts.links);
@@ -677,7 +641,6 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
         await page.close().catch(() => {});
         release();
       };
-      if (egressRestricted()) egressGuard = await installEgressGuard(page);
     }
   } catch (err) {
     await cleanup?.();
@@ -842,10 +805,8 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
     // to be 'blocked' like every other throw, and a caller reads 'blocked' as a bot
     // wall: 2026-11-24 an eBay scan's machine lost its network
     // (net::ERR_INTERNET_DISCONNECTED), web_fetch said 'blocked', and the scan backed
-    // off for hours from a site that had refused nothing. Checked after the guard:
-    // a refused hop is ERR_ACCESS_DENIED, which is ours and stays 'blocked'.
-    const refusedHop = egressGuard?.blocked();
-    if (!refusedHop && !navigated && isUnreachable(err)) {
+    // off for hours from a site that had refused nothing.
+    if (!navigated && isUnreachable(err)) {
       return errorResult(
         url,
         'unreachable',
@@ -855,15 +816,13 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
         briefly(err),
       );
     }
-    return refusedHop
-      ? errorResult(url, 'blocked', refusedHop, opts.links)
-      : errorResult(
-          url,
-          'blocked',
-          'the page could not be fetched: the browser error is quarantined below as `errorDetail`',
-          opts.links,
-          briefly(err),
-        );
+    return errorResult(
+      url,
+      'blocked',
+      'the page could not be fetched: the browser error is quarantined below as `errorDetail`',
+      opts.links,
+      briefly(err),
+    );
   } finally {
     await cleanup?.();
   }
@@ -881,29 +840,20 @@ function isPdf(bytes: Uint8Array): boolean {
  * bundled Chromium hands over the real body, so that is tried first; otherwise
  * the same URL is fetched again through the page's context, which carries its
  * cookies, UA and any session jar.
- *
- * That second request is not seen by the page's egress guard, so on the remote
- * instance it is held to what the guard enforces: the URL the navigation
- * actually landed on, re-validated, and no redirect followed.
  */
 async function pdfBytes(page: Page, resp: Response): Promise<Uint8Array | string> {
   const body = await resp.body().catch(() => undefined);
   if (body && isPdf(body)) return new Uint8Array(body);
   try {
-    const restricted = egressRestricted();
-    if (restricted) await assertEgressAllowed(resp.url());
     const again = await page.context().request.get(resp.url(), {
       timeout: FETCH_TIMEOUT_MS,
-      ...(restricted ? { maxRedirects: 0 } : {}),
     });
     if (!again.ok()) return `the site answered HTTP ${again.status()} when the PDF's bytes were requested; retry shortly`;
     const bytes = new Uint8Array(await again.body());
     return isPdf(bytes) ? bytes : 'the response was labelled a PDF but its bytes are not one';
-  } catch (err) {
+  } catch {
     // Server-authored only: a caught message is page-influenced and has no place in `error`.
-    return err instanceof EgressBlockedError
-      ? 'the PDF host was refused by the egress guard'
-      : 'the request for the PDF\'s bytes failed or timed out';
+    return 'the request for the PDF\'s bytes failed or timed out';
   }
 }
 
@@ -911,8 +861,8 @@ async function pdfBytes(page: Page, resp: Response): Promise<Uint8Array | string
  * Chromium's net errors for a network, DNS or connection failure: the request never
  * got an answer from the site, so the site cannot have refused it.
  *
- * Left out on purpose, so they stay 'blocked': ERR_ACCESS_DENIED (the egress guard
- * and the browser's own policy, ours to report), ERR_BLOCKED_BY_* (a refusal by
+ * Left out on purpose, so they stay 'blocked': ERR_ACCESS_DENIED (the browser's
+ * own policy, ours to report), ERR_BLOCKED_BY_* (a refusal by
  * name), and the TLS and HTTP/2 errors. Certificate errors never reach here, since
  * every context sets ignoreHTTPSErrors; a handshake or protocol failure is a host
  * that answered, and a bot manager can refuse a headless client right there (an

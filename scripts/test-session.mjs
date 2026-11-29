@@ -1122,28 +1122,25 @@ test('resolveHumanWait: only the stdio surface gets an unbounded wait; an explic
   // display, so the window they opened is theirs to take as long as they need.
   assert.deepEqual(resolveHumanWait(undefined, 'stdio'), { deadline: 'none' });
 
-  // The HTTP surfaces keep the cap: the headed window opens on the SERVER host, so
-  // nobody is at that display and an unbounded wait is an unreclaimable browser.
+  // No ToolContext is an unknown surface: it keeps the cap (fail closed).
   assert.equal(CAPPED_HUMAN_WAIT_MS, 300_000, 'the bounded default is unchanged where it still applies');
-  for (const trust of ['local', 'cloud']) {
-    assert.deepEqual(
-      resolveHumanWait(undefined, trust),
-      { deadline: 'capped', ms: 300_000 },
-      `${trust} must keep the 300s cap`,
-    );
-  }
+  assert.deepEqual(
+    resolveHumanWait(undefined, undefined),
+    { deadline: 'capped', ms: 300_000 },
+    'an unknown surface must keep the 300s cap',
+  );
 
   // THE OPT-IN CAP. Without this half a build that ignored timeoutMs entirely would
   // pass the row above: the caller who asks for a deadline must still get a real one,
   // on stdio as much as anywhere.
   assert.deepEqual(resolveHumanWait(2500, 'stdio'), { deadline: 'capped', ms: 2500 });
-  assert.deepEqual(resolveHumanWait(2500, 'local'), { deadline: 'capped', ms: 2500 });
+  assert.deepEqual(resolveHumanWait(2500, undefined), { deadline: 'capped', ms: 2500 });
   assert.deepEqual(resolveHumanWait(1, 'stdio'), { deadline: 'capped', ms: 1 });
 
   // Garbage asked for nothing, so the SURFACE decides — never Playwright's
   // "0 means forever", which would hand an unbounded wait to a capped surface.
   for (const junk of [0, -1, Number.NaN, Infinity, -Infinity]) {
-    assert.deepEqual(resolveHumanWait(junk, 'local'), { deadline: 'capped', ms: 300_000 }, `local, timeoutMs=${junk}`);
+    assert.deepEqual(resolveHumanWait(junk, undefined), { deadline: 'capped', ms: 300_000 }, `no surface, timeoutMs=${junk}`);
     assert.deepEqual(resolveHumanWait(junk, 'stdio'), { deadline: 'none' }, `stdio, timeoutMs=${junk}`);
   }
 });
@@ -1458,7 +1455,7 @@ async function captureLog(fn) {
 }
 
 test(
-  'the tier rule reaches the HANDLER: the same call is unbounded on stdio and capped on an HTTP surface',
+  'the tier rule reaches the HANDLER: the same call is unbounded on stdio and capped with no surface',
   { skip: skipOnWin32 },
   async () => {
     // resolveHumanWait being right is worth nothing if the handler does not hand it
@@ -1479,18 +1476,7 @@ test(
       );
       assert.match(onStdio, /no time limit/, 'stdio: a person is at this display — no deadline');
 
-      for (const trust of ['local', 'cloud']) {
-        const onHttp = await captureLog(() =>
-          sessionLoginTool.handler(
-            { name: `tier-${trust}`, loginUrl: FAKE_LOGIN_URL, attach: true },
-            { trust },
-          ),
-        );
-        assert.doesNotMatch(onHttp, /no time limit/, `${trust}: the window opens on the SERVER host — still capped`);
-      }
-
-      // An unknown surface is an HTTP surface as far as this is concerned: the
-      // fail-closed `?? 'local'` must never resolve to the permissive tier.
+      // An unknown surface must never resolve to the permissive tier.
       const noCtx = await captureLog(() =>
         sessionLoginTool.handler({ name: 'tier-noctx', loginUrl: FAKE_LOGIN_URL, attach: true }),
       );
@@ -1512,7 +1498,7 @@ test('DRIFT GUARD: the unbounded wait is granted by the SURFACE only, and fails 
     const at = src.indexOf(marker);
     const end = marker.endsWith('loginHandler') ? src.indexOf('\n}\n', at) : src.indexOf('export const sessionLoginTool');
     const body = src.slice(at, end);
-    assert.match(body, /resolveHumanWait\([^)]*ctx\?\.trust \?\? 'local'\)/, `${marker} must fail closed to 'local'`);
+    assert.match(body, /resolveHumanWait\([^)]*ctx\?\.trust\)/, `${marker} must hand the wait the server's own surface`);
     assert.doesNotMatch(body, /\?\? 'stdio'/, `${marker} must never default to the permissive tier`);
   }
 
@@ -1543,7 +1529,7 @@ test('DRIFT GUARD: the unbounded wait is granted by the SURFACE only, and fails 
   // here: the no-new-cookies proof, then the owner-only write the attach tests exercise.
   for (const step of ['newCookies(before, after)', 'prepareSessionsDir()', 'restrictCapturedArtifact(out)', 'dropHumanCapture(out)'])
     assert.ok(headedArm.includes(step), `sessionLogin still runs ${step}`);
-  assert.match(headedArm, /opts\.wait \?\? resolveHumanWait\(opts\.timeoutMs, 'local'\)/, 'headed takes the resolved budget, capped for a direct caller');
+  assert.match(headedArm, /opts\.wait \?\? resolveHumanWait\(opts\.timeoutMs, undefined\)/, 'headed takes the resolved budget, capped for a direct caller');
   assert.match(headedArm, /watchDrivenWindow\(/, 'and arms the window-close end signal');
   assert.match(headedArm, /waitForButton\(button, cancel, wait\)/, 'the wait is raced against the cancel');
 

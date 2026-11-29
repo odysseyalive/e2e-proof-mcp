@@ -14,9 +14,7 @@
  * scanForSecrets, and nothing here changes whether the model chooses to comply
  * with injected text. These are cost-raising guards, not a solution.
  *
- * Opposite direction from src/egress.ts: that module blocks the server being
- * pointed INWARD at private networks (SSRF) and only on the remote instance;
- * this one watches what goes OUTWARD, on every instance.
+ * This module watches what goes OUTWARD.
  *
  * Everything here is pure and clock-injected so the T1 tier exercises it with
  * no browser and no network — the discipline set by withSessionBanner.
