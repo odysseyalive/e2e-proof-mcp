@@ -83,16 +83,25 @@ const TEXT_MAX = 200;
 export const HELD_ENV = 'E2E_PROOF_MCP_E2E_SLOT_HELD';
 /** The workers cap, exported to the command so a generated config can read it. */
 export const WORKERS_ENV = 'E2E_PROOF_MCP_E2E_WORKERS';
+/**
+ * The CPU cap for containers a holder starts, exported to the command the same
+ * way (plan: "Containers a holder starts carry a 2-CPU cap"). Advisory: nothing
+ * in this tree starts a container; a suite's own compose or `docker run` reads it.
+ */
+export const CONTAINER_CPUS_ENV = 'E2E_PROOF_MCP_E2E_CONTAINER_CPUS';
+const CONTAINER_CPUS = 2;
 
 /**
- * What a holder adds to its command's environment: the marker and the workers
- * cap, under the new names AND the old ones (src/env.ts envBoth). A suite
- * scaffolded by playwright-mcp, and playwright-mcp's own slot wrapper, read only
- * the old names; without them a nested wrapper would queue behind its own parent.
+ * What a holder adds to its command's environment: the marker, the workers cap
+ * and the container CPU cap, under the new names AND the old ones (src/env.ts
+ * envBoth). A suite scaffolded by playwright-mcp, and playwright-mcp's own slot
+ * wrapper, read only the old names; without them a nested wrapper would queue
+ * behind its own parent.
  */
 export const holderEnv = (ticketId: string): Record<string, string> => ({
   ...envBoth('E2E_SLOT_HELD', ticketId),
   ...envBoth('E2E_WORKERS', String(workersCap())),
+  ...envBoth('E2E_CONTAINER_CPUS', String(CONTAINER_CPUS)),
 });
 
 /**
@@ -128,6 +137,141 @@ export const progressMs = () => envPositive('E2E_PROGRESS_MS', DEFAULT_PROGRESS_
 export const cpuCount = () => Math.max(1, os.cpus().length);
 /** Upper limit on Playwright workers inside the slot. E2E_PROOF_MCP_E2E_WORKERS, default half the cores. */
 export const workersCap = () => envPositive('E2E_WORKERS', Math.max(1, Math.floor(cpuCount() / 2)));
+
+// ── the load gate on holders past the first ─────────────────────────────────
+
+/**
+ * The plan's limits for a holder past the first. A 2nd holder is admitted only
+ * while every one of them holds; otherwise it waits exactly as under one slot.
+ * The back-off lines (cpu over 40, memory full avg10 over 1, io full avg60 over
+ * 5) are named in the status as the reason the slot is closed. A backed-off slot
+ * admits nobody new and kills nobody: the count guard in acquireSlot does that.
+ *
+ * Read fresh on every poll and kept nowhere, so there is no latch. The plan's
+ * "cpu over 40 for 5 min with 2 held" could only ever force a holder out, which
+ * the plan forbids, and admission already stops at 25. Pass other limits to
+ * judgeLoad/slotCapacity to test; across a process boundary the tests point
+ * E2E_PROOF_MCP_E2E_PROC_DIR at fixture files instead.
+ */
+export const LOAD_LIMITS = {
+  /** /proc/pressure/cpu "some avg60": admits under this. */
+  cpuSomeAvg60Below: 25,
+  /** The plan's back-off line for cpu, shown when a reading is over it. */
+  cpuSomeAvg60BackOff: 40,
+  /** /proc/meminfo MemAvailable: admits over this (6 GiB, in kB). */
+  memAvailableAboveKb: 6 * 1024 * 1024,
+  /** /proc/pressure/memory "full avg10": admits at or under this. */
+  memFullAvg10AtMost: 1,
+  /** /proc/pressure/io "full avg60": admits at or under this. */
+  ioFullAvg60AtMost: 5,
+};
+export type LoadLimits = typeof LOAD_LIMITS;
+
+/** One look at the four reads. A read that is missing or does not parse is undefined. */
+export interface LoadReading {
+  /** False when no /proc/pressure file could be read: not Linux, or a kernel without PSI. */
+  psi: boolean;
+  cpuSomeAvg60?: number;
+  memFullAvg10?: number;
+  ioFullAvg60?: number;
+  memAvailableKb?: number;
+}
+
+/**
+ * Where the four reads come from: /proc on Linux, nowhere elsewhere.
+ * E2E_PROOF_MCP_E2E_PROC_DIR stands in for /proc on any OS (the tests use it,
+ * so they need no real load); it holds pressure/{cpu,memory,io} and meminfo.
+ */
+function procRoot(): string | undefined {
+  const override = env('E2E_PROC_DIR');
+  if (override) return override;
+  return PLATFORM === 'linux' ? '/proc' : undefined;
+}
+
+/** "avg60=12.34" from the line that starts with `some` or `full`; undefined unless it is a plain number. */
+function psiField(text: string | undefined, kind: 'some' | 'full', field: 'avg10' | 'avg60'): number | undefined {
+  const line = text?.split('\n').find((l) => l.startsWith(`${kind} `));
+  const m = line ? new RegExp(`(?:^|\\s)${field}=(\\d+(?:\\.\\d+)?)(?=\\s|$)`).exec(line) : null;
+  return m ? Number(m[1]) : undefined;
+}
+
+/** Read the four inputs. Never throws; only the parsed numbers leave this function. */
+export function readLoad(): LoadReading {
+  const root = procRoot();
+  if (!root) return { psi: false };
+  const read = (rel: string) => {
+    try {
+      return fs.readFileSync(path.join(root, rel), 'utf8');
+    } catch {
+      return undefined;
+    }
+  };
+  const cpu = read(path.join('pressure', 'cpu'));
+  const memory = read(path.join('pressure', 'memory'));
+  const io = read(path.join('pressure', 'io'));
+  const avail = /^MemAvailable:\s+(\d+)\s+kB\s*$/m.exec(read('meminfo') ?? '');
+  return {
+    psi: cpu !== undefined || memory !== undefined || io !== undefined,
+    cpuSomeAvg60: psiField(cpu, 'some', 'avg60'),
+    memFullAvg10: psiField(memory, 'full', 'avg10'),
+    ioFullAvg60: psiField(io, 'full', 'avg60'),
+    memAvailableKb: avail ? Number(avail[1]) : undefined,
+  };
+}
+
+/** Why a holder past the first may not start now, one reason per read; empty when it may. */
+export function judgeLoad(r: LoadReading, limits: LoadLimits = LOAD_LIMITS): string[] {
+  if (!r.psi) return ['no kernel pressure (PSI) on this host'];
+  const num = (v: number) => String(Math.round(v * 100) / 100);
+  const gb = (kb: number) => `${(kb / (1024 * 1024)).toFixed(1)} GB`;
+  const reasons: string[] = [];
+  if (r.cpuSomeAvg60 === undefined) reasons.push('cpu pressure unreadable (/proc/pressure/cpu "some avg60")');
+  else if (!(r.cpuSomeAvg60 < limits.cpuSomeAvg60Below)) {
+    const over = r.cpuSomeAvg60 > limits.cpuSomeAvg60BackOff ? `; over the ${limits.cpuSomeAvg60BackOff} back-off line` : '';
+    reasons.push(`cpu pressure "some avg60" ${num(r.cpuSomeAvg60)} (admits under ${limits.cpuSomeAvg60Below}${over})`);
+  }
+  if (r.memAvailableKb === undefined) reasons.push('available memory unreadable (/proc/meminfo "MemAvailable")');
+  else if (!(r.memAvailableKb > limits.memAvailableAboveKb)) {
+    reasons.push(`MemAvailable ${gb(r.memAvailableKb)} (admits over ${gb(limits.memAvailableAboveKb)})`);
+  }
+  if (r.memFullAvg10 === undefined) reasons.push('memory pressure unreadable (/proc/pressure/memory "full avg10")');
+  else if (!(r.memFullAvg10 <= limits.memFullAvg10AtMost)) {
+    reasons.push(`memory pressure "full avg10" ${num(r.memFullAvg10)} (backs off over ${limits.memFullAvg10AtMost})`);
+  }
+  if (r.ioFullAvg60 === undefined) reasons.push('io pressure unreadable (/proc/pressure/io "full avg60")');
+  else if (!(r.ioFullAvg60 <= limits.ioFullAvg60AtMost)) {
+    reasons.push(`io pressure "full avg60" ${num(r.ioFullAvg60)} (backs off over ${limits.ioFullAvg60AtMost})`);
+  }
+  return reasons;
+}
+
+export interface SlotCapacity {
+  /** E2E_PROOF_MCP_E2E_SLOTS. */
+  configured: number;
+  /** How many may hold right now: configured, or 1 while the load gate is shut. */
+  open: number;
+  /** Why fewer than configured are open, in words; absent when all are. */
+  note?: string;
+}
+
+/**
+ * The suite lane's capacity right now. One slot needs no gate and reads nothing:
+ * the first holder is always admitted, as before the gate existed.
+ */
+export function slotCapacity(
+  configured = slotCount(),
+  read: () => LoadReading = readLoad,
+  limits: LoadLimits = LOAD_LIMITS,
+): SlotCapacity {
+  if (configured <= 1) return { configured, open: configured };
+  const r = read();
+  const reasons = judgeLoad(r, limits);
+  if (!reasons.length) return { configured, open: configured };
+  const note = r.psi
+    ? `2nd slot closed (admits nobody new; no holder is killed): ${reasons.join('; ')}`
+    : '2nd slot configured but disabled: no kernel pressure (PSI) on this host, so one suite runs at a time';
+  return { configured, open: 1, note };
+}
 
 /**
  * Where the slot lives. PLAYWRIGHT_MCP_E2E_SLOT_DIR overrides it (the tests use
@@ -554,9 +698,14 @@ export async function acquireSlot(opts: AcquireOptions): Promise<SlotHandle> {
       if (opts.signal?.aborted) throw new SlotError('e2e slot: the wait was cancelled; left the queue', 'aborted');
       const v = await view(true);
       if (!fs.existsSync(ticketPath(id))) writeAtomic(ticketPath(id), JSON.stringify(ticket, null, 1));
-      const n = slotCount();
+      const cap = slotCapacity();
       const held = new Set(v.holders.map((h) => h.ticket.id));
-      const free = [...Array(n).keys()].filter((i) => !v.holders.some((h) => h.slot === i));
+      // COUNT, not slot index: a holder admitted while two were open may sit on
+      // slot 1 after the gate shuts, and slot 0 being free must not admit another.
+      // Only the first `open` free indexes are tried, so two waiters whose views
+      // are a poll apart still meet on the same index, where rename() picks one.
+      const open = Math.max(0, cap.open - v.holders.length);
+      const free = [...Array(cap.configured).keys()].filter((i) => !v.holders.some((h) => h.slot === i)).slice(0, open);
       const waiters = v.tickets.filter((t) => !held.has(t.id));
       const idx = Math.max(0, waiters.findIndex((t) => t.id === id));
       if (idx < free.length) {
@@ -618,7 +767,7 @@ export async function positionOf(id: string): Promise<{ holding: boolean; positi
   const waiters = v.tickets.filter((t) => !held.has(t.id));
   const idx = waiters.findIndex((t) => t.id === id);
   if (idx < 0) return undefined;
-  const free = Math.max(0, slotCount() - v.holders.length);
+  const free = Math.max(0, slotCapacity().open - v.holders.length);
   return { holding: false, position: Math.max(1, idx - free + 1) };
 }
 
@@ -652,8 +801,15 @@ export interface SlotRow {
 
 export interface SlotStatus {
   dir: string;
+  /** Configured holders (E2E_PROOF_MCP_E2E_SLOTS). */
   slots: number;
+  /** How many may hold right now: `slots`, or 1 while the load gate keeps a 2nd slot shut. */
+  slotsOpen: number;
+  /** Why slotsOpen is under slots, in words; absent when it is not. */
+  slotsNote?: string;
   workersCap: number;
+  /** The CPU cap a holder's containers are given (CONTAINER_CPUS_ENV). */
+  containerCpus: number;
   holders: (SlotRow & { slot: number; acquiredAt?: string; heldSec: number; maxHoldSec: number; overdue: boolean })[];
   waiting: (SlotRow & { position: number; waitingSec: number })[];
 }
@@ -673,10 +829,14 @@ const row = (t: Ticket): SlotRow => ({
 export async function slotStatus(now = Date.now()): Promise<SlotStatus> {
   const v = await view(false);
   const held = new Set(v.holders.map((h) => h.ticket.id));
+  const cap = slotCapacity();
   return {
     dir: slotDir(),
-    slots: slotCount(),
+    slots: cap.configured,
+    slotsOpen: cap.open,
+    ...(cap.note ? { slotsNote: cap.note } : {}),
     workersCap: workersCap(),
+    containerCpus: CONTAINER_CPUS,
     holders: v.holders.map(({ slot, ticket: t }) => ({
       ...row(t),
       slot,
@@ -694,7 +854,9 @@ export async function slotStatus(now = Date.now()): Promise<SlotStatus> {
 /** The status as text, for `--slot-status` and the tail of `--browsers`. */
 export function formatSlotStatus(s: SlotStatus): string {
   const who = (r: SlotRow) => (r.session ? `session ${r.session.slice(0, 8)} (${r.cwd})` : r.cwd);
-  const lines = [`E2E slot (${s.slots} slot${s.slots === 1 ? '' : 's'}, workers cap ${s.workersCap}; ${s.dir}):`];
+  const slots = s.slots > 1 ? `${s.slotsOpen} of ${s.slots} slots open` : `${s.slots} slot${s.slots === 1 ? '' : 's'}`;
+  const lines = [`E2E slot (${slots}, workers cap ${s.workersCap}; ${s.dir}):`];
+  if (s.slotsNote) lines.push(`  ${s.slotsNote}`);
   if (!s.holders.length) lines.push('  free');
   for (const h of s.holders) {
     lines.push(

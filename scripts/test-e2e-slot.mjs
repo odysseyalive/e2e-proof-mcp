@@ -24,7 +24,7 @@ process.on('exit', () => fs.rmSync(work, { recursive: true, force: true }));
 // Set before the module is imported, and per test below, so nothing reads the live slot.
 process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR = path.join(work, 'default');
 
-const { capWorkers, resolveWorkers, parseDuration, playwrightTestIndex } = await import('../dist/e2e-slot.js');
+const { capWorkers, resolveWorkers, parseDuration, playwrightTestIndex, slotCapacity, judgeLoad, LOAD_LIMITS, holderEnv } = await import('../dist/e2e-slot.js');
 const { parseSlotArgs } = await import('../dist/slot-cli.js');
 
 // A command that marks its start and end, holds for `ms`, and exits `code`
@@ -49,8 +49,14 @@ let dirN = 0;
 /** A fresh slot directory and the env that points the wrapper at it. */
 function lane(extra = {}) {
   const dir = path.join(work, `lane-${++dirN}`);
+  // One slot and no proc override unless a test asks: a SLOTS=2 test always brings its own fixture /proc.
+  const inherited = { ...process.env };
+  for (const k of ['E2E_SLOTS', 'E2E_PROC_DIR']) {
+    delete inherited[`E2E_PROOF_MCP_${k}`];
+    delete inherited[`PLAYWRIGHT_MCP_${k}`];
+  }
   const env = {
-    ...process.env,
+    ...inherited,
     PLAYWRIGHT_MCP_E2E_SLOT_DIR: dir,
     E2E_PROOF_MCP_E2E_POLL_MS: '50',
     E2E_PROOF_MCP_E2E_PROGRESS_MS: '200',
@@ -334,12 +340,199 @@ test('the status lists the holder and the queue, with positions', async () => {
   await until(() => tickets(dir).length === 2, 10_000, 'B to queue');
   const s = await status(env);
   assert.equal(s.slots, 1);
+  assert.equal(s.slotsOpen, 1);
+  assert.equal(s.slotsNote, undefined, 'one slot has no load gate to report');
+  assert.match(await statusText(env), /^E2E slot \(1 slot, workers cap 2; /);
   assert.equal(s.holders[0].command.includes('hold.mjs A'), true);
   assert.equal(s.waiting[0].position, 1);
   assert.equal(s.waiting[0].command.includes('hold.mjs B'), true);
   assert.equal(typeof s.render?.limit, 'number', 'the render lane is in the same status');
   release();
   await Promise.all([a.done, b.done]);
+});
+
+// ── the load gate on a 2nd slot ─────────────────────────────────────────────
+//
+// E2E_PROOF_MCP_E2E_PROC_DIR points the wrapper's four load reads at fixture
+// files, so these run the same on any host and under any real load: this one
+// may well be over 25 cpu pressure while the suite runs.
+
+const LOW = { cpu: 3.5, memFull: 0, io: 0.5, availKb: 16 * 1024 * 1024 };
+const MARKER = 'ZZ-FIXTURE-TEXT-ZZ';
+
+/** Write a fake /proc into `dir`, each file renamed into place; `omit` leaves files out, `junk` makes them unparseable. */
+function writeProc(dir, load = LOW, { omit = [], junk = [] } = {}) {
+  const l = { ...LOW, ...load };
+  const files = {
+    'pressure/cpu': `some avg10=0.00 avg60=${l.cpu} avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n`,
+    'pressure/memory': `some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=${l.memFull} avg60=0.00 avg300=0.00 total=0\n`,
+    'pressure/io': `some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=${l.io} avg300=0.00 total=0\n`,
+    meminfo: `MemTotal:       32000000 kB\nMemFree:         1000000 kB\nMemAvailable:   ${l.availKb} kB\n`,
+  };
+  const garbage = {
+    'pressure/cpu': `some avg10=${MARKER} avg60=${MARKER}\nfull avg60=1\n`,
+    'pressure/memory': `some avg10=0.00\nfull avg10= avg60=${MARKER}\n`,
+    'pressure/io': `${MARKER}\n`,
+    meminfo: `MemAvailable:   ${MARKER} kB\n`,
+  };
+  fs.mkdirSync(path.join(dir, 'pressure'), { recursive: true });
+  for (const [rel, body] of Object.entries(files)) {
+    const file = path.join(dir, rel);
+    if (omit.includes(rel)) {
+      fs.rmSync(file, { force: true });
+      continue;
+    }
+    fs.writeFileSync(`${file}.tmp`, junk.includes(rel) ? garbage[rel] : body);
+    fs.renameSync(`${file}.tmp`, file);
+  }
+  return dir;
+}
+
+/** A lane with two slots configured and its own fake /proc. */
+function gatedLane(load = LOW, opts) {
+  const procDir = path.join(work, `proc-${dirN + 1}`);
+  const l = lane({ E2E_PROOF_MCP_E2E_SLOTS: '2', E2E_PROOF_MCP_E2E_PROC_DIR: procDir });
+  writeProc(procDir, load, opts);
+  return { ...l, procDir };
+}
+
+const statusText = (env) =>
+  new Promise((resolve) => {
+    const c = spawn(process.execPath, [BIN, '--status'], { env });
+    let out = '';
+    c.stdout.on('data', (d) => (out += d));
+    c.on('close', () => resolve(out));
+  });
+
+/** A holds; B is started and must still be waiting, not running, a while later. Returns what the status said meanwhile. */
+async function secondWaits({ dir, env, log }) {
+  const [held, release] = gate(dir);
+  const a = wrap(hold('A', held, log), env);
+  await until(() => markers(log).some((m) => m.name === 'A'), 10_000, 'A to start');
+  const b = wrap(hold('B', 10, log), env);
+  await until(() => /waiting: position 1/.test(b.err()), 10_000, 'B to wait');
+  await sleep(300); // several polls at 50 ms: B had every chance to take the 2nd slot
+  assert.ok(!markers(log).some((m) => m.name === 'B'), 'B did not start beside A');
+  const s = await status(env);
+  const text = await statusText(env);
+  release();
+  const [ra, rb] = await Promise.all([a.done, b.done]);
+  assert.deepEqual([ra.code, rb.code], [0, 0]);
+  const m = markers(log);
+  assert.ok(m.findIndex((x) => x.kind === 'exit' && x.name === 'A') < m.findIndex((x) => x.name === 'B'), 'B ran after A');
+  return { s, text };
+}
+
+test('load gate: one slot reads no /proc; the limits are injectable; a holder gets the container CPU cap', () => {
+  const never = () => {
+    throw new Error('read /proc with one slot');
+  };
+  assert.deepEqual(slotCapacity(1, never), { configured: 1, open: 1 });
+  const hot = { psi: true, cpuSomeAvg60: 30, memFullAvg10: 0, ioFullAvg60: 0, memAvailableKb: 16 * 1024 * 1024 };
+  assert.equal(slotCapacity(2, () => hot).open, 1, 'cpu 30 is over the default 25');
+  assert.deepEqual(slotCapacity(2, () => hot, { ...LOAD_LIMITS, cpuSomeAvg60Below: 50 }), { configured: 2, open: 2 });
+  assert.deepEqual(judgeLoad({ ...hot, cpuSomeAvg60: 24.99 }), []);
+  assert.equal(judgeLoad({ ...hot, cpuSomeAvg60: 25 }).length, 1, '25 is not under 25');
+  assert.deepEqual(judgeLoad({ ...hot, memFullAvg10: 1, ioFullAvg60: 5, cpuSomeAvg60: 0 }), [], 'at the back-off lines is still open');
+  const e = holderEnv('t-1');
+  assert.equal(e.E2E_PROOF_MCP_E2E_CONTAINER_CPUS, '2');
+  assert.equal(e.PLAYWRIGHT_MCP_E2E_CONTAINER_CPUS, '2', 'the old name too, as for the workers cap');
+});
+
+test('load gate: under low pressure two slots admit a 2nd holder beside the first', async () => {
+  const { dir, env, log } = gatedLane();
+  const [heldA, releaseA] = gate(dir);
+  const [heldB, releaseB] = gate(dir);
+  const a = wrap(hold('A', heldA, log), env);
+  await until(() => markers(log).some((m) => m.name === 'A'), 10_000, 'A to start');
+  const b = wrap(hold('B', heldB, log), env);
+  await until(() => markers(log).some((m) => m.name === 'B'), 10_000, 'B to start beside A');
+  const s = await status(env);
+  assert.equal(s.slots, 2);
+  assert.equal(s.slotsOpen, 2);
+  assert.equal(s.slotsNote, undefined);
+  assert.equal(s.holders.length, 2);
+  assert.match(await statusText(env), /E2E slot \(2 of 2 slots open,/);
+  releaseA();
+  releaseB();
+  const results = await Promise.all([a.done, b.done]);
+  assert.deepEqual(results.map((r) => r.code), [0, 0]);
+  assert.equal(tickets(dir).length, 0);
+});
+
+test('load gate: any one of the four reads over its line keeps the 2nd holder waiting, and the status names it', async () => {
+  const cases = [
+    [{ cpu: 30 }, /2nd slot closed .*cpu pressure "some avg60" 30 \(admits under 25\)/],
+    [{ cpu: 45.5 }, /cpu pressure "some avg60" 45\.5 \(admits under 25; over the 40 back-off line\)/],
+    [{ availKb: 5 * 1024 * 1024 }, /2nd slot closed .*MemAvailable 5\.0 GB \(admits over 6\.0 GB\)/],
+    [{ memFull: 1.5 }, /2nd slot closed .*memory pressure "full avg10" 1\.5 \(backs off over 1\)/],
+    [{ io: 6 }, /2nd slot closed .*io pressure "full avg60" 6 \(backs off over 5\)/],
+  ];
+  for (const [load, why] of cases) {
+    const { s, text } = await secondWaits(gatedLane(load));
+    assert.equal(s.slots, 2, JSON.stringify(load));
+    assert.equal(s.slotsOpen, 1, JSON.stringify(load));
+    assert.match(s.slotsNote, why);
+    assert.match(text, /E2E slot \(1 of 2 slots open,/);
+    assert.match(text, why);
+  }
+});
+
+test('load gate: each read missing or unparseable on its own shuts the 2nd slot, named; no file text is echoed', async () => {
+  const named = {
+    'pressure/cpu': /cpu pressure unreadable/,
+    'pressure/memory': /memory pressure unreadable/,
+    'pressure/io': /io pressure unreadable/,
+    meminfo: /available memory unreadable/,
+  };
+  for (const [rel, why] of Object.entries(named)) {
+    for (const how of ['omit', 'junk']) {
+      const { env } = gatedLane(LOW, { [how]: [rel] });
+      const s = await status(env);
+      const text = await statusText(env);
+      assert.equal(s.slotsOpen, 1, `${rel} ${how}`);
+      assert.match(s.slotsNote, why, `${rel} ${how}`);
+      assert.match(text, why);
+      assert.doesNotMatch(text, /no kernel pressure/, 'one PSI file gone is that file, not "no PSI"');
+      assert.ok(!text.includes(MARKER) && !JSON.stringify(s).includes(MARKER), `${rel} ${how}: the file's text stays out of the status`);
+    }
+  }
+});
+
+test('load gate: a host with no kernel pressure (PSI) runs two configured slots one at a time, and says so', async () => {
+  const l = gatedLane(LOW, { omit: ['pressure/cpu', 'pressure/memory', 'pressure/io'] });
+  const { s, text } = await secondWaits(l);
+  assert.equal(s.slotsOpen, 1);
+  assert.match(text, /2nd slot configured but disabled: no kernel pressure \(PSI\) on this host/);
+});
+
+test('load gate counts holders, not slot indexes: one left on slot 1 when the load rises keeps the next waiting', async () => {
+  const { dir, env, log, procDir } = gatedLane();
+  const [heldA, releaseA] = gate(dir);
+  const [heldB, releaseB] = gate(dir);
+  const a = wrap(hold('A', heldA, log), env);
+  await until(() => markers(log).some((m) => m.name === 'A'), 10_000, 'A to start');
+  const b = wrap(hold('B', heldB, log), env);
+  await until(() => markers(log).some((m) => m.name === 'B'), 10_000, 'B to start beside A');
+  releaseA();
+  assert.equal((await a.done).code, 0);
+  writeProc(procDir, { cpu: 60 }); // the load rises while B still holds
+  const parked = await status(env);
+  assert.deepEqual(parked.holders.map((h) => h.slot), [1], 'B holds slot 1; slot 0 is free');
+  const c = wrap(hold('C', 10, log), env);
+  try {
+    const cRan = () => markers(log).some((m) => m.name === 'C');
+    await until(() => /waiting: position 1/.test(c.err()) || cRan(), 10_000, 'C to wait or run');
+    await sleep(300);
+    assert.ok(!cRan(), 'slot 0 was free, but one holder is all one open slot allows');
+    assert.ok(!markers(log).some((m) => m.kind === 'exit' && m.name === 'B'), 'B was never stopped');
+  } finally {
+    releaseB();
+  }
+  const [rb, rc] = await Promise.all([b.done, c.done]);
+  assert.deepEqual([rb.code, rc.code], [0, 0]);
+  const m = markers(log);
+  assert.ok(m.findIndex((x) => x.kind === 'exit' && x.name === 'B') < m.findIndex((x) => x.name === 'C'), 'C ran after B');
 });
 
 // ── the wrapper ─────────────────────────────────────────────────────────────
@@ -372,7 +565,7 @@ test('`npx playwright test` runs through the wrapper, with --workers lowered and
   fs.writeFileSync(path.join(project, 'package.json'), '{"name":"npx-project","version":"0.0.0"}');
   fs.writeFileSync(
     path.join(bin, 'playwright'),
-    `#!${process.execPath}\nrequire('node:fs').writeFileSync(require('node:path').join(${JSON.stringify(project)}, 'ran.json'), JSON.stringify({ argv: process.argv.slice(2), held: process.env.E2E_PROOF_MCP_E2E_SLOT_HELD, cap: process.env.E2E_PROOF_MCP_E2E_WORKERS }));\n`,
+    `#!${process.execPath}\nrequire('node:fs').writeFileSync(require('node:path').join(${JSON.stringify(project)}, 'ran.json'), JSON.stringify({ argv: process.argv.slice(2), held: process.env.E2E_PROOF_MCP_E2E_SLOT_HELD, cap: process.env.E2E_PROOF_MCP_E2E_WORKERS, cpus: [process.env.E2E_PROOF_MCP_E2E_CONTAINER_CPUS, process.env.PLAYWRIGHT_MCP_E2E_CONTAINER_CPUS] }));\n`,
     { mode: 0o755 },
   );
   const r = await wrap(['--', 'npx', '--no-install', 'playwright', 'test', 'a.spec.ts', '--workers=8', '--retries=0'], env, { cwd: project }).done;
@@ -381,6 +574,7 @@ test('`npx playwright test` runs through the wrapper, with --workers lowered and
   assert.deepEqual(ran.argv, ['test', 'a.spec.ts', '--workers=2', '--retries=0']);
   assert.ok(ran.held, 'the command knows it is inside the slot');
   assert.equal(ran.cap, '2');
+  assert.deepEqual(ran.cpus, ['2', '2'], 'the container CPU cap, under both names');
   assert.match(r.stderr, /lowered 8 to the cap 2/);
 });
 
