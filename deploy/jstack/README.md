@@ -1,6 +1,6 @@
 # deploy/jstack — run this connector as a claude.ai custom connector via jstack
 
-Template files for deploying the playwright-mcp remote connector as a [jstack](https://jstack.cx)
+Template files for deploying the e2e-proof-mcp remote connector as a [jstack](https://jstack.cx)
 site (Docker + nginx + Let's Encrypt). **Every server-specific or identifiable value
 lives only in `.env`** (see `.env.example`), and the compose file and nginx script read
 from it. Nothing is hardcoded. Copy these into a jstack site directory and fill `.env`.
@@ -27,7 +27,7 @@ mkdir -p "$SITE"
 ```
 
 ```sh
-cp /path/to/playwright-mcp/deploy/jstack/{docker-compose.yml,patch-nginx-sse.sh,.env.example} "$SITE/"
+cp /path/to/e2e-proof-mcp/deploy/jstack/{docker-compose.yml,patch-nginx-sse.sh,.env.example} "$SITE/"
 ```
 
 ```sh
@@ -38,7 +38,7 @@ cp "$SITE/.env.example" "$SITE/.env"
 chmod 600 "$SITE/.env"
 ```
 
-Edit `"$SITE/.env"` and set `DOMAIN`, `PORT`, `CONTAINER`, `PLAYWRIGHT_MCP_PUBLIC_URL`, and the `GITHUB_*` values.
+Edit `"$SITE/.env"` and set `DOMAIN`, `PORT`, `CONTAINER`, `E2E_PROOF_MCP_PUBLIC_URL`, and the `GITHUB_*` values.
 
 This builds the image, starts the container, and provisions nginx and the TLS cert.
 
@@ -55,8 +55,8 @@ Now apply the SSE-tuned vhost config.
 For prerequisites and the full walk-through (GitHub OAuth app, DNS, Cloudflare grey→orange,
 adding the connector in Claude), see [`../../docs/REMOTE-CONNECTOR.md`](../../docs/REMOTE-CONNECTOR.md).
 
-> `docker-compose.yml`'s build context is `../../../playwright-mcp`, i.e. it assumes the
-> site dir sits at `jstack/sites/<domain>/` next to a sibling `playwright-mcp` checkout.
+> `docker-compose.yml`'s build context is `../../../e2e-proof-mcp`, i.e. it assumes the
+> site dir sits at `jstack/sites/<domain>/` next to a sibling `e2e-proof-mcp` checkout.
 
 ## Notes
 - **No host port** is published. Only the jstack nginx container reaches the connector

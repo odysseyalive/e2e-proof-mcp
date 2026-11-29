@@ -2,7 +2,7 @@
 #
 # Built for jstack's Docker model: the public jstack_nginx container proxies to
 # THIS container by name over the jstack_default network. The app therefore binds
-# 0.0.0.0 *inside the container* (E2E_PROOF_MCP_BIND, or the old PLAYWRIGHT_MCP_BIND that compose sets) — the port
+# 0.0.0.0 *inside the container* (E2E_PROOF_MCP_BIND, which compose sets; the old PLAYWRIGHT_MCP_BIND is still read) — the port
 # is NOT published to any host interface, so the container network + nginx + the
 # GitHub-OAuth gate are the access controls.
 #

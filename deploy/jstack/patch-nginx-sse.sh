@@ -41,7 +41,7 @@ else
 fi
 
 cat > "$CONF" <<EOF
-# ${DOMAIN} — playwright-mcp remote connector (claude.ai). SSE-tuned.
+# ${DOMAIN} — e2e-proof-mcp remote connector (claude.ai). SSE-tuned.
 # NOTE: re-running \`jstack.sh --install-site\` overwrites this with the generic
 # template — re-run patch-nginx-sse.sh afterwards to restore these settings.
 server {

@@ -1,4 +1,4 @@
-# playwright-mcp remote connector for claude.ai — jstack site.
+# e2e-proof-mcp remote connector for claude.ai — jstack site.
 #
 # Deploy (no database; the env vars just skip jstack's MariaDB prompt):
 #   DBUSER=unused DBPASS=unused ./jstack.sh --install-site sites/<your-domain>
@@ -14,8 +14,8 @@ services:
     # Must equal CONTAINER in .env so nginx's proxy_pass http://${CONTAINER}:${PORT} resolves.
     container_name: ${CONTAINER:-connector}
     build:
-      # The connector source lives in the sibling playwright-mcp checkout.
-      context: ../../../playwright-mcp
+      # The connector source lives in the sibling e2e-proof-mcp checkout.
+      context: ../../../e2e-proof-mcp
       dockerfile: Dockerfile
     restart: unless-stopped
     env_file:
