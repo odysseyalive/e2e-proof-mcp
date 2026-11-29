@@ -288,10 +288,11 @@ function parseDotenv(file: string): Record<string, string> | undefined {
  *
  * DEFENSIVE ONLY. No login reads it: credKeys/envFile auto-login was retired
  * (2026-11-28) and every login is now captured by the human in a window. A file
- * left from before still holds live passwords, so it is read for two guards and
+ * left from before still holds live passwords, so it is read for three guards and
  * nothing else: secretInventory below (outbound URLs carrying one of its values
- * are refused) and runEnv (src/run-env.ts: its keys and values are stripped from
- * every command the proof loop runs). It is never written and never deleted here;
+ * are refused), runEnv (src/run-env.ts: its keys and values are stripped from
+ * every command the proof loop runs), and secretsEnvValues below (browser_*
+ * results are redacted, src/exfil.ts redactSecretValues). It is never written and never deleted here;
  * deleting it is the human's call.
  */
 export function loadSecrets(): Record<string, string> | undefined {

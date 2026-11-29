@@ -866,7 +866,8 @@ export function createOutwardServer(
       // scrubbed. A file upstream writes by filename (a snapshot or console log saved
       // to disk, a screenshot) is NOT, and an image is not. web_fetch is a custom tool
       // and does not pass here, so this scrub does not cover it; it has its own path
-      // (src/tools/web-fetch.ts).
+      // (src/tools/web-fetch.ts). The term_*, movie_* and session_* tools do not pass
+      // here either and are likewise unredacted (not a regression: they never were).
       const redacted = redactSecretValues(result, secretsEnvValues());
       const shown = withUntrustedNotice(withSessionBanner(redacted, boundSession(), remote), name);
       if (renderWait && Array.isArray(shown.content)) shown.content = [...shown.content, { type: 'text', text: renderWait }];
