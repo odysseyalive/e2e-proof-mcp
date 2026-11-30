@@ -131,8 +131,8 @@ function buildInstructions(
   if (names.has('suite_scaffold') || names.has('suite_methodology')) {
     lines.push(
       '',
-      'TEST-SUITE WORK: when tests fail after a code change, suite_audit classifies each failure as ' +
-        'TEST-DEFECT (fix the script) or PRODUCT-BUG (report it). When a project has no e2e tests, ' +
+      'TEST-SUITE WORK: when tests fail after a code change, suite_audit returns per-failure dossiers ' +
+        'plus the TEST-DEFECT vs PRODUCT-BUG adjudication rubric. When a project has no e2e tests, ' +
         'suite_scaffold builds a full suite (browser, terminal or CLI driver) + a project-local AI skill. ' +
         'Read suite_methodology FIRST. suite_audit parses Playwright JSON, TAP and check()-style reports. ' +
         'Fix scripts only; never paper over product bugs. ' +
