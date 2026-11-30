@@ -807,3 +807,41 @@ test('14b. --prove-tests: a vacuous parent (it breaks, or fails only in unchange
   assert.equal(spawnSync(process.execPath, [PROOF_BIN, '--commit', 'HEAD'], { cwd: WORK, encoding: 'utf8' }).status, 2);
   assertCleaned(same.dir);
 });
+
+test('15. a :(glob) proof.suiteFiles entry hashes the files it matches; other pathspec magic is refused; an unreadable entry is NOT PROVEN', () => {
+  const g = project({ app: GOOD_APP, checks: GOOD_CHECKS, proofExtra: { suiteFiles: [':(glob)tests/*.mjs'] } });
+  const cli = spawnSync(process.execPath, [PROOF_BIN, '--project', g], { cwd: WORK, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: '' } });
+  assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+  const files = proofFiles(g);
+  assert.equal(files.length, 1);
+  const rec = JSON.parse(fs.readFileSync(path.join(g, '.e2e-proof', 'proof', files[0]), 'utf8'));
+  assert.deepEqual(Object.keys(rec.suiteFiles).sort(), ['e2e-suite.config.json', 'tests/run.mjs'], 'the glob is hashed, not only the config');
+  assert.equal(rec.suiteFiles['tests/run.mjs'], git(g, 'rev-parse', 'HEAD:tests/run.mjs'));
+  assert.deepEqual(proof.loadConfig(g).suiteFiles, [':(glob)tests/*.mjs'], 'the magic prefix survives normalizing');
+
+  for (const bad of [':(exclude)tests', ':!tests', ':(glob)a/../tests', ':(glob)[t]ests']) {
+    const d = project({ app: GOOD_APP, checks: GOOD_CHECKS, proofExtra: { suiteFiles: ['tests', bad] } });
+    assert.throws(() => proof.loadConfig(d), /proof\.suiteFiles takes paths and ":\(glob\)<pattern>" entries only/, bad);
+  }
+
+  const { dir, next } = ruleRepo('rule-glob', {
+    'e2e-suite.config.json': JSON.stringify({ project: 'rule-glob', proof: { run: [process.execPath, 'tests/run.mjs'], suiteFiles: ['tests/run.mjs', ':(glob)tests/*.check.mjs'] } }),
+    'src/app.mjs': 'export const add = (a, b) => a + b;\n',
+    'tests/add.check.mjs': checkFile('add', 'app.add(2, 2) === 4'),
+  });
+  next({ 'src/app.mjs': 'export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n', 'tests/mul.check.mjs': checkFile('mul', 'app.mul(2, 3) === 6') });
+  const r = prove(dir);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /PROVEN: tests\/mul\.check\.mjs fail on the parent/, 'proof-rule finds a test the glob names');
+  assertCleaned(dir);
+
+  const u = ruleRepo('rule-unread', {
+    'e2e-suite.config.json': JSON.stringify({ project: 'rule-unread', proof: { run: [process.execPath, 'tests/run.mjs'], suiteFiles: ['tests', ':(exclude)tests/run.mjs'] } }),
+    'src/app.mjs': 'export const add = (a, b) => a + b;\n',
+    'tests/add.check.mjs': checkFile('add', 'app.add(2, 2) === 4'),
+  });
+  u.next({ 'src/app.mjs': 'export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n', 'tests/mul.check.mjs': checkFile('mul', 'app.mul(2, 3) === 6') });
+  const ru = prove(u.dir);
+  assert.notEqual(ru.status, 0, ru.stdout);
+  assert.match(ru.stdout, /NOT PROVEN: proof\.suiteFiles has an entry that is neither a path nor a :\(glob\) pattern/);
+});

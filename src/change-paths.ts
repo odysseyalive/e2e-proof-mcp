@@ -4,12 +4,15 @@
  * and src/tools/suite.ts both import it with no cycle (proof.ts imports suite.ts; suite.ts must
  * never import proof.ts).
  *
- * Test set: proof.suiteFiles as prefixes (a path equal to one, or under it), or DEFAULT_SUITE
- * when the key is absent, plus FIXED inclusions: e2e-suite.config.json, e2e-features.json,
- * playwright.config.*, .claude/skills/test-suite/** and .agents/skills/test-suite/**. Product
- * source: every other tracked path. The scaffolded gate (templates/suite/.claude/skills/test-suite/lib/gate.mjs)
- * carries the same rule for runs with no package installed; scripts/test-stale-literal.mjs
- * checks the two agree.
+ * Test set: proof.suiteFiles, or DEFAULT_SUITE when the key is absent, plus FIXED inclusions:
+ * e2e-suite.config.json, e2e-features.json, playwright.config.*, .claude/skills/test-suite/**
+ * and .agents/skills/test-suite/**. Product source: every other tracked path. A suiteFiles
+ * entry is a plain path (the path itself and everything under it) or a git glob pathspec,
+ * `:(glob)<pattern>` (`*` and `?` within a folder, `**` across folders, as git reads it); any
+ * other pathspec magic, or a glob with `[`, a backslash, `.`/`..` or an empty segment, matches
+ * nothing (normalizeSuiteEntry). The scaffolded gate
+ * (templates/suite/.claude/skills/test-suite/lib/gate.mjs) carries the same rule for runs with
+ * no package installed; scripts/test-stale-literal.mjs checks the two agree.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -27,18 +30,99 @@ const FIXED_TEST_SET = [/^e2e-suite\.config\.json$/, /^e2e-features\.json$/, /^p
 
 const CONFIG_MAX_BYTES = 256 * 1024;
 
-/** proof.suiteFiles as normalized prefixes, or undefined when it is absent or not a list. */
+const GLOB = ':(glob)';
+
+/**
+ * One proof.suiteFiles entry, normalized: a plain path (slashes forward, `.`/`..` folded, no
+ * trailing slash) or `:(glob)<pattern>` kept as written. null when it cannot be read the way git
+ * reads it: any other pathspec magic (`:(exclude)`, `:!`, `:^`, `:/`, `:(icase)`, a combination),
+ * a plain path that folds to one starting with `:`, or a glob pattern that is empty, absolute,
+ * holds a backslash, `[` or a control character, or has an empty, `.` or `..` segment.
+ * The same rule as gate.mjs suiteEntry.
+ */
+export function normalizeSuiteEntry(raw: string): string | null {
+  if (raw.startsWith(':')) {
+    const g = raw.slice(GLOB.length);
+    const ok = raw.startsWith(GLOB) && !!g && !/[\\[\u0000-\u001f\u007f]/.test(g) && g.split('/').every((s) => s && s !== '.' && s !== '..');
+    return ok ? raw : null;
+  }
+  const p = path.posix.normalize(raw.replace(/\\/g, '/')).replace(/\/+$/, '');
+  return p.startsWith(':') ? null : p;
+}
+
+/** proof.suiteFiles normalized (an entry normalizeSuiteEntry cannot read is left out), or undefined when it is absent or not a list. */
 export function normalizeSuiteFiles(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v
     .filter((p): p is string => typeof p === 'string' && !!p)
-    .map((p) => path.posix.normalize(p.replace(/\\/g, '/')).replace(/\/+$/, ''));
+    .map(normalizeSuiteEntry)
+    .filter((p): p is string => p !== null);
+}
+
+/** One path segment against one pattern segment: `*` any run, `?` one byte, the rest literal. */
+function segmentMatch(pat: string, s: string): boolean {
+  let p = 0;
+  let i = 0;
+  let star = -1;
+  let mark = 0;
+  while (i < s.length) {
+    if (pat[p] === '*') {
+      star = p++;
+      mark = i;
+    } else if (p < pat.length && (pat[p] === '?' || pat[p] === s[i])) {
+      p++;
+      i++;
+    } else if (star >= 0) {
+      p = star + 1;
+      i = ++mark;
+    } else return false;
+  }
+  while (pat[p] === '*') p++;
+  return p === pat.length;
+}
+
+/**
+ * git's `:(glob)` pathspec (wildmatch with WM_PATHNAME, the pattern as normalizeSuiteEntry admits
+ * it): the path equals the pattern or is under it, or it matches segment by segment, where `*` and
+ * `?` stay inside a segment and a segment of only `*`s (`**`) is zero or more folders (one or more
+ * at the end). Bytes, as git compares them. No regex: two pointers, no backtracking blow-up.
+ * The same code as gate.mjs globMatch.
+ */
+export function globMatch(pattern: string, p: string): boolean {
+  if (p === pattern || p.startsWith(`${pattern}/`)) return true;
+  const bytes = (s: string): string[] => Buffer.from(s, 'utf8').toString('latin1').split('/');
+  const pat = bytes(pattern).map((s) => (/^\*{2,}$/.test(s) ? '**' : s));
+  if (pat[pat.length - 1] === '**') pat.splice(-1, 1, '*', '**');
+  const segs = bytes(p);
+  let k = 0;
+  let j = 0;
+  let star = -1;
+  let mark = 0;
+  while (j < segs.length) {
+    if (pat[k] === '**') {
+      star = k++;
+      mark = j;
+    } else if (k < pat.length && segmentMatch(pat[k], segs[j])) {
+      k++;
+      j++;
+    } else if (star >= 0) {
+      k = star + 1;
+      j = ++mark;
+    } else return false;
+  }
+  while (pat[k] === '**') k++;
+  return k === pat.length;
+}
+
+/** Whether a path is named by a normalized suiteFiles list: equal to or under a plain entry, or matching a glob. */
+export function inSuiteFiles(p: string, suiteFiles: string[]): boolean {
+  return suiteFiles.some((s) => (s.startsWith(GLOB) ? globMatch(s.slice(GLOB.length), p) : p === s || p.startsWith(`${s}/`)));
 }
 
 /** Whether a project-relative path (forward slashes) is in the test set. */
 export function isTestSet(p: string, suiteFiles: string[] | undefined): boolean {
   if (FIXED_TEST_SET.some((r) => r.test(p))) return true;
-  return suiteFiles ? suiteFiles.some((s) => p === s || p.startsWith(`${s}/`)) : DEFAULT_SUITE.test(p);
+  return suiteFiles ? inSuiteFiles(p, suiteFiles) : DEFAULT_SUITE.test(p);
 }
 
 /**

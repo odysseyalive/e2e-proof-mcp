@@ -88,7 +88,12 @@ test('parity: gate.mjs classify and src/change-paths.ts isTestSet agree, and DEF
   // Agreement alone would pass two copies that are wrong the same way: the inventory is root-only.
   assert.equal(gate.classify('e2e-features.json', undefined), 'test');
   assert.equal(gate.classify('sub/e2e-features.json', undefined), 'product');
-  for (const raw of [undefined, ['tests'], [], ['checks/', './checks'], ['e2e\\flows']]) {
+  paths.push('scripts/test-1.mjs', 'scripts/test-\u00e9.mjs', 'scripts/sub/test-1.mjs', 'x.mjs', 'a/x.mjs', 'src/*/x', 'a/x/y/b', 'abc');
+  const globs = [
+    [':(glob)scripts/test-*.mjs'], [':(glob)**/x.mjs', 'tests'], [':(glob)**'], [':(glob)src/*', ':(glob)a/**/b', ':(glob)abc/**'],
+    [':(exclude)tests', ':!tests', ':(glob,icase)tests', ':(glob)a/../tests', ':(glob)[t]ests', ':(glob)tests/', './:(glob)tests', 'checks'],
+  ];
+  for (const raw of [undefined, ['tests'], [], ['checks/', './checks'], ['e2e\\flows'], ...globs]) {
     const tsSet = leaf.normalizeSuiteFiles(raw);
     const mjsSet = gate.suiteFilesOf(raw === undefined ? {} : { proof: { suiteFiles: raw } });
     assert.deepEqual(tsSet, mjsSet, `normalized suiteFiles differ for ${JSON.stringify(raw)}`);
@@ -96,6 +101,13 @@ test('parity: gate.mjs classify and src/change-paths.ts isTestSet agree, and DEF
       assert.equal(leaf.isTestSet(p, tsSet), gate.classify(p, mjsSet) === 'test', `${p} under ${JSON.stringify(raw)}`);
     }
   }
+  // The glob case table of test-gate.mjs (checked there against git itself): the two matchers agree on every cell.
+  const files = ['abcfile', 'abc2', 'abc/x/y', 'src/*/x', 'src/a2/b', 'x.mjs', 'a/x.mjs', 'a/b', 'a/x/y/b', 'axb', 'ax/yb', 'scripts/x', 'scriptsx',
+    'scripts/test-1.mjs', 'scripts/test-12.mjs', 'scripts/sub/test-1.mjs', 'scripts/test-\u00e9.mjs', 'scripts/.test-1.mjs', 'b/abc/q', 'c/abc/d/e', '.hidden/t.mjs'];
+  const patterns = ['src/*', 'src/**', 'abc/**', 'abcfile/**', 'abc', '**', '**/x.mjs', '**/*.mjs', '**/abc/**', 'a/**/b', 'a**b', 'a/**b', '***/x.mjs', 'a/*/*/b', '*/x.mjs',
+    'scripts', 'scripts/test-?.mjs', 'scripts/test-??.mjs', 'scripts/test-*.mjs', 'scripts/test-*', 'scripts/**/test-*.mjs', '*.mjs', 'scripts/*test*'];
+  for (const pat of patterns) for (const f of files) assert.equal(leaf.globMatch(pat, f), gate.globMatch(pat, f), `${pat} ~ ${f}`);
+  for (const raw of [':(exclude)x', ':(glob)a//b', ':(glob)x', 'a/./b/', ':(glob)a\\b']) assert.equal(leaf.normalizeSuiteEntry(raw), gate.suiteEntry(raw), raw);
 });
 
 /* ---- box 5 in suite_audit ----------------------------------------------- */

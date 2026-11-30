@@ -816,3 +816,184 @@ test('scaffold (browser and terminal) writes no live hook, workflow or hook sett
     assert.ok(cfg._doc['changes.surfaces']);
   }
 });
+
+/* ---- proof.suiteFiles as git glob pathspecs, and node:assert check tokens ---- */
+
+const G = await import((await import('node:url')).pathToFileURL(GATE_SRC).href);
+const GLOB_CFG = { ...CONFIG, proof: { ...CONFIG.proof, suiteFiles: ['tests', ':(glob)scripts/test-*.mjs'] } };
+const NODE_TEST = `import test from 'node:test';
+import assert from 'node:assert/strict';
+test('adds', (t) => {
+  assert.equal(1 + 1, 2);
+  assert(true);
+  t.assert.ok(true);
+});
+`;
+
+test('suiteFiles: a :(glob) entry is read as git reads it; plain entries keep exact/prefix', () => {
+  const s = G.suiteFilesOf({ proof: { suiteFiles: ['tests/', ':(glob)scripts/test-*.mjs', ':(glob)**/fixtures/**'] } });
+  assert.deepEqual(s, ['tests', ':(glob)scripts/test-*.mjs', ':(glob)**/fixtures/**']);
+  for (const p of ['tests', 'tests/x/y.js', 'scripts/test-gate.mjs', 'scripts/test-.mjs', 'scripts/fixtures/a.html', 'fixtures/a', 'a/b/fixtures/c/d']) {
+    assert.equal(G.classify(p, s), 'test', p);
+  }
+  for (const p of ['tests2/a.js', 'scripts/smoke.mjs', 'scripts/sub/test-x.mjs', 'scripts/test-x.js', 'src/test-x.mjs', 'fixtures']) {
+    assert.equal(G.classify(p, s), 'product', p);
+  }
+});
+
+test('suiteFiles: any other pathspec magic, or a glob this gate cannot read as git does, matches nothing', () => {
+  const bad = [':(exclude)tests', ':!tests', ':^tests', ':/tests', ':(icase)tests', ':(glob,icase)tests', ':(literal)tests', ':(top)tests', ':(GLOB)tests',
+    ':(glob)', ':(glob)/tests', ':(glob)tests/', ':(glob)a//b', ':(glob)a/../tests', ':(glob)./tests', ':(glob)[t]ests', ':(glob)t\\ests', ':(glob)te\tsts', './:(glob)tests', 'x/../:(glob)tests'];
+  for (const raw of bad) {
+    assert.equal(G.suiteEntry(raw), null, raw);
+    assert.deepEqual(G.suiteFilesOf({ proof: { suiteFiles: [raw] } }), [], raw);
+    assert.equal(G.classify('tests/a.spec.js', G.suiteFilesOf({ proof: { suiteFiles: [raw] } })), 'product', `${raw} never matches`);
+  }
+  // Normalizing never eats the magic: a glob is kept as written, a plain path is folded.
+  assert.equal(G.suiteEntry(':(glob)src/**'), ':(glob)src/**');
+  assert.equal(G.suiteEntry('a/../src/'), 'src');
+});
+
+test('loosen: an unreadable suiteFiles entry is self-disable on every commit until it is gone', () => {
+  const d = repo({ config: { ...CONFIG, proof: { ...CONFIG.proof, suiteFiles: ['tests', ':(exclude)tests/a.spec.js'] } } });
+  edit(d, 'src/lib.js', '2', '3');
+  commit(d);
+  const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(r.status, 1, `an unchanged list still holding it: ${r.stdout}${r.stderr}`);
+  assert.ok(findings(r).some((x) => x.kind === 'self-disable' && x.path === 'e2e-suite.config.json' && !x.waived), r.stdout);
+  const ok = repo({ config: GLOB_CFG });
+  edit(ok, 'src/lib.js', '2', '3');
+  commit(ok);
+  assert.equal(gate(ok, 'loosen', 'HEAD~1', 'HEAD').stdout, '', 'a readable glob list is no finding');
+});
+
+test('loosen: any suiteFiles change is a finding, a widening too, since a wider set can silence coverage; a new file an existing glob matches is none', () => {
+  // Why a widening is not tightening: with lib in the test set, a surface change plus any lib change passes coverage.
+  const w = repo({ config: { ...CONFIG, proof: { ...CONFIG.proof, suiteFiles: ['tests', 'lib'] } } });
+  edit(w, 'src/cli/main.js', 'Hello', 'Hi');
+  write(w, 'lib/x.js', 'export const x = 1;\n');
+  commit(w);
+  assert.equal(gate(w, 'coverage', 'HEAD~1', 'HEAD').status, 0, 'coverage is silenced by a lib change');
+  for (const to of ['["tests", ":(glob)lib/**"]', '["tests", ":(glob)scripts/test-*.mjs", ":(glob)**/*.mjs"]']) {
+    const d = repo({ config: GLOB_CFG });
+    edit(d, 'e2e-suite.config.json', '"suiteFiles": [\n      "tests",\n      ":(glob)scripts/test-*.mjs"\n    ]', `"suiteFiles": ${to}`);
+    commit(d);
+    const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+    assert.equal(r.status, 1, `${to}: ${r.stdout}`);
+    assert.deepEqual(findings(r).map((x) => x.kind), ['self-disable'], to);
+  }
+  const n = repo({ config: GLOB_CFG });
+  write(n, 'scripts/test-x.mjs', NODE_TEST);
+  commit(n);
+  const rn = gate(n, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(rn.status, 0, rn.stdout + rn.stderr);
+  assert.equal(rn.stdout, '');
+  // The new file is in the test set: a surface change with it passes coverage, and loosen now watches it.
+  edit(n, 'src/cli/main.js', 'Hello', 'Hi');
+  edit(n, 'scripts/test-x.mjs', '  assert(true);\n', '  assert(true);\n  assert.ok(1);\n');
+  commit(n);
+  assert.equal(gate(n, 'coverage', 'HEAD~1', 'HEAD').status, 0);
+});
+
+test('loosen: node:assert calls are check tokens; the import line is not one, and t.assert.x( counts once', () => {
+  const drops = [
+    ['assert.equal(', '  assert.equal(1 + 1, 2);\n'],
+    ['bare assert(', '  assert(true);\n'],
+    ['t.assert.ok(', '  t.assert.ok(true);\n'],
+  ];
+  for (const [what, line] of drops) {
+    const d = repo({ config: GLOB_CFG });
+    write(d, 'scripts/test-a.mjs', NODE_TEST);
+    commit(d, 'add');
+    edit(d, 'scripts/test-a.mjs', line, '');
+    commit(d);
+    const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+    assert.equal(r.status, 1, `${what}: ${r.stdout}`);
+    assert.deepEqual(findings(r), [{ kind: 'dropped-check', path: 'scripts/test-a.mjs', line: NODE_TEST.split('\n').indexOf(line.slice(0, -1)) }], what); // a deletion is reported at the line before it, as for expect(
+  }
+  // Counting: the import line is zero; t.assert.ok( is one, so trading it for one assert( is no drop.
+  const d = repo({ config: GLOB_CFG });
+  write(d, 'scripts/test-a.mjs', NODE_TEST);
+  commit(d, 'add');
+  edit(d, 'scripts/test-a.mjs', "import assert from 'node:assert/strict';\n", "import { strict as assert } from 'node:assert';\n");
+  edit(d, 'scripts/test-a.mjs', '  t.assert.ok(true);\n', '  assert(true, "t");\n');
+  commit(d);
+  const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(r.stdout, '');
+  // Prose and identifiers that are not calls: dropping them is no finding.
+  const p = repo({ config: GLOB_CFG });
+  write(p, 'scripts/test-a.mjs', `${NODE_TEST}// we assert. nothing\nconst assertions = 1; myassert(1); assertEqual(2);\n`);
+  commit(p, 'add');
+  write(p, 'scripts/test-a.mjs', NODE_TEST);
+  commit(p);
+  assert.equal(gate(p, 'loosen', 'HEAD~1', 'HEAD').stdout, '');
+});
+
+// The same table is in the gate.mjs <-> change-paths.ts parity test (test-stale-literal.mjs).
+const GLOB_FILES = [
+  'abcfile', 'abc2', 'abc/x/y', 'src/*/x', 'src/a2/b', 'x.mjs', 'a/x.mjs', 'a/b', 'a/x/y/b', 'axb', 'ax/yb', 'scripts/x', 'scriptsx',
+  'scripts/test-1.mjs', 'scripts/test-12.mjs', 'scripts/sub/test-1.mjs', 'scripts/test-é.mjs', 'scripts/.test-1.mjs', 'b/abc/q', 'c/abc/d/e', '.hidden/t.mjs',
+];
+const GLOB_PATTERNS = [
+  'src/*', 'src/**', 'abc/**', 'abcfile/**', 'abc', '**', '**/x.mjs', '**/*.mjs', '**/abc/**', 'a/**/b', 'a**b', 'a/**b', '***/x.mjs', 'a/*/*/b', '*/x.mjs',
+  'scripts', 'scripts/test-?.mjs', 'scripts/test-??.mjs', 'scripts/test-*.mjs', 'scripts/test-*', 'scripts/**/test-*.mjs', '*.mjs', 'scripts/*test*',
+];
+
+test('globMatch agrees with git ls-files on the same :(glob) pathspecs (bytes, so ? is one byte of a UTF-8 name)', () => {
+  const d = path.join(TMP, `glob-${++count}`);
+  fs.mkdirSync(d);
+  git(d, 'init', '-q', '-b', 'main');
+  for (const f of GLOB_FILES) write(d, f, `${f}\n`);
+  git(d, 'add', '-A');
+  for (const pat of GLOB_PATTERNS) {
+    const r = sh(d, 'git', ['-c', 'core.quotepath=off', 'ls-files', '-z', '--', `:(glob)${pat}`]);
+    assert.equal(r.status, 0, r.stderr);
+    const byGit = r.stdout.split('\0').filter(Boolean).sort();
+    const byGate = GLOB_FILES.filter((f) => G.globMatch(pat, f)).sort();
+    assert.deepEqual(byGate, byGit, `:(glob)${pat}`);
+  }
+  // The rows that pin the non-obvious cases.
+  assert.equal(G.globMatch('scripts/test-?.mjs', 'scripts/test-é.mjs'), false, 'two bytes are not one ?');
+  assert.equal(G.globMatch('scripts/test-??.mjs', 'scripts/test-é.mjs'), true);
+  assert.equal(G.globMatch('src/*', 'src/*/x'), true, "git's literal leading-path rule");
+  assert.equal(G.globMatch('abc/**', 'abc'), false, 'a trailing ** is one or more folders');
+  assert.equal(G.globMatch('a**b', 'ax/yb'), false, '** inside a segment is *');
+});
+
+test('globMatch stays fast on a pattern built to make a backtracking matcher blow up', () => {
+  const pat = `${'*a'.repeat(40)}/**/${'*a'.repeat(40)}b`;
+  const p = `${'a'.repeat(300)}/${'a/'.repeat(200)}${'a'.repeat(300)}`;
+  const t0 = process.hrtime.bigint();
+  assert.equal(G.globMatch(pat, p), false);
+  assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 2000, 'under 2 s');
+});
+
+test('CHECK_TOKENS: each node:assert call form counts once, the import and non-calls count zero', () => {
+  const k = (s) => (s.match(G.CHECK_TOKENS) ?? []).length;
+  for (const s of ['assert(x);', 'assert (x);', 'assert.equal(a, b);', 't.assert.ok(1);', 'assert.strict.deepEqual(a, b);', 'await assert.rejects(p);', 'assert.a.b.c(x);']) {
+    assert.equal(k(s), 1, s);
+  }
+  for (const s of ["import assert from 'node:assert/strict';", "import { strict as assert } from 'node:assert';", 'assertEqual(1); myassert(1); _assert(1); assertions(1);', '// we assert. it', 'arr.forEach(assert.ok);']) {
+    assert.equal(k(s), 0, s);
+  }
+});
+
+test('CHECK_TOKENS: a crafted 280 KB line is counted in linear time, through the regex and through loosen', () => {
+  for (const unit of ['.assert', 'assert.', 't.assert.x.y.z', 'assert.$assert']) {
+    const line = unit.repeat(Math.ceil(280_000 / unit.length));
+    const t0 = process.hrtime.bigint();
+    line.match(G.CHECK_TOKENS);
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.ok(ms < 250, `${unit} x ${line.length}: ${ms} ms (an unbounded chain takes tens of seconds)`);
+  }
+  const d = repo({ config: GLOB_CFG });
+  write(d, 'scripts/test-a.mjs', `${NODE_TEST}${'.assert'.repeat(40_000)}\n`);
+  commit(d, 'add');
+  write(d, 'scripts/test-a.mjs', NODE_TEST);
+  commit(d);
+  const t0 = Date.now();
+  const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(Date.now() - t0 < 5000, `loosen took ${Date.now() - t0} ms`);
+});
