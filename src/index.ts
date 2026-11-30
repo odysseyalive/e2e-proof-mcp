@@ -47,7 +47,7 @@ import {
   startLifetime,
   watchOwner,
 } from './lifetime.js';
-import { browserQueue, leaseArg, LEASE_PROPERTY } from './queue.js';
+import { browserQueue, leaseArg, LEASE_PROPERTY, queueLabel } from './queue.js';
 import { startTermLifetime, stopAllTerms } from './tools/term.js';
 import { queueTurn } from './tools/session.js';
 import { argsRefusal, fileUrlPath } from './file-roots.js';
@@ -675,6 +675,9 @@ export function createOutwardServer(
       // One caller at a time on the one upstream connection (src/queue.ts). The
       // client is resolved INSIDE the turn: a rebind may have swapped it while this
       // call waited. `lease` is ours, so upstream never sees it.
+      // The queue's LABEL is cleaned (queueLabel): it is the client's tool name,
+      // unchecked, and the queue echoes it to other callers. `name` itself stays
+      // raw: upstream gets the tool the client asked for.
       const { lease: _lease, ...forward } = args ?? {};
       let renderWait: string | undefined;
       const result = await browserQueue.run(async () => {
@@ -705,7 +708,7 @@ export function createOutwardServer(
           // The idle clock (src/lifetime.ts) runs from the END of the last call.
           touchUpstream();
         }
-      }, queueTurn(ctx, name, leaseArg(args ?? {})));
+      }, queueTurn(ctx, queueLabel(name), leaseArg(args ?? {})));
       // secrets.env values never reach the model in a browser_* result: a page,
       // console line or network log that shows one gets a fixed label instead
       // (redactSecretValues). Upstream did this while it was handed `secrets`; it no

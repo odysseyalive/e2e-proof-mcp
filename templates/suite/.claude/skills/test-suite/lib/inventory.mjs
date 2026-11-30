@@ -64,6 +64,31 @@ function testRef(t, where) {
   return { runner: t.runner, file: relFile(t.file, `${where}.file`), ...(t.grep ? { grep: t.grep } : {}) };
 }
 
+const NOFOLLOW = fs.constants.O_NOFOLLOW;
+
+/**
+ * A file's text when it is a regular file under 1 MB, null when it is anything else (a symlink, a
+ * FIFO, a device, a folder, too big); throws when it is not there. Where O_NOFOLLOW exists the
+ * check is on the open fd (O_NONBLOCK, so a FIFO does not block the open), with no window between
+ * check and read; elsewhere (Windows) it is lstat, then read.
+ */
+function regularText(p) {
+  const ok = (st) => st.isFile() && st.size < 1 << 20;
+  if (NOFOLLOW === undefined) return ok(fs.lstatSync(p)) ? fs.readFileSync(p, 'utf8') : null;
+  let fd;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'EMLINK') return null; // a symlink (EMLINK on FreeBSD)
+    throw err;
+  }
+  try {
+    return ok(fs.fstatSync(fd)) ? fs.readFileSync(fd, 'utf8') : null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * e2e-features.json, checked against the version 1 shape. Read only as a regular file (never
  * through a symlink) under 1 MB, as text() reads: a link out of the repository would put the
@@ -71,19 +96,13 @@ function testRef(t, where) {
  */
 export function readInventory(file = INVENTORY_NAME) {
   const missing = () => new InventoryError(`no ${INVENTORY_NAME} at the repository root; run \`inventory.mjs propose\` for a draft`);
-  let st;
-  try {
-    st = fs.lstatSync(file);
-  } catch {
-    throw missing();
-  }
-  if (!st.isFile() || st.size >= 1 << 20) throw new InventoryError(`${INVENTORY_NAME} is not a regular file under 1 MB, so it is not read`);
   let text;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    text = regularText(file);
   } catch {
     throw missing();
   }
+  if (text === null) throw new InventoryError(`${INVENTORY_NAME} is not a regular file under 1 MB, so it is not read`);
   let inv;
   try {
     inv = JSON.parse(text);
@@ -142,8 +161,7 @@ function projectFiles() {
 /** A file's text when it is a regular file (never through a symlink) under 1 MB, else ''. */
 function text(p) {
   try {
-    const st = fs.lstatSync(p);
-    return st.isFile() && st.size < 1 << 20 ? fs.readFileSync(p, 'utf8') : '';
+    return regularText(p) ?? '';
   } catch {
     return '';
   }

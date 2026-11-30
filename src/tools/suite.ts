@@ -1129,7 +1129,9 @@ class SelectInputError extends Error {}
 
 /** One read-only git call in `dir`, with the flags gate.mjs's git() pins; null on any failure. */
 function selectGit(dir: string, args: string[]): string | null {
-  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', ...args], {
+  // safe.bareRepository=explicit defends against a bare-repository directory inside a project, chosen as cwd:
+  // its own config (core.worktree, filters) would otherwise be read as the repository's.
+  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', '-c', 'safe.bareRepository=explicit', ...args], {
     cwd: dir,
     encoding: 'utf8',
     env: runEnv(SELECT_GIT_ENV),

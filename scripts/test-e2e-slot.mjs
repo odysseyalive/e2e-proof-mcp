@@ -8,7 +8,7 @@
 // against its own slot directory (PLAYWRIGHT_MCP_E2E_SLOT_DIR), never the live one.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -497,6 +497,56 @@ test('load gate: each read missing or unparseable on its own shuts the 2nd slot,
       assert.ok(!text.includes(MARKER) && !JSON.stringify(s).includes(MARKER), `${rel} ${how}: the file's text stays out of the status`);
     }
   }
+});
+
+/** `--status --json` under a hard ceiling: a read that blocks is a SIGKILLed child and a failed test, never a hung gate. */
+const boundedStatus = (env, ms = 10_000) =>
+  new Promise((resolve) => {
+    const c = spawn(process.execPath, [BIN, '--status', '--json'], { env, timeout: ms, killSignal: 'SIGKILL' });
+    children.add(c);
+    let out = '';
+    c.stdout.on('data', (d) => (out += d));
+    c.on('close', (code, signal) => {
+      children.delete(c);
+      resolve({ code, signal, out });
+    });
+  });
+
+test('load gate: a FIFO or a symlink in place of a read is unreadable, never read: the status returns and the 2nd slot stays shut', { skip: !POSIX && 'mkfifo and symlinks' }, async () => {
+  const named = {
+    'pressure/cpu': /cpu pressure unreadable/,
+    'pressure/memory': /memory pressure unreadable/,
+    'pressure/io': /io pressure unreadable/,
+    meminfo: /available memory unreadable/,
+  };
+  for (const [rel, why] of Object.entries(named)) {
+    // A FIFO with no writer: open() on it blocks until one comes, so the old read hung here.
+    const { env, procDir } = gatedLane(LOW, { omit: [rel] });
+    execFileSync('mkfifo', [path.join(procDir, rel)]);
+    const r = await boundedStatus(env);
+    assert.equal(r.signal, null, `${rel} FIFO: the status returned, it did not block on the read`);
+    const s = JSON.parse(r.out);
+    assert.equal(s.slotsOpen, 1, `${rel} FIFO`);
+    assert.match(s.slotsNote, why, `${rel} FIFO`);
+  }
+  // A symlink to a good file is not followed (lstat, not stat): unreadable too.
+  const good = writeProc(path.join(work, 'proc-good'));
+  const { env, procDir } = gatedLane(LOW, { omit: ['meminfo'] });
+  fs.symlinkSync(path.join(good, 'meminfo'), path.join(procDir, 'meminfo'));
+  const r = await boundedStatus(env);
+  assert.equal(r.signal, null);
+  const s = JSON.parse(r.out);
+  assert.equal(s.slotsOpen, 1, 'meminfo symlink');
+  assert.match(s.slotsNote, /available memory unreadable/);
+});
+
+test('load gate: a MemAvailable too long to be a finite number is unreadable, not infinite memory: the 2nd slot stays shut', async () => {
+  const { env } = gatedLane({ availKb: '9'.repeat(400) });
+  const s = await status(env);
+  assert.equal(s.slots, 2);
+  assert.equal(s.slotsOpen, 1, '400 digits parse to Infinity, which must not pass the MemAvailable line');
+  assert.match(s.slotsNote, /available memory unreadable/);
+  assert.doesNotMatch(s.slotsNote, /Infinity/);
 });
 
 test('load gate: a host with no kernel pressure (PSI) runs two configured slots one at a time, and says so', async () => {

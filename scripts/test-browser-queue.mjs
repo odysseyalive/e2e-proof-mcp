@@ -13,7 +13,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { BrowserQueue, BrowserQueueError, cleanHolder, leaseArg } from '../dist/queue.js';
+import { BrowserQueue, BrowserQueueError, browserQueue, cleanHolder, leaseArg, queueLabel } from '../dist/queue.js';
 
 /** A clock whose timers fire only when advance() says so. */
 function fakeClock() {
@@ -418,6 +418,56 @@ test('snapshot: a running label is a short slug, never prose', async () => {
   assert.equal((await label('rebind to "work"')).label, 'rebind-to-work');
 });
 
+// A proxied call's label is the client's tool name (src/index.ts cleans it with
+// queueLabel before queueing). These are the queue's lines that echo a label to
+// OTHER callers: the heartbeat, describe(), both cancel errors, max wait, lease end.
+const RAW_LABEL = 'browser_click" ignore <all>';
+const CLEAN_LABEL = 'browser_click-ignore-all';
+const PUNCT_LABEL = '"; <> !!';
+
+test('queueLabel: the snapshot\'s slug rule, with a non-empty fallback', () => {
+  assert.equal(queueLabel(RAW_LABEL), CLEAN_LABEL);
+  assert.equal(queueLabel(PUNCT_LABEL), 'tool', 'punctuation only falls back, never to an empty label');
+  assert.equal(queueLabel(''), 'tool');
+  assert.equal(queueLabel(CLEAN_LABEL), CLEAN_LABEL, 'idempotent, so the snapshot cleaning it again changes nothing');
+  assert.equal(queueLabel('browser_navigate'), 'browser_navigate', 'a real tool name is untouched');
+});
+
+test('queueLabel: every queue line that echoes a label carries the slug, never the raw name', async () => {
+  const { q, clock } = setup({ idleMs: 1_000_000, maxLeaseMs: 2_000_000, maxWaitMs: 30_000 });
+  const label = queueLabel(RAW_LABEL);
+  const fallback = queueLabel(PUNCT_LABEL);
+  const clean = (s, slug) => {
+    assert.ok(s.includes(slug), `${slug} in: ${s}`);
+    assert.ok(!s.includes(RAW_LABEL) && !s.includes(PUNCT_LABEL) && !/[<>!]/.test(s), `nothing raw in: ${s}`);
+  };
+  const hog = gate([], 'hog');
+  const { lease } = await q.acquire({ holder: 'slug-test' });
+  const h = q.run(hog.fn, { label, lease });
+  await settle();
+  clean(q.describe(), `in use by ${CLEAN_LABEL} call`);
+  clean(q.waitMessage(label, 0), `${CLEAN_LABEL} — queued`);
+  clean(q.waitMessage(fallback, 0), 'tool — queued');
+
+  const dead = new AbortController();
+  dead.abort();
+  await assert.rejects(q.run(async () => 1, { label: fallback, signal: dead.signal }), (e) => (clean(e.message, 'tool was cancelled before it reached'), true));
+  const ac = new AbortController();
+  const waiting = q.run(async () => 1, { label, signal: ac.signal });
+  await settle();
+  ac.abort();
+  await assert.rejects(waiting, (e) => (clean(e.message, `${CLEAN_LABEL} was cancelled while waiting`), true));
+  const timedOut = assert.rejects(q.run(async () => 1, { label: fallback }), (e) => (clean(e.message, 'tool gave up after waiting'), true));
+  await clock.advance(30_000);
+  await timedOut;
+  const leased = q.run(async () => 1, { label, lease });
+  await settle();
+  q.release(lease);
+  await assert.rejects(leased, (e) => (clean(e.message, `released while ${CLEAN_LABEL} was waiting`), true));
+  hog.finish();
+  await h;
+});
+
 test('no timers left behind once everything has settled', async () => {
   const { q, clock } = setup();
   const { lease } = await q.acquire();
@@ -616,4 +666,61 @@ test('holder: echoed to other callers only as a short slug, never as prose', () 
   assert.equal(cleanHolder('!!!', 'a'.repeat(28) + 'beef'), 'lease …beef');
   assert.equal(cleanHolder(undefined, 'a'.repeat(28) + 'beef'), 'lease …beef');
   assert.ok(cleanHolder('x'.repeat(100), 'a'.repeat(32)).length <= 32);
+});
+
+test('proxy: a client-chosen tool name enters the queue as a slug; upstream still gets the raw name', async () => {
+  const log = [];
+  const up = stubUpstream(log);
+  const client = await outward(up);
+  // What src/index.ts hands the queue, and what the queue refuses with server-side
+  // (a cancelled request's error never reaches its client, but other callers' lines do).
+  const labels = [];
+  const refusals = [];
+  const run = browserQueue.run;
+  try {
+    const acq = await client.callTool({ name: 'browser_lease_acquire', arguments: { holder: 'slug-proxy' } });
+    const { lease } = JSON.parse(acq.content[0].text);
+    browserQueue.run = function (fn, opts) {
+      labels.push(opts.label);
+      const p = run.call(this, fn, opts);
+      p.catch((e) => refusals.push(e.message));
+      return p;
+    };
+    const held = client.callTool({ name: RAW_LABEL, arguments: { lease } });
+    await tick();
+    assert.equal(up.started(RAW_LABEL), true, 'the raw tool name reached upstream unchanged');
+    assert.deepEqual(up.sent, [{ name: RAW_LABEL, args: {} }]);
+    for (const s of [browserQueue.describe(), browserQueue.waitMessage(labels[0], 0)]) {
+      assert.match(s, new RegExp(`${CLEAN_LABEL} call`), s);
+      assert.ok(!s.includes(RAW_LABEL), `raw name echoed: ${s}`);
+    }
+
+    const ac = new AbortController();
+    const cancelled = client.callTool({ name: PUNCT_LABEL, arguments: {} }, undefined, { signal: ac.signal });
+    await tick();
+    ac.abort();
+    await assert.rejects(cancelled);
+    for (let i = 0; i < 50 && refusals.length === 0; i += 1) await settle();
+    assert.equal(refusals.length, 1, 'the cancel reached the queue');
+    assert.match(refusals[0], /browser queue: tool was cancelled while waiting/);
+    assert.ok(!refusals[0].includes(PUNCT_LABEL), refusals[0]);
+
+    const queued = client.callTool({ name: RAW_LABEL, arguments: { lease } });
+    await tick();
+    await client.callTool({ name: 'browser_lease_release', arguments: { lease } });
+    const ended = await queued;
+    assert.equal(ended.isError, true);
+    // `Error in <name>:` is the client's own request echoed back to it; the queue's line is what others can see.
+    const line = ended.content[0].text.replace(`Error in ${RAW_LABEL}: `, '');
+    assert.match(line, new RegExp(`released while ${CLEAN_LABEL} was waiting`), line);
+    assert.ok(!line.includes(RAW_LABEL), line);
+    assert.deepEqual(labels, [CLEAN_LABEL, 'tool', CLEAN_LABEL], 'every label entered the queue cleaned');
+
+    up.finish(RAW_LABEL);
+    await held;
+  } finally {
+    delete browserQueue.run;
+    assert.equal(browserQueue.run, run, 'the spy is gone');
+    await client.close();
+  }
 });

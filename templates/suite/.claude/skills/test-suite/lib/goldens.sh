@@ -116,6 +116,8 @@ settle() {
 # hard (a second name for a socket outside the root: its link count is above 1), or that is there
 # and is not a socket: each would point kill-server and new-session at a server outside the root.
 # A SOCKET that is not there yet is let through, since twin_up makes it.
+# A SOCKET longer than AF_UNIX allows (sandbox.sh's _SANDBOX_SUN_MAX bytes, 103 if it is unset) is
+# refused before tmux sees it, since tmux would only fail on it with "File name too long".
 # A server already on SOCKET is ended first. kill-server returns before that server is gone, and
 # a new-session sent while it is still going is lost with it ("server exited unexpectedly"), so
 # twin_up waits up to 10 seconds for its pid to go, and fails if it never does. It then removes
@@ -130,11 +132,14 @@ settle() {
 # The server takes this script's environment, so COMMAND sees the sandbox's HOME, its
 # PATH with the shims and its <PROJECT>_NOW clock.
 twin_up() {
-	local s=${1:-} size=${3:-130x40} d pid _
+	local s=${1:-} size=${3:-130x40} max=${_SANDBOX_SUN_MAX:-103} d pid n _
 	[[ -n ${SANDBOX_ROOT:-} ]] || { echo "twin_up: call sandbox first" >&2; return 1; }
 	d=${s%/*}
 	[[ ${d%/*} == "$SANDBOX_ROOT" && ${d##*/} == tmux-* && -n ${s##*/} && ${s##*/} != . && ${s##*/} != .. ]] ||
 		{ echo "twin_up: $s is not a socket in a tmux-* folder of $SANDBOX_ROOT" >&2; return 1; }
+	n=$(LC_ALL=C; printf %s "${#s}") # bytes, not characters; the subshell keeps LC_ALL=C from tmux
+	((n <= max)) ||
+		{ echo "twin_up: $s is $n bytes, over the $max a socket path can be (AF_UNIX sun_path is $((max + 1)) bytes with its NUL), so tmux would fail on it with \"File name too long\"; use a shorter TMPDIR or socket name" >&2; return 1; }
 	[[ ! -L $d && ! -L $s && ( ! -e $s || ( -S $s && -n $(find "$s" -prune -links 1 2>/dev/null) ) ) ]] ||
 		{ echo "twin_up: $s is a link (symbolic or hard) or not a socket, or in a folder that is a link, so it could reach a server outside $SANDBOX_ROOT" >&2; return 1; }
 	[[ $size =~ ^[0-9]+x[0-9]+$ ]] || { echo "twin_up: $size is not WIDTHxHEIGHT" >&2; return 1; }

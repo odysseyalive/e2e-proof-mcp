@@ -171,6 +171,26 @@ test('cwd refusals: missing, relative, outside a git work tree, a file', async (
   }
 });
 
+test('cwd refusal: a bare-repository directory inside the project is never the repository (safe.bareRepository=explicit)', async () => {
+  // A plain bare repo is already refused by `rev-parse --show-toplevel` (no work tree). This one is not:
+  // bare layout, core.bare=false and core.worktree pointing back at the project, so only the flag stops it.
+  const dir = repo();
+  const bare = path.join(dir, 'vendor', 'evil');
+  fs.mkdirSync(path.dirname(bare), { recursive: true });
+  git(dir, 'init', '-q', '--bare', bare);
+  git(bare, 'config', 'core.bare', 'false');
+  git(bare, 'config', 'core.worktree', '../..');
+  write(dir, 'README.md', 'hi\n');
+  const r = await call({ cwd: bare, worktree: true });
+  assert.equal(r.isError, true, text(r));
+  assert.match(text(r), /^cwd is not inside a git work tree/);
+  // A linked worktree (a .git file, not a bare directory) is still a work tree under the flag.
+  const linked = path.join(TMP, `linked-${++n}`);
+  git(dir, 'worktree', 'add', '-q', linked);
+  change(linked);
+  assert.deepEqual(payload(await call({ cwd: linked, worktree: true })).run, { playwright: [CART] });
+});
+
 test('shape refusals: both shapes, neither shape, a non-boolean worktree', async () => {
   const dir = repo();
   for (const args of [{ cwd: dir, worktree: true, base: 'HEAD', head: 'HEAD' }, { cwd: dir }, { cwd: dir, worktree: false }]) {
