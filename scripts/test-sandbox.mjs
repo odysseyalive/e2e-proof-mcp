@@ -469,16 +469,23 @@ test('F4: a shim refuses a command that is a link into the shim folder, so a lin
   const planted = setup(t);
   const links2 = path.join(planted.dir, 'links');
   fs.mkdirSync(links2);
+  // Once shim refuses and removes the stand-in, ssh is whatever comes next on PATH. A local
+  // ssh there keeps that call off /usr/bin/ssh, which would look far.example up over DNS (and
+  // read the real user's ~/.ssh/config): a slow resolver then read as a stand-in loop.
+  const next = path.join(planted.dir, 'next');
+  fs.mkdirSync(next);
+  fs.writeFileSync(path.join(next, 'ssh'), '#!/bin/sh\nexit 3\n', { mode: 0o755 });
   const p = planted.run(
     'sandbox; ln -s "$(type -P true)" "$SANDBOX_ROOT/shims/ssh"; ln -s "$SANDBOX_ROOT/shims/ssh" "$LINKS/ssh"; ' +
-      'PATH="$LINKS:$PATH"; shim ssh && echo installed || echo refused; ' +
+      'PATH="$LINKS:$NEXT:$PATH"; shim ssh && echo installed || echo refused; ' +
       'timeout -s KILL 3 ssh far.example; echo "rc=$?"; never_ran ssh && echo "never_ran vacuous"; true',
-    { LINKS: links2 },
+    { LINKS: links2, NEXT: next },
   );
   assert.equal(p.status, 0, p.stderr);
   assert.match(p.stdout, /^refused$/m, 'a command that is the stand-in once it is written is refused');
   assert.match(p.stderr, /so ssh would run itself/);
   assert.doesNotMatch(p.stdout, /^rc=137$/m, 'the stand-in ran itself until it was killed');
+  assert.match(p.stdout, /^rc=3$/m, 'with the stand-in removed, ssh is the local one next on PATH, never the network');
   assert.doesNotMatch(p.stdout, /vacuous/, 'a refused shim leaves nothing never_ran would pass');
 });
 
