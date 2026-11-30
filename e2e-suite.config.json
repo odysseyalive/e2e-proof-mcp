@@ -11,9 +11,17 @@
       "scripts/check-browser.mjs"
     ]
   },
-  "features": "",
+  "features": "e2e-features.json",
   "proof": {
-    "run": ["node", "--test", "scripts/test-*.mjs"],
-    "suiteFiles": [":(glob)scripts/test-*.mjs", "scripts/fixtures", "scripts/smoke.mjs"]
+    "run": [
+      "node",
+      "--test",
+      "scripts/test-*.mjs"
+    ],
+    "suiteFiles": [
+      ":(glob)scripts/test-*.mjs",
+      "scripts/fixtures",
+      "scripts/smoke.mjs"
+    ]
   }
 }

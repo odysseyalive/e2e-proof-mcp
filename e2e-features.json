@@ -1,0 +1,629 @@
+{
+  "version": 1,
+  "areas": [
+    {
+      "id": "browser",
+      "title": "Browser tools",
+      "sources": [
+        "src/browser.ts",
+        "src/lifetime.ts",
+        "src/queue.ts",
+        "src/upstream.ts",
+        "src/stealth.ts",
+        "src/file-roots.ts",
+        "src/loopback-wait.ts",
+        "src/tools/lease.ts",
+        "src/tools/browsers.ts"
+      ],
+      "features": [
+        {
+          "id": "browser.lifecycle",
+          "title": "Browser launch and close",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-browser-lifecycle.mjs"
+            }
+          ]
+        },
+        {
+          "id": "browser.ownership",
+          "title": "Browser ownership, idle close, shutdown and reaper",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-browser-ownership.mjs"
+            }
+          ]
+        },
+        {
+          "id": "browser.profiles",
+          "title": "Profile pool and stale-profile cleanup",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-browser-profile-pool.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-profile-cleanup.mjs"
+            }
+          ]
+        },
+        {
+          "id": "browser.queue-lease",
+          "title": "Shared browser queue and leases",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-browser-queue.mjs"
+            }
+          ]
+        },
+        {
+          "id": "browser.file-roots",
+          "title": "File access by root and loopback wait",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-file-roots.mjs"
+            }
+          ]
+        },
+        {
+          "id": "browser.upstream",
+          "title": "Upstream Chromium and sandbox fallback",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-upstream-browser.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-sandbox-fallback.mjs"
+            }
+          ]
+        },
+        {
+          "id": "browser.isolation",
+          "title": "Each server start gets its own cache and profile root",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-server-isolation.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "web-fetch",
+      "title": "web_fetch",
+      "sources": [
+        "src/tools/web-fetch.ts",
+        "src/extract.ts",
+        "src/render-lane.ts",
+        "src/cache.ts"
+      ],
+      "features": [
+        {
+          "id": "web-fetch.extract",
+          "title": "Render and extract readable text with citations",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-web-fetch.mjs"
+            }
+          ]
+        },
+        {
+          "id": "web-fetch.pdf",
+          "title": "PDF fetch",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-web-fetch-pdf.mjs"
+            }
+          ]
+        },
+        {
+          "id": "web-fetch.wall",
+          "title": "Bot-wall detection and human hand-off",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-web-fetch-wall.mjs"
+            }
+          ]
+        },
+        {
+          "id": "web-fetch.render-lane",
+          "title": "Machine-wide render lane",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-render-lane.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "security",
+      "title": "Trust boundary",
+      "sources": [
+        "src/exfil.ts",
+        "src/egress.ts",
+        "src/consent.ts",
+        "src/secrets.ts"
+      ],
+      "features": [
+        {
+          "id": "security.exfil",
+          "title": "Exfil guard",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-exfil.mjs"
+            }
+          ]
+        },
+        {
+          "id": "security.consent",
+          "title": "Consent",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-consent.mjs"
+            }
+          ]
+        },
+        {
+          "id": "security.egress",
+          "title": "Egress and redirect guard",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-browser-egress.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-egress-redirect.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "session",
+      "title": "Sessions",
+      "sources": [
+        "src/tools/session.ts",
+        "src/login-done.ts"
+      ],
+      "features": [
+        {
+          "id": "session.tools",
+          "title": "session_* tools",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-session.mjs"
+            }
+          ]
+        },
+        {
+          "id": "session.login-done",
+          "title": "Login-done detection",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-login-done.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "term",
+      "title": "Terminal",
+      "sources": [
+        "src/tools/term.ts"
+      ],
+      "features": [
+        {
+          "id": "term.drive",
+          "title": "term_* tools drive a sandboxed tmux pane",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-term.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "movie",
+      "title": "Movies",
+      "sources": [
+        "src/movie.ts",
+        "src/tools/movie.ts",
+        ":(glob)templates/movie-page/**"
+      ],
+      "features": [
+        {
+          "id": "movie.record",
+          "title": "movie_* tools record captioned clips",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-movie.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "suite",
+      "title": "Suite tools",
+      "sources": [
+        "src/tools/suite.ts",
+        "src/scaffold.ts",
+        "src/tools/scaffold.ts",
+        "src/change-paths.ts"
+      ],
+      "features": [
+        {
+          "id": "suite.audit",
+          "title": "suite_audit",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-suite-audit.mjs"
+            }
+          ]
+        },
+        {
+          "id": "suite.scaffold",
+          "title": "suite_scaffold",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-suite-scaffold.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-scaffold.mjs"
+            }
+          ]
+        },
+        {
+          "id": "suite.select",
+          "title": "suite_select",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-suite-select.mjs"
+            }
+          ]
+        },
+        {
+          "id": "suite.stale-literal",
+          "title": "Stale-literal hint and test-set rule",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-stale-literal.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "proof",
+      "title": "Proof",
+      "sources": [
+        "src/proof.ts",
+        "src/proof-rule.ts",
+        "src/proof-cli.ts",
+        "src/proof-bin.ts"
+      ],
+      "features": [
+        {
+          "id": "proof.run",
+          "title": "proof_run and the proof record",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-proof.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "slot",
+      "title": "E2E slot",
+      "sources": [
+        "src/e2e-slot.ts",
+        "src/slot-cli.ts",
+        "src/slot-bin.ts"
+      ],
+      "features": [
+        {
+          "id": "slot.claim",
+          "title": "Machine-wide e2e slot and its CLI",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-e2e-slot.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "template",
+      "title": "Shipped suite template",
+      "sources": [
+        ":(glob)templates/suite/**",
+        ":(glob)templates/suite-neutral/**",
+        ":(glob)templates/e2e/**"
+      ],
+      "features": [
+        {
+          "id": "template.gate",
+          "title": "Anti-loosening gate, coverage and hooks",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-gate.mjs"
+            }
+          ]
+        },
+        {
+          "id": "template.inventory",
+          "title": "Inventory helper",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-inventory.mjs"
+            }
+          ]
+        },
+        {
+          "id": "template.sandbox",
+          "title": "Sandbox guard",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-sandbox.mjs"
+            }
+          ]
+        },
+        {
+          "id": "template.shell-lib",
+          "title": "Shell library",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-shell-lib.mjs"
+            }
+          ]
+        },
+        {
+          "id": "template.goldens",
+          "title": "CLI goldens",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-goldens.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "install",
+      "title": "Installers",
+      "sources": [
+        "install.sh",
+        "install.ps1",
+        ":(glob)scripts/merge-*.mjs",
+        "scripts/config-io.mjs",
+        "scripts/provision-libs.mjs",
+        "scripts/check-browser.mjs",
+        "scripts/install-skills.mjs"
+      ],
+      "features": [
+        {
+          "id": "install.bootstrap",
+          "title": "One-line installers",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-install-bootstrap.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-installers.mjs"
+            }
+          ]
+        },
+        {
+          "id": "install.glibc",
+          "title": "glibc provisioning",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-install-glibc.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-legacy-glibc.mjs"
+            }
+          ]
+        },
+        {
+          "id": "install.merge",
+          "title": "Client config merges",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-merge-claude.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-merge-codex.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-merge-crush.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-config-io.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "migrate",
+      "title": "Migration",
+      "sources": [
+        "src/tools/playwright-mcp-migrate.ts",
+        "src/migrate-restamp-proof.ts",
+        "src/env.ts",
+        ":(glob)skills/**"
+      ],
+      "features": [
+        {
+          "id": "migrate.tool",
+          "title": "playwright_mcp_migrate",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-playwright-mcp-migrate.mjs"
+            }
+          ]
+        },
+        {
+          "id": "migrate.restamp",
+          "title": "Restamp after migrate",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-migrate-restamp-proof.mjs"
+            }
+          ]
+        },
+        {
+          "id": "migrate.fallback",
+          "title": "Old-name fallbacks",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-rename-fallback.mjs"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "core",
+      "title": "Server core",
+      "sources": [
+        "src/index.ts",
+        "src/tools.ts",
+        "src/state-path.ts",
+        "src/proctable.ts",
+        "src/run-env.ts"
+      ],
+      "features": [
+        {
+          "id": "core.client-parity",
+          "title": "Client parity",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-client-parity.mjs"
+            }
+          ]
+        },
+        {
+          "id": "core.instructions-cap",
+          "title": "Instructions stay under 4096 chars",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-instructions-cap.mjs"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "unmapped": {
+    "tests": [
+      "templates/e2e/tests/auth.setup.ts",
+      "templates/e2e/tests/e2e-slot.mjs",
+      "templates/e2e/tests/example.spec.ts",
+      "templates/suite/tests/auth.setup.ts",
+      "templates/suite/tests/e2e-slot.mjs",
+      "templates/suite/tests/example.spec.ts",
+      "templates/suite/tests/fixture.ts",
+      "templates/suite/tests/global-setup.ts",
+      "templates/suite/tests/global-teardown.ts",
+      "templates/suite/tests/helpers/error-capture.ts",
+      "templates/suite/tests/helpers/page-integrity.ts",
+      "templates/suite/tests/helpers/session-state.ts",
+      "templates/suite/tests/helpers/suite-config.ts"
+    ],
+    "sources": [
+      ":(glob)docs/**",
+      "scripts/check-docs.mjs",
+      "scripts/smoke.mjs",
+      "scripts/scaffold-e2e.mjs",
+      "scripts/merge-deny.mjs"
+    ]
+  }
+}
