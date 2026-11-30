@@ -47,7 +47,7 @@ import { startDoneButton, type DoneButton } from '../login-done.js';
 import { classifyHealth, extractReadable, isBotManagerCookie, jarWorthKeeping } from '../extract.js';
 import { bindSession } from '../upstream.js';
 import { openSessionContext, writeBackSessionJar, type SessionContext } from '../browser.js';
-import { browserQueue, leaseArg, LEASE_PROPERTY, type RunOptions } from '../queue.js';
+import { browserQueue, leaseArg, LEASE_PROPERTY, queueLabel, type RunOptions } from '../queue.js';
 import { idleMs, killTree, trackBrowser, type BrowserHandle } from '../lifetime.js';
 import {
   STEALTH_LAUNCH,
@@ -1856,7 +1856,10 @@ export function startHeartbeat(
  * Lives beside startHeartbeat because every queued call site needs both: the
  * browser_* proxy in src/index.ts, the rebinds below, and the lease tools.
  */
-export function queueTurn(ctx: ToolContext | undefined, label: string, lease?: string): RunOptions {
+export function queueTurn(ctx: ToolContext | undefined, raw: string, lease?: string): RunOptions {
+  // Cleaned here, once for every caller: the queue echoes the label to OTHER callers
+  // (browser_status, wait messages), and a rebind's label carries the session name.
+  const label = queueLabel(raw);
   return {
     label,
     lease,

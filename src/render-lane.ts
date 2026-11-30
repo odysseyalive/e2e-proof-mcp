@@ -51,7 +51,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
-  clamp,
   cpuCount,
   newTicketId,
   ownStart,
@@ -63,6 +62,7 @@ import {
   writeAtomic,
 } from './e2e-slot.js';
 import { env } from './env.js';
+import { queueLabel } from './queue.js';
 
 const DEFAULT_MAX_WAIT_MS = 10 * 60_000;
 const DEFAULT_POLL_MS = 100;
@@ -428,7 +428,7 @@ export async function takeRender(tool: string, opts: RenderOptions = {}): Promis
     // A page check is never failed by this lane: a state directory that cannot
     // be written (read-only home, full disk) means no slot, not no page.
     const reason = err instanceof Error ? err.message : String(err);
-    logTurn(sessionKey(), clamp(tool), 0, [], true); // usually unwritable too; tried, never thrown
+    logTurn(sessionKey(), tool, 0, [], true); // usually unwritable too; tried, never thrown
     return { waitedMs: 0, behind: [], unslotted: true, unavailable: reason, release: () => {} };
   }
 }
@@ -460,7 +460,8 @@ async function queueForRender(tool: string, opts: RenderOptions): Promise<Render
     session: key,
     pid: process.pid,
     start: await myStart(),
-    tool: clamp(tool),
+    // The client's tool name, which browser_status shows other sessions: the queue's slug (queueLabel).
+    tool: queueLabel(tool),
     since: '',
   };
   let claimed: number | undefined;
@@ -474,7 +475,7 @@ async function queueForRender(tool: string, opts: RenderOptions): Promise<Render
   const granted = (unslotted: boolean, behind: Set<string>): RenderTurn => {
     if (!unslotted) holdUntilExit(release);
     const waitedMs = Date.now() - started;
-    logTurn(key, holder.tool, waitedMs, behind, unslotted);
+    logTurn(key, tool, waitedMs, behind, unslotted); // the raw name: logTool's stricter rule decides what is written
     return { waitedMs, behind: [...behind].map(short), unslotted, release };
   };
   const claimAny = (slots: number[]): boolean => {
@@ -601,6 +602,12 @@ export function renderLogSummary(): RenderLogSummary {
   };
 }
 
+/**
+ * A claim's or a ticket's tool as status shows it. Those files are written by other servers
+ * (any version) in a shared directory, so the name is cleaned again on read, not trusted.
+ */
+const shownTool = (tool: unknown) => queueLabel(typeof tool === 'string' ? tool : '');
+
 /** The render lane as it stands. Read-only: dead entries are left out, not removed. */
 export async function renderStatus(now = Date.now()): Promise<RenderStatus> {
   const holders: RenderStatus['holders'] = [];
@@ -609,7 +616,7 @@ export async function renderStatus(now = Date.now()): Promise<RenderStatus> {
     holders.push({
       session: c.holder.session,
       pid: c.holder.pid,
-      tool: c.holder.tool,
+      tool: shownTool(c.holder.tool),
       since: c.holder.since,
       heldSec: Math.round((now - Date.parse(c.holder.since)) / 1000),
     });
@@ -620,7 +627,8 @@ export async function renderStatus(now = Date.now()): Promise<RenderStatus> {
     const row = bySession.get(w.session) ?? { session: w.session, count: 0, oldestWaitSec: 0, tools: [] };
     row.count += 1;
     row.oldestWaitSec = Math.max(row.oldestWaitSec, Math.round((now - Date.parse(w.enqueuedAt)) / 1000));
-    if (row.tools.length < 3 && !row.tools.includes(w.tool)) row.tools.push(w.tool);
+    const tool = shownTool(w.tool);
+    if (row.tools.length < 3 && !row.tools.includes(tool)) row.tools.push(tool);
     bySession.set(w.session, row);
   }
   return {

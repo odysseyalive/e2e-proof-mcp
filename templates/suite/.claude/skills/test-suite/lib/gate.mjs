@@ -60,6 +60,35 @@ export const DEFAULT_SUITE = /(^|\/)(tests?|e2e|specs?|__tests__)\/|\.(test|spec
 const INVENTORY_NAME = 'e2e-features.json';
 const FIXED_TEST_SET = [/^e2e-suite\.config\.json$/, /^e2e-features\.json$/, /^playwright\.config\.[^/]+$/, /^\.claude\/skills\/test-suite\//, /^\.agents\/skills\/test-suite\//];
 
+/** A path inside a node_modules folder: never a project file, so a work-tree listing leaves it out. */
+export const vendored = (p) => p.split('/').includes('node_modules');
+
+const NOFOLLOW = fs.constants.O_NOFOLLOW;
+
+/**
+ * A file's text when it is a regular file under 1 MB, null when it is anything else (a symlink, a
+ * FIFO, a device, a folder, too big); throws when it is not there. Where O_NOFOLLOW exists the
+ * check is on the open fd (O_NONBLOCK, so a FIFO does not block the open), with no window between
+ * check and read; elsewhere (Windows) it is lstat, then read.
+ */
+export function regularText(p) {
+  const ok = (st) => st.isFile() && st.size < 1 << 20;
+  if (NOFOLLOW === undefined) return ok(fs.lstatSync(p)) ? fs.readFileSync(p, 'utf8') : null;
+  let fd;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'EMLINK') return null; // a symlink (EMLINK on FreeBSD)
+    throw err;
+  }
+  try {
+    return ok(fs.fstatSync(fd)) ? fs.readFileSync(fd, 'utf8') : null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+
 /** proof.suiteFiles as prefixes, or undefined when the key is absent or not a list. */
 export function suiteFilesOf(cfg) {
   const v = cfg?.proof?.suiteFiles;
@@ -375,11 +404,13 @@ function areaCoverage(base, cfg, inv, args, opts) {
     process.chdir(git(['rev-parse', '--show-toplevel']).trim());
     // Untracked files one by one: git status names a new folder as `dir/`, and a test inside it must count.
     const others = (s) => git(['ls-files', '-z', '--others', '--exclude-standard', '--', ...s]).split('\0').filter(Boolean);
-    matching = (s) => [...new Set([...statusPaths(s).filter((p) => !p.endsWith('/')), ...others(s)])];
+    // Nothing under node_modules (vendored): an un-ignored one would put every file in the set.
+    matching = (s) => [...new Set([...statusPaths(s).filter((p) => !p.endsWith('/')), ...others(s)])].filter((p) => !vendored(p));
     changed = new Set(matching([]));
+    // Never through a symlink, as inventory.mjs reads it: null (a link, a FIFO, too big) is BASE's list alone.
     let text = null;
     try {
-      text = fs.readFileSync(INVENTORY_NAME, 'utf8');
+      text = regularText(INVENTORY_NAME);
     } catch {
       /* gone from the work tree: BASE's list alone */
     }
