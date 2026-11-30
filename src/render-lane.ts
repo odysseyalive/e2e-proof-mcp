@@ -58,6 +58,9 @@ import {
   slotDir,
   suiteHeldFast,
   suiteSweep,
+  secsSince,
+  shownIso,
+  shownSession,
   ticketAlive,
   writeAtomic,
 } from './e2e-slot.js';
@@ -177,7 +180,10 @@ function readWaiters(): RenderWaiter[] {
   const out: RenderWaiter[] = [];
   for (const n of waiterNames().sort()) {
     try {
-      out.push(JSON.parse(fs.readFileSync(path.join(ticketsDir(), n), 'utf8')) as RenderWaiter);
+      const w = JSON.parse(fs.readFileSync(path.join(ticketsDir(), n), 'utf8')) as RenderWaiter;
+      // As e2e-slot's readTicket: the id inside must be the file's own, since sweep() removes the
+      // ticket by it, and an id another process wrote ("../../x") would name a file outside tickets/.
+      if (w && w.id === n.slice(0, -'.json'.length) && Number.isInteger(w.pid)) out.push(w);
     } catch {
       /* left the queue between the reads */
     }
@@ -318,15 +324,18 @@ export interface RenderTurn {
   release(): void;
 }
 
-const short = (key: string) => (key.startsWith('pid-') ? `server ${key.slice(4)}` : `session ${key.slice(0, 8)}`);
+/**
+ * A session key as a waiter, a note, the heartbeat, the status text and the log show it. A key
+ * can come from another server's claim (behind, status), so it is shownSession()'d first: any
+ * type, any text. Only a real `pid-<n>` key shows as a server; anything else is eight characters.
+ */
+const short = (key: unknown) => {
+  const k = shownSession(key);
+  return /^pid-\d{1,10}$/.test(k) ? `server ${k.slice(4)}` : `session ${k.slice(0, 8)}`;
+};
 
 // ── turn log ────────────────────────────────────────────────────────────────
 
-/**
- * A session key as the log holds it: short()'s form, from a file-safe spelling.
- * Only a real `pid-<n>` key keeps more than eight characters.
- */
-const logSession = (key: string) => (/^pid-\d{1,10}$/.test(key) ? short(key) : `session ${fileKey(key).slice(0, 8)}`);
 /**
  * A proxied browser_* tool name is the client's choice, unchecked, so only a short
  * name-shaped one is written; anything else (prose, a URL passed by mistake) is 'unknown'.
@@ -355,10 +364,10 @@ function logTurn(key: string, tool: string, waitedMs: number, behind: Iterable<s
   try {
     const rec: RenderLogRecord = {
       ts: new Date().toISOString(),
-      session: logSession(key),
+      session: short(key),
       tool: logTool(tool),
       waitedMs: Math.max(0, Math.round(waitedMs)),
-      behind: [...behind].slice(0, LOG_BEHIND_MAX).map(logSession),
+      behind: [...behind].slice(0, LOG_BEHIND_MAX).map(short),
       unslotted,
     };
     const line = `${JSON.stringify(rec)}\n`;
@@ -520,7 +529,8 @@ async function queueForRender(tool: string, opts: RenderOptions): Promise<Render
       await sweep();
       if (!fs.existsSync(ticketFile)) writeAtomic(ticketFile, JSON.stringify(waiter));
       const claims = readClaims();
-      for (const c of claims) if (c.holder && c.holder.session !== key) behind.add(c.holder.session);
+      // Another server's claim: its session is cleaned before it is kept, as status cleans it.
+      for (const c of claims) if (c.holder && c.holder.session !== key) behind.add(shownSession(c.holder.session));
       const free = freeSlots(claims, renderLimit());
       const order = roundRobin(readWaiters(), lastServed);
       const idx = order.findIndex((w) => w.id === holder.id);
@@ -608,26 +618,13 @@ export function renderLogSummary(): RenderLogSummary {
  * (any version) in a shared directory, so the name is cleaned again on read, not trusted.
  */
 const shownTool = (tool: unknown) => queueLabel(typeof tool === 'string' ? tool : '');
-/** A claim's or a ticket's session, on the same rule: its file-safe spelling, or 'unknown'. */
-const shownSession = (session: unknown) => (typeof session === 'string' && fileKey(session)) || 'unknown';
-/**
- * A claim's since: only an ISO date as toISOString() writes it, given back in that form,
- * else null. Date.parse alone is lenient (it reads "2026-01-01 <any text>"), so the shape is checked first.
- */
-const shownSince = (since: unknown): string | null => {
-  if (typeof since !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(since)) return null;
-  const t = Date.parse(since);
-  return Number.isFinite(t) ? new Date(t).toISOString() : null;
-};
-/** Whole seconds from an ISO time to now, never negative; null when there is no time. */
-const secsSince = (iso: string | null, now: number) => (iso === null ? null : Math.max(0, Math.round((now - Date.parse(iso)) / 1000)));
 
 /** The render lane as it stands. Read-only: dead entries are left out, not removed. */
 export async function renderStatus(now = Date.now()): Promise<RenderStatus> {
   const holders: RenderStatus['holders'] = [];
   for (const c of readClaims()) {
     if (!c.holder || !(await ticketAlive(c.holder))) continue;
-    const since = shownSince(c.holder.since);
+    const since = shownIso(c.holder.since);
     holders.push({
       session: shownSession(c.holder.session),
       pid: Number(c.holder.pid),
@@ -642,7 +639,7 @@ export async function renderStatus(now = Date.now()): Promise<RenderStatus> {
     const session = shownSession(w.session);
     const row = bySession.get(session) ?? { session, count: 0, oldestWaitSec: 0, tools: [] };
     row.count += 1;
-    row.oldestWaitSec = Math.max(row.oldestWaitSec, secsSince(shownSince(w.enqueuedAt), now) ?? 0);
+    row.oldestWaitSec = Math.max(row.oldestWaitSec, secsSince(shownIso(w.enqueuedAt), now) ?? 0);
     const tool = shownTool(w.tool);
     if (row.tools.length < 3 && !row.tools.includes(tool)) row.tools.push(tool);
     bySession.set(session, row);
