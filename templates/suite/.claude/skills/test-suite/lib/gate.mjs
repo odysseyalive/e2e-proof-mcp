@@ -54,8 +54,9 @@
  * path (the path itself and everything under it) or a git glob pathspec, `:(glob)<pattern>`
  * (`*` and `?` within a folder, `**` across folders, as git reads it; for example
  * `:(glob)scripts/test-*.mjs`). Any other pathspec magic (`:(exclude)`, `:!`, `:(icase)`, ...),
- * and a glob with `[`, `\`, `.`/`..` or an empty segment, matches nothing and is flagged (see
- * suiteEntry). Keep DEFAULT_SUITE and this rule equal to e2e-proof-mcp's own src/change-paths.ts
+ * a glob with `[`, `\`, `.`/`..` or an empty segment, and a plain entry holding `*`, `?` or `[`
+ * (git would read it as a glob; write it as `:(glob)<pattern>`) matches nothing and is flagged
+ * (see suiteEntry). Keep DEFAULT_SUITE and this rule equal to e2e-proof-mcp's own src/change-paths.ts
  * (a parity test checks them).
  */
 import { spawnSync } from 'node:child_process';
@@ -103,7 +104,8 @@ const GLOB = ':(glob)';
  * One proof.suiteFiles entry, normalized: a plain path (slashes forward, `.`/`..` folded, no
  * trailing slash) or `:(glob)<pattern>` kept as written. null when this gate cannot read it the
  * way git does: any other pathspec magic (`:(exclude)`, `:!`, `:^`, `:/`, `:(icase)`, a
- * combination), a plain path that folds to one starting with `:`, or a glob pattern that is
+ * combination), a plain path that folds to one starting with `:` or holds `*`, `?` or `[` (git
+ * reads those as a glob, this gate as a literal path that matches nothing), or a glob pattern that is
  * empty, absolute, holds `\`, `[` or a control character, or has an empty, `.` or `..` segment.
  */
 export function suiteEntry(raw) {
@@ -113,7 +115,7 @@ export function suiteEntry(raw) {
     return ok ? raw : null;
   }
   const p = path.posix.normalize(raw.replace(/\\/g, '/')).replace(/\/+$/, '');
-  return p.startsWith(':') ? null : p;
+  return p.startsWith(':') || /[*?[]/.test(p) ? null : p;
 }
 
 /** proof.suiteFiles normalized (an entry suiteEntry cannot read is left out), or undefined when the key is absent or not a list. */

@@ -9,8 +9,9 @@
  * and .agents/skills/test-suite/**. Product source: every other tracked path. A suiteFiles
  * entry is a plain path (the path itself and everything under it) or a git glob pathspec,
  * `:(glob)<pattern>` (`*` and `?` within a folder, `**` across folders, as git reads it); any
- * other pathspec magic, or a glob with `[`, a backslash, `.`/`..` or an empty segment, matches
- * nothing (normalizeSuiteEntry). The scaffolded gate
+ * other pathspec magic, a glob with `[`, a backslash, `.`/`..` or an empty segment, or a plain
+ * entry holding `*`, `?` or `[` (write it as `:(glob)<pattern>`), matches nothing
+ * (normalizeSuiteEntry). The scaffolded gate
  * (templates/suite/.claude/skills/test-suite/lib/gate.mjs) carries the same rule for runs with
  * no package installed; scripts/test-stale-literal.mjs checks the two agree.
  */
@@ -36,7 +37,8 @@ const GLOB = ':(glob)';
  * One proof.suiteFiles entry, normalized: a plain path (slashes forward, `.`/`..` folded, no
  * trailing slash) or `:(glob)<pattern>` kept as written. null when it cannot be read the way git
  * reads it: any other pathspec magic (`:(exclude)`, `:!`, `:^`, `:/`, `:(icase)`, a combination),
- * a plain path that folds to one starting with `:`, or a glob pattern that is empty, absolute,
+ * a plain path that folds to one starting with `:` or holds `*`, `?` or `[` (git reads those as a
+ * glob, this rule as a literal path), or a glob pattern that is empty, absolute,
  * holds a backslash, `[` or a control character, or has an empty, `.` or `..` segment.
  * The same rule as gate.mjs suiteEntry.
  */
@@ -47,7 +49,7 @@ export function normalizeSuiteEntry(raw: string): string | null {
     return ok ? raw : null;
   }
   const p = path.posix.normalize(raw.replace(/\\/g, '/')).replace(/\/+$/, '');
-  return p.startsWith(':') ? null : p;
+  return p.startsWith(':') || /[*?[]/.test(p) ? null : p;
 }
 
 /** proof.suiteFiles normalized (an entry normalizeSuiteEntry cannot read is left out), or undefined when it is absent or not a list. */

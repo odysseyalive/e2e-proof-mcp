@@ -244,7 +244,7 @@ export function loadConfig(project: string): ProofConfig {
       throw new ProofError(`${CONFIG_NAME}: proof.suiteFiles must be a list of project-relative paths.`);
     const entries = (proof.suiteFiles as string[]).map(normalizeSuiteEntry);
     if (entries.some((p) => p === null))
-      throw new ProofError(`${CONFIG_NAME}: proof.suiteFiles takes paths and ":(glob)<pattern>" entries only (no other pathspec magic; no [, backslash, . or .. in a glob).`);
+      throw new ProofError(`${CONFIG_NAME}: proof.suiteFiles takes paths and ":(glob)<pattern>" entries only (no other pathspec magic; no [, backslash, . or .. in a glob; no *, ? or [ in a plain path: write it as ":(glob)<pattern>").`);
     suiteFiles = entries as string[];
     if (suiteFiles.some((p) => p === '..' || p.startsWith('../')))
       throw new ProofError(`${CONFIG_NAME}: proof.suiteFiles may not leave the project.`);
