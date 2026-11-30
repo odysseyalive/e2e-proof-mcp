@@ -32,7 +32,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { DEFAULT_SUITE, git, treeOf, changedPaths, statusPaths } from './gate.mjs';
+import { DEFAULT_SUITE, git, treeOf, changedPaths, statusPaths, regularText, vendored } from './gate.mjs';
 
 export const INVENTORY_NAME = 'e2e-features.json';
 const STATUSES = ['working', 'broken', 'planned'];
@@ -62,31 +62,6 @@ function testRef(t, where) {
   if (typeof t.runner !== 'string' || !t.runner) throw new InventoryError(`${where}.runner must be a string`);
   if (t.grep !== undefined && typeof t.grep !== 'string') throw new InventoryError(`${where}.grep must be a string`);
   return { runner: t.runner, file: relFile(t.file, `${where}.file`), ...(t.grep ? { grep: t.grep } : {}) };
-}
-
-const NOFOLLOW = fs.constants.O_NOFOLLOW;
-
-/**
- * A file's text when it is a regular file under 1 MB, null when it is anything else (a symlink, a
- * FIFO, a device, a folder, too big); throws when it is not there. Where O_NOFOLLOW exists the
- * check is on the open fd (O_NONBLOCK, so a FIFO does not block the open), with no window between
- * check and read; elsewhere (Windows) it is lstat, then read.
- */
-function regularText(p) {
-  const ok = (st) => st.isFile() && st.size < 1 << 20;
-  if (NOFOLLOW === undefined) return ok(fs.lstatSync(p)) ? fs.readFileSync(p, 'utf8') : null;
-  let fd;
-  try {
-    fd = fs.openSync(p, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
-  } catch (err) {
-    if (err?.code === 'ELOOP' || err?.code === 'EMLINK') return null; // a symlink (EMLINK on FreeBSD)
-    throw err;
-  }
-  try {
-    return ok(fs.fstatSync(fd)) ? fs.readFileSync(fd, 'utf8') : null;
-  } finally {
-    fs.closeSync(fd);
-  }
 }
 
 /**
@@ -155,7 +130,7 @@ const SCRIPT = /\.([cm]?[jt]sx?|py|sh|bash|rb|go)$/;
 /** Tracked and untracked-but-not-ignored files, sorted. */
 function projectFiles() {
   const out = git(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).split('\0').filter(Boolean);
-  return [...new Set(out)].filter((p) => !p.split('/').includes('node_modules')).sort();
+  return [...new Set(out)].filter((p) => !vendored(p)).sort();
 }
 
 /** A file's text when it is a regular file (never through a symlink) under 1 MB, else ''. */
@@ -269,10 +244,13 @@ function propose(opts) {
 
 const DIFF_FLAGS = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames'];
 
-/** Working-tree changes as exact file paths: tracked from statusPaths, untracked from ls-files. */
+/**
+ * Working-tree changes as exact file paths: tracked from statusPaths, untracked from ls-files.
+ * Nothing under a node_modules folder, as projectFiles: an un-ignored one would list every file.
+ */
 function worktreeChanged(pathspecs = []) {
-  const out = new Set(statusPaths(pathspecs).filter((p) => !p.endsWith('/')));
-  for (const p of git(['ls-files', '-z', '--others', '--exclude-standard', '--', ...pathspecs]).split('\0')) if (p) out.add(p);
+  const out = new Set(statusPaths(pathspecs).filter((p) => !p.endsWith('/') && !vendored(p)));
+  for (const p of git(['ls-files', '-z', '--others', '--exclude-standard', '--', ...pathspecs]).split('\0')) if (p && !vendored(p)) out.add(p);
   return out;
 }
 

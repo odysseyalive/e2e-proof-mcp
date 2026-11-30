@@ -225,6 +225,23 @@ test('select --worktree: new files in a new folder are matched exactly, from any
   assert.match(r2.stdout, /^unmapped \(0\)/m);
 });
 
+test('select --worktree: files under an un-ignored node_modules are skipped, not listed one by one', () => {
+  const dir = shop();
+  write(dir, 'node_modules/left-pad/index.js', 'module.exports = 1;\n');
+  write(dir, 'node_modules/left-pad/package.json', '{}\n');
+  write(dir, 'src/checkout/node_modules/dep/index.js', 'module.exports = 1;\n');
+  const r = inventory(dir, 'select', '--worktree', '--json');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const out = json(r);
+  assert.deepEqual(out.changed, []);
+  assert.deepEqual(out.run, [], 'a vendored file inside an area\'s sources selects nothing');
+  assert.deepEqual(out.unmapped, []);
+  write(dir, 'src/checkout/pay.js', 'export const pay = 4;\n');
+  const s = json(inventory(dir, 'select', '--worktree', '--json'));
+  assert.deepEqual(s.changed, ['src/checkout/pay.js'], 'a real change beside them is still seen');
+  assert.deepEqual(files(s.run), ['tests/checkout.spec.ts']);
+});
+
 test('select: runs as a project copy beside gate.mjs, as a scaffolded project has it', () => {
   const dir = shop();
   for (const f of ['gate.mjs', 'inventory.mjs']) write(dir, `.claude/skills/test-suite/lib/${f}`, fs.readFileSync(path.join(LIB, f)));

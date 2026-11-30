@@ -28,7 +28,7 @@ fs.writeFileSync(
   'DEMO_USER=demo\nDEMO_PASS=secret\nDEMO_BADPASS=wrong\n',
 );
 
-const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED } =
+const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
   await import('../dist/tools/session.js');
 const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
   await import('../dist/secrets.js');
@@ -2135,4 +2135,16 @@ test('reaper: an orphaned dedicated-profile Chrome record is dropped, and its pr
   assert.ok(fs.existsSync(outside), 'a dir outside the root is never touched');
   const left = JSON.parse(fs.readFileSync(reg, 'utf8'));
   assert.ok(!left.some((r) => r.profile === prof), 'the orphan record is gone');
+});
+
+// queueTurn is the one way every queued call site (the browser_* proxy, both rebinds,
+// the lease tools) hands a label to the browser queue, which echoes it to OTHER callers
+// in browser_status and wait messages. A rebind's label carries the session name.
+test('queueTurn: every label, a rebind\'s session name included, enters the queue as the slug', () => {
+  assert.equal(queueTurn(undefined, 'rebind to "work"').label, 'rebind-to-work');
+  assert.equal(queueTurn(undefined, 'rebind to "a b</x>\u0007\n"').label, 'rebind-to-a-b-x', 'punctuation, markup and controls in a session name');
+  assert.equal(queueTurn(undefined, 'session_attach rebind').label, 'session_attach-rebind');
+  assert.equal(queueTurn(undefined, '"<>"').label, 'tool', 'nothing left after cleaning is the fallback, never empty');
+  assert.equal(queueTurn(undefined, 'browser_navigate').label, 'browser_navigate', 'a real tool name is untouched');
+  assert.equal(queueTurn(undefined, 'browser_lease_acquire', 'tok').lease, 'tok');
 });
