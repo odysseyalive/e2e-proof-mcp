@@ -344,8 +344,8 @@ test('turn log: the size cap rotates the file and keeps it bounded', async (t) =
 });
 
 test('turn log: servers appending at once never tear a line, and a rotation race is harmless', async () => {
-  // No cap in play: every turn of eight servers x 8 concurrent calls (more than 10 in one
-  // process trips Node's exit-listener warning, one per held turn) is on record, each line whole.
+  // No cap in play: every turn of eight servers x 8 concurrent calls is on record, each
+  // line whole. (Many turns held in one process: the exit-listener test at the end.)
   const a = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '200' });
   const runsA = await Promise.all(['p', 'q', 'r', 's', 't', 'u', 'v', 'w'].map((n) => server(n, 0, a, { n: 8 }).done));
   assert.deepEqual(runsA.map((r) => r.code), Array(8).fill(0), runsA.map((r) => r.stderr).join(''));
@@ -412,4 +412,46 @@ test('turn log: --slot-status and the status JSON carry a summary in seconds', a
   assert.ok(render.log.waitSec.max >= 1.2, `max wait ${render.log.waitSec.max}s`);
   assert.equal(render.log.file, path.join(l.dir, 'render', 'log', 'turns.jsonl'));
   assert.doesNotMatch(JSON.stringify({ ...render.log, file: '' }), /session-|browser_/, 'the summary is numbers, no ids or tools');
+});
+
+// One child holds many render turns and exits without releasing any. Before
+// 2026-11-29 every held turn added its own process 'exit' listener, which tripped
+// Node's MaxListenersExceededWarning past ten turns in flight.
+const EXIT_HOLD = path.join(work, 'exit-hold.mjs');
+fs.writeFileSync(
+  EXIT_HOLD,
+  `import fs from 'node:fs';
+import path from 'node:path';
+const { takeRender } = await import(${JSON.stringify(new URL(`file://${LANE}`).href)});
+const n = Number(process.argv[2]);
+const slots = path.join(process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR, 'render', 'slots');
+(await takeRender('warm-up')).release();
+const base = process.listenerCount('exit');
+const turns = await Promise.all([...Array(n).keys()].map(() => takeRender('browser_snapshot')));
+const claims = fs.readdirSync(slots).reduce((sum, d) => sum + fs.readdirSync(path.join(slots, d)).length, 0);
+await new Promise((r) => setTimeout(r, 50)); // let a listener warning reach stderr
+console.log(JSON.stringify({ base, held: process.listenerCount('exit'), unslotted: turns.filter((t) => t.unslotted).length, claims }));
+process.exit(0); // not one turn released
+`,
+);
+
+test('many held render turns share ONE process exit listener, and exiting still frees every claim', async () => {
+  const N = 25;
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: String(N + 5) });
+  const child = spawn(process.execPath, [EXIT_HOLD, String(N)], { env: l.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  children.add(child);
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => (stdout += d));
+  child.stderr.on('data', (d) => (stderr += d));
+  const code = await new Promise((r) => child.on('close', (c) => (children.delete(child), r(c))));
+  assert.equal(code, 0, stderr);
+  const seen = JSON.parse(stdout.trim().split('\n').pop());
+  assert.equal(seen.unslotted, 0, 'every turn held a real slot, so each would have added a listener');
+  assert.equal(seen.claims, N, 'every turn held a claim on disk while the child ran');
+  assert.doesNotMatch(stderr, /MaxListenersExceededWarning/);
+  assert.ok(seen.held - seen.base <= 1, `exit listeners went from ${seen.base} to ${seen.held} with ${N} turns held`);
+  const slots = path.join(l.dir, 'render', 'slots');
+  const left = fs.existsSync(slots) ? fs.readdirSync(slots).flatMap((d) => fs.readdirSync(path.join(slots, d))) : [];
+  assert.deepEqual(left, [], 'the exit released every claim the child still held');
 });

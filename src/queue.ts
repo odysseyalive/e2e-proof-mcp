@@ -141,6 +141,14 @@ const LABEL_MAX = 64;
  */
 const cleanLabel = (raw: string) =>
   raw.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, LABEL_MAX).replace(/[-.]+$/, '');
+/**
+ * A call's label as it enters the queue, on the snapshot's rule. describe(),
+ * waitMessage(), the heartbeat and every cancel, max-wait and lease-ended error
+ * echo the label to other callers, so a client-chosen tool name is cleaned before
+ * it is queued, not only when browser_status reads it. A label with nothing left
+ * after cleaning (punctuation only) becomes 'tool', never ''.
+ */
+export const queueLabel = (raw: string) => cleanLabel(raw) || 'tool';
 const wholeSecs = (ms: number) => Math.max(0, Math.round(ms / 1000));
 
 interface Waiter {

@@ -327,7 +327,10 @@ const short = (key: string) => (key.startsWith('pid-') ? `server ${key.slice(4)}
  * Only a real `pid-<n>` key keeps more than eight characters.
  */
 const logSession = (key: string) => (/^pid-\d{1,10}$/.test(key) ? short(key) : `session ${fileKey(key).slice(0, 8)}`);
-/** Tool names are this server's own; anything else (a URL passed by mistake) is not written. */
+/**
+ * A proxied browser_* tool name is the client's choice, unchecked, so only a short
+ * name-shaped one is written; anything else (prose, a URL passed by mistake) is 'unknown'.
+ */
 const logTool = (tool: string) => (/^[\w.-]{1,64}$/.test(tool) ? tool : 'unknown');
 
 function openLog(file: string): number {
@@ -430,6 +433,25 @@ export async function takeRender(tool: string, opts: RenderOptions = {}): Promis
   }
 }
 
+/**
+ * The releases of every render claim this process holds, run by ONE process
+ * 'exit' listener. One listener per held turn tripped Node's
+ * MaxListenersExceededWarning past ten turns in flight. The listener is installed
+ * with the first held claim and removed with the last, so it never accumulates.
+ */
+const heldOnExit = new Set<() => void>();
+const releaseAllOnExit = () => {
+  for (const release of [...heldOnExit]) release();
+};
+function holdUntilExit(release: () => void): void {
+  if (heldOnExit.size === 0) process.on('exit', releaseAllOnExit);
+  heldOnExit.add(release);
+}
+function dropOnExit(release: () => void): void {
+  if (!heldOnExit.delete(release)) return;
+  if (heldOnExit.size === 0) process.removeListener('exit', releaseAllOnExit);
+}
+
 async function queueForRender(tool: string, opts: RenderOptions): Promise<RenderTurn> {
   const started = Date.now();
   const key = sessionKey();
@@ -446,11 +468,11 @@ async function queueForRender(tool: string, opts: RenderOptions): Promise<Render
   const release = () => {
     if (released) return;
     released = true;
-    process.removeListener('exit', release);
+    dropOnExit(release);
     if (claimed !== undefined) breakClaim(claimed, holder.id);
   };
   const granted = (unslotted: boolean, behind: Set<string>): RenderTurn => {
-    if (!unslotted) process.on('exit', release);
+    if (!unslotted) holdUntilExit(release);
     const waitedMs = Date.now() - started;
     logTurn(key, holder.tool, waitedMs, behind, unslotted);
     return { waitedMs, behind: [...behind].map(short), unslotted, release };

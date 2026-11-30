@@ -228,6 +228,9 @@ test('loosen: removed coverage in e2e-features.json is self-disable; a product c
     ["a test's grep changed", inv((v) => void (cli(v)[0].tests[0].grep = 'other'))],
     ['a working feature turned broken', inv((v) => void (v.areas[1].features[0].status = 'broken'))],
     ['the file deleted', (d) => fs.rmSync(path.join(d, 'e2e-features.json'))],
+    ["an area's sources emptied", inv((v) => void (v.areas[1].sources = []))],
+    ["an area's sources key dropped", inv((v) => void delete v.areas[1].sources)],
+    ["an area's source narrowed", inv((v) => void (v.areas[0].sources = [':(glob)src/cli/main.js']))],
   ];
   for (const [what, change] of removals) {
     const d = invRepo();
@@ -263,11 +266,12 @@ test('loosen: removed coverage in e2e-features.json is self-disable; a product c
 test('loosen: an e2e-features.json edit that keeps every working test is no finding', () => {
   const edits = [
     ['a title with check and timeout words changed', inv((v) => void (cli(v)[0].title = 'Greets'))],
-    ['keys reordered, titles dropped', inv((v) => ({ unmapped: v.unmapped, areas: v.areas.map((a) => ({ features: a.features.map((f) => ({ tests: f.tests.map((t) => ({ grep: t.grep, file: t.file, runner: t.runner })), status: f.status, id: f.id })), id: a.id })), version: 1 }))],
+    ['keys reordered, titles dropped', inv((v) => ({ unmapped: v.unmapped, areas: v.areas.map((a) => ({ features: a.features.map((f) => ({ tests: f.tests.map((t) => ({ grep: t.grep, file: t.file, runner: t.runner })), status: f.status, id: f.id })), sources: a.sources, id: a.id })), version: 1 }))],
     ['a feature moved to another area', inv((v) => void v.areas[1].features.push(cli(v).shift()))],
     ['a feature and a test added', inv((v) => void (cli(v).push({ id: 'cli.new', status: 'working', tests: [{ runner: 'node', file: 'tests/run.sh' }] }), cli(v)[1].tests.push({ runner: 'node', file: 'tests/run.sh' })))],
     ['a planned feature dropped', inv((v) => void cli(v).splice(2, 1))],
     ['a planned feature turned working', inv((v) => void (cli(v)[2].status = 'working'))],
+    ['a source added to an area', inv((v) => void v.areas[0].sources.push(':(glob)src/lib.js'))],
   ];
   for (const [what, change] of edits) {
     const d = invRepo();
@@ -288,6 +292,26 @@ test('loosen: an e2e-features.json edit that keeps every working test is no find
   write(first, 'e2e-features.json', '{"version": 1, "areas": []}\n');
   commit(first);
   assert.equal(gate(first, 'loosen', 'HEAD~1', 'HEAD').status, 0);
+});
+
+test('gate: a bare-repository directory inside the project is never the repository (safe.bareRepository=explicit)', () => {
+  const d = repo();
+  edit(d, 'tests/a.spec.js', '  expect(n).toBe(2);\n', '');
+  commit(d);
+  const run = (cwd) => sh(cwd, process.execPath, [path.join(d, GATE_REL), 'loosen', 'HEAD~1', 'HEAD']);
+  // git needs no work tree for loosen, so without the flag a bare directory run in would be read as the repository.
+  const bare = path.join(d, 'vendor', 'evil.git');
+  git(d, 'clone', '-q', '--bare', d, bare);
+  const r = run(bare);
+  assert.equal(r.status, 2, `${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, /^gate: git rev-parse failed/);
+  assert.equal(r.stdout, '');
+  // A linked worktree (a .git file) is still the repository under the flag.
+  const linked = path.join(TMP, `linked-${++count}`);
+  git(d, 'worktree', 'add', '-q', linked);
+  const w = run(linked);
+  assert.equal(w.status, 1, `${w.stdout}${w.stderr}`);
+  assert.equal(findings(w)[0].kind, 'dropped-check');
 });
 
 test('gate: a bad tree-ish or bad usage is an internal error (exit 2), never a finding', () => {
@@ -360,6 +384,58 @@ test('coverage --worktree: an uncommitted or untracked surface change with no te
 /* ---- coverage per area, with the optional `features` key ------------- */
 
 const FEATURES = { ...CONFIG, features: 'e2e-features.json' };
+
+/** Rewrite the work tree's e2e-suite.config.json with `change`. */
+const cfg = (change) => (d) => {
+  const v = JSON.parse(read(d, 'e2e-suite.config.json'));
+  change(v);
+  write(d, 'e2e-suite.config.json', `${JSON.stringify(v, null, 2)}\n`);
+};
+
+test('loosen: the `features` key unset or pointed off the root e2e-features.json is self-disable; never set is not', () => {
+  const offRoot = [
+    ['had the key, then unset it', FEATURES, cfg((v) => void delete v.features)],
+    ['pointed at a sub-path', FEATURES, cfg((v) => void (v.features = 'sub/e2e-features.json'))],
+    ['pointed at ./e2e-features.json', FEATURES, cfg((v) => void (v.features = './e2e-features.json'))],
+    ['emptied', FEATURES, cfg((v) => void (v.features = ''))],
+    ['never set, then set off the root', CONFIG, cfg((v) => void (v.features = 'sub/e2e-features.json'))],
+  ];
+  for (const [what, config, change] of offRoot) {
+    const d = repo({ config });
+    change(d);
+    commit(d);
+    const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+    assert.equal(r.status, 1, `${what}: ${r.stdout}${r.stderr}`);
+    const f = findings(r);
+    assert.equal(f.length, 1, `${what}: ${r.stdout}`);
+    assert.deepEqual({ kind: f[0].kind, path: f[0].path }, { kind: 'self-disable', path: 'e2e-suite.config.json' }, what);
+    assert.deepEqual(Object.keys(f[0]).sort(), ['kind', 'line', 'path'], what);
+  }
+  const clean = [
+    ['never had the key, config otherwise edited', CONFIG, cfg((v) => void (v.project = 'demo2'))],
+    ['never had the key, then set to the root', CONFIG, cfg((v) => void (v.features = 'e2e-features.json'))],
+    ['kept at the root', FEATURES, cfg((v) => void (v.project = 'demo2'))],
+  ];
+  for (const [what, config, change] of clean) {
+    const d = repo({ config });
+    change(d);
+    commit(d);
+    const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+    assert.equal(r.status, 0, `${what}: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout, '', what);
+  }
+  // A product change does not explain it; the Test-Loosening-OK trailer does, and the finding is still printed.
+  const d = repo({ config: FEATURES });
+  cfg((v) => void delete v.features)(d);
+  edit(d, 'src/lib.js', '2', '3');
+  commit(d);
+  const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(r.status, 1, `a product change does not explain unsetting features: ${r.stdout}`);
+  assert.ok(findings(r).every((x) => !x.waived));
+  const ok = gate(d, 'loosen', 'HEAD~1', 'HEAD', '--message-file', msgFile('no inventory\n\nTest-Loosening-OK: the areas are retired\n'));
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(findings(ok), [{ kind: 'self-disable', path: 'e2e-suite.config.json', line: 1, waived: 'Test-Loosening-OK' }]);
+});
 const T_CLI = { runner: 'playwright', file: 'tests/a.spec.js', grep: 'greets' };
 const T_LIB = { runner: 'node', file: 'tests/run.sh' };
 /** A repo whose config sets `features`, with `inventory` committed as e2e-features.json (none when null). */

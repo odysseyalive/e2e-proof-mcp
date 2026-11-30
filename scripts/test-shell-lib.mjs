@@ -450,3 +450,71 @@ test('twin_up restarts on a socket whose old server is slow to exit, and on one 
     `twin_up on a socket whose server is still exiting\n${r.stderr}`,
   );
 });
+
+// ── socket paths and AF_UNIX: a path too long for a socket is refused up front, naming the limit ──
+
+// sandbox.sh's _SANDBOX_SUN_MAX: sun_path is 108 bytes on Linux and 104 on macOS and the BSDs,
+// its NUL included, so the longest socket path tmux can use is one byte less.
+const SUN_MAX = process.platform === 'linux' ? 107 : 103;
+const LIMIT = `over the ${SUN_MAX} a socket path can be (AF_UNIX sun_path is ${SUN_MAX + 1} bytes with its NUL)`;
+const bytes = (s) => Buffer.byteLength(s, 'utf8');
+
+test('twin_up takes a socket path of exactly the AF_UNIX limit and refuses one a byte over, before tmux sees it', needsTmux, (t) => {
+  const { run } = setup(t);
+  // pad PREFIX BYTES: PREFIX and then a's, BYTES long in bytes (é counts two, as the kernel counts it).
+  const r = run(
+    `pad() { local p=$1 k; k=$(($2 - $(LC_ALL=C; printf %s "\${#p}"))); printf %s "$p"; printf 'a%.0s' $(seq 1 "$k"); }
+     at=$(pad "$SANDBOX_ROOT/tmux-at/" ${SUN_MAX}) over=$(pad "$SANDBOX_ROOT/tmux-ov/" ${SUN_MAX + 1})
+     wide=$(pad "$SANDBOX_ROOT/tmux-mb/é" ${SUN_MAX + 1})
+     printf 'path=%s\\n' "$at" "$over" "$wide"
+     twin_up "$at" "sleep 60" && tmux -S "$at" has-session -t work && echo up=at
+     twin_up "$over" "sleep 60"; echo "over=$?"
+     twin_up "$wide" "sleep 60"; echo "wide=$?"
+     [[ -e $SANDBOX_ROOT/tmux-ov || -e $SANDBOX_ROOT/tmux-mb ]] || echo made=none`,
+  );
+  const [at, over, wide] = [...r.stdout.matchAll(/^path=(.*)$/gm)].map((m) => m[1]);
+  assert.deepEqual([at, over, wide].map((p) => bytes(p ?? '')), [SUN_MAX, SUN_MAX + 1, SUN_MAX + 1], `the three paths sit on the boundary\n${r.stdout}`);
+  assert.equal([...wide].length, SUN_MAX, 'the wide path is a byte over in bytes but at the limit in characters');
+  assert.match(r.stdout, /^up=at\nover=1\nwide=1\nmade=none$/m, `twin_up at and over the limit\n${r.stderr}`);
+  for (const p of [over, wide]) {
+    assert.ok(r.stderr.includes(`twin_up: ${p} is ${SUN_MAX + 1} bytes, ${LIMIT}`), `twin_up names the limit for ${p}\n${r.stderr}`);
+  }
+  assert.doesNotMatch(r.stderr, /error connecting|\(File name too long\)/, 'tmux saw a path over the limit');
+});
+
+test('sandbox refuses a TMPDIR that puts a bare tmux socket a byte over the AF_UNIX limit, and takes one exactly at it', needsTmux, (t) => {
+  const { dir, run } = setup(t);
+  const base = fs.realpathSync(dir); // sandbox resolves TMPDIR with pwd -P
+  // The longest socket sandbox places: a bare tmux's, TMUX_TMPDIR/tmux-UID/default. tmux.sock is shorter.
+  const bare = `/e2e-sandbox.XXXXXX/tmux-${process.getuid()}/default`;
+  const tail = bytes(bare);
+  // A folder in base whose path puts the bare socket at LEN bytes; null when base alone is too long.
+  const tmpFor = (len) => {
+    const k = len - tail - bytes(base) - 1;
+    if (k < 1) return null;
+    const d = path.join(base, String(len % 10).padStart(k, 'p'));
+    fs.mkdirSync(d);
+    return d;
+  };
+  const atDir = tmpFor(SUN_MAX), overDir = tmpFor(SUN_MAX + 1);
+  if (!atDir || !overDir) return t.skip(`${base} is already too long to build the case`);
+  // Both sockets sandbox places: SANDBOX_SOCKET, and a bare tmux's under TMUX_TMPDIR.
+  const up = `tmux -S "$SANDBOX_SOCKET" -f /dev/null new-session -d -s work "sleep 60" && tmux -S "$SANDBOX_SOCKET" has-session -t work && echo "up=$SANDBOX_SOCKET"
+     tmux -f /dev/null new-session -d -s bare "sleep 60" && tmux has-session -t bare && echo "bare=$(tmux display -p -t bare '#{socket_path}')"`;
+  const at = run(up, { TMPDIR: atDir });
+  ok(at);
+  const sock = at.stdout.match(/^up=(.*)$/m)?.[1] ?? '';
+  const bareSock = at.stdout.match(/^bare=(.*)$/m)?.[1] ?? '';
+  assert.equal(bytes(bareSock), SUN_MAX, `the bare tmux socket at the limit came up\n${at.stdout}\n${at.stderr}`);
+  assert.ok(bytes(sock) > 0 && bytes(sock) < SUN_MAX, `SANDBOX_SOCKET came up, shorter than the bare one\n${at.stdout}`);
+  // Here tmux.sock would still fit; only the bare tmux's socket is a byte over, and that refuses.
+  assert.ok(bytes(`${overDir}/e2e-sandbox.XXXXXX/tmux.sock`) <= SUN_MAX, 'the over case leaves tmux.sock within the limit');
+  const over = run(up, { TMPDIR: overDir });
+  assert.equal(over.status, 1, `sandbox started with its socket over the limit\n${over.stdout}\n${over.stderr}`);
+  assert.doesNotMatch(over.stdout, /^(up|bare)=/m);
+  assert.ok(
+    over.stderr.includes(`sandbox: refusing to start: its tmux socket ${overDir}${bare} would be ${SUN_MAX + 1} bytes, ${LIMIT}`),
+    `sandbox names the limit\n${over.stderr}`,
+  );
+  assert.deepEqual(fs.readdirSync(overDir), [], 'sandbox made a root before refusing');
+});

@@ -333,6 +333,18 @@ test('exit 2: a symlinked inventory is refused without reading it; the target co
   assert.equal(dangling.stderr, outputs[3]);
 });
 
+test('propose: a symlinked test file is never read through the link; a regular one still gives its titles', () => {
+  const SECRET = 'SECRET-t1tle';
+  const outside = path.join(TMP, `outside-${++count}.spec.ts`);
+  fs.writeFileSync(outside, `test('${SECRET}', () => {});\n`);
+  const dir = repo({ 'playwright.config.ts': 'export default {};\n', 'tests/real.spec.ts': "test('visible title', () => {});\n" });
+  fs.symlinkSync(outside, path.join(dir, 'tests', 'linked.spec.ts'));
+  const r = inventory(dir, 'propose', '--json');
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes('visible title'), `a regular test file's title is read: ${r.stdout}`);
+  assert.ok(!r.stdout.includes(SECRET) && !r.stderr.includes(SECRET), `the link's target was read: ${r.stdout}`);
+});
+
 test('exit 2: a folder or an oversized file named e2e-features.json is refused; a regular one still reads', () => {
   const dir = shop();
   const file = path.join(dir, 'e2e-features.json');

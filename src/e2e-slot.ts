@@ -200,8 +200,11 @@ export function readLoad(): LoadReading {
   const root = procRoot();
   if (!root) return { psi: false };
   const read = (rel: string) => {
+    const p = path.join(root, rel);
     try {
-      return fs.readFileSync(path.join(root, rel), 'utf8');
+      // A regular file only, and a symlink is not followed: a FIFO or a device here would block the read.
+      if (!fs.lstatSync(p).isFile()) return undefined;
+      return fs.readFileSync(p, 'utf8');
     } catch {
       return undefined;
     }
@@ -210,12 +213,14 @@ export function readLoad(): LoadReading {
   const memory = read(path.join('pressure', 'memory'));
   const io = read(path.join('pressure', 'io'));
   const avail = /^MemAvailable:\s+(\d+)\s+kB\s*$/m.exec(read('meminfo') ?? '');
+  // Too many digits parse to Infinity, which would pass the "over" line: treat it as unreadable, so the 2nd slot stays shut.
+  const availKb = avail ? Number(avail[1]) : undefined;
   return {
     psi: cpu !== undefined || memory !== undefined || io !== undefined,
     cpuSomeAvg60: psiField(cpu, 'some', 'avg60'),
     memFullAvg10: psiField(memory, 'full', 'avg10'),
     ioFullAvg60: psiField(io, 'full', 'avg60'),
-    memAvailableKb: avail ? Number(avail[1]) : undefined,
+    memAvailableKb: availKb !== undefined && Number.isFinite(availKb) ? availKb : undefined,
   };
 }
 

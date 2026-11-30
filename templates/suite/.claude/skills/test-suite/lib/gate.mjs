@@ -21,9 +21,11 @@
  *   - a loosened e2e-suite.config.json, read from BASE: a new mask, a lower integrity.mode, a
  *     new integrity.allow or errorCapture entry, fail4xx turned off, a name dropped from
  *     sandbox.refuseIfSet, any change to proof.suiteFiles, a surface dropped from
- *     changes.surfaces, or the config deleted
+ *     changes.surfaces, the `features` key changed to anything but e2e-features.json (unset or
+ *     pointed elsewhere), or the config deleted
  *   - a shrunk e2e-features.json (self-disable): a `working` feature, or a test of one, that
- *     BASE lists and HEAD does not (dropped, renamed, or no longer `working`), or the file gone
+ *     BASE lists and HEAD does not (dropped, renamed, or no longer `working`), an area's `sources`
+ *     entry dropped, or the file gone
  * A product change in the same diff waives a finding (kind self-disable excepted: the gate's
  * own scope is not explained by a product change), unless --no-product-escape. A
  * `Test-Loosening-OK:` trailer in the message waives any.
@@ -73,7 +75,9 @@ export function classify(p, suiteFiles) {
 class GateError extends Error {}
 
 export function git(args, { input, allowFail = false } = {}) {
-  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', ...args], {
+  // safe.bareRepository=explicit: a bare-repository directory committed inside the project (its own
+  // config, hooks and objects) is never picked up as the repository just because the gate runs in it.
+  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', '-c', 'safe.bareRepository=explicit', ...args], {
     input,
     encoding: 'utf8',
     maxBuffer: 256 * 1024 * 1024,
@@ -235,14 +239,18 @@ function configFindings(base, head) {
   if (shrank(get(a, 'sandbox.refuseIfSet'), get(b, 'sandbox.refuseIfSet'))) f.push(at('mask', 'sandbox.refuseIfSet'));
   if (JSON.stringify(get(a, 'proof.suiteFiles')) !== JSON.stringify(get(b, 'proof.suiteFiles'))) f.push(at('self-disable', 'proof.suiteFiles'));
   if (shrank(get(a, 'changes.surfaces'), get(b, 'changes.surfaces'))) f.push(at('self-disable', 'changes.surfaces'));
+  // Only the root inventory is watched (FIXED_TEST_SET, inventoryFindings): unset or pointed elsewhere, per-area coverage goes unwatched.
+  if (JSON.stringify(a.features) !== JSON.stringify(b.features) && b.features !== INVENTORY_NAME) f.push(at('self-disable', 'features'));
   return f;
 }
 
-/** The working coverage an e2e-features.json lists: one key per `working` feature and per test of one. */
+/** The working coverage an e2e-features.json lists: one key per `working` feature, per test of one, and per area source. */
 function coverageKeys(inv) {
   const keys = new Set();
   const list = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === 'object') : []);
   for (const area of list(inv?.areas)) {
+    // A source dropped narrows the changes that select the area's tests.
+    for (const s of Array.isArray(area.sources) ? area.sources : []) if (typeof s === 'string' && s) keys.add(JSON.stringify([area.id, 'sources', s]));
     for (const ft of list(area.features)) {
       if (ft.status !== 'working') continue;
       keys.add(JSON.stringify([ft.id]));

@@ -19,6 +19,10 @@ SANDBOX_CONFIG="${SANDBOX_CONFIG:-$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0
 # . nor .. nor an option can be one.
 _SANDBOX_NAME='^[A-Za-z0-9_+][A-Za-z0-9._+-]*$'
 
+# The longest a tmux socket path can be, in bytes: AF_UNIX sun_path is 108 bytes on Linux and 104
+# on macOS and the BSDs, its NUL terminator included, and tmux refuses any path that does not fit.
+[[ $OSTYPE == linux* ]] && _SANDBOX_SUN_MAX=107 || _SANDBOX_SUN_MAX=103
+
 # The config read, run by node with the config's path as its one argument. It fails (and so
 # sandbox refuses) when the file or its sandbox section is unreadable, when a listed variable is
 # set, even empty, and when the clock's name is not a shell name. Otherwise it prints
@@ -43,7 +47,8 @@ console.log(`${clock}=${s.now}`);
 
 # sandbox: refuse to start while a variable in sandbox.refuseIfSet is set (test/e2e.sh's lesson,
 # env -u CLAUDE_CONFIG_DIR), or when the config read prints anything but one <PROJECT>_NOW=<digits>
-# line (it runs with NODE_OPTIONS emptied, so a preload cannot rewrite it). Otherwise: a root of
+# line (it runs with NODE_OPTIONS emptied, so a preload cannot rewrite it), or when TMPDIR is so long
+# that a bare tmux's socket path in the root would not fit AF_UNIX's limit (_SANDBOX_SUN_MAX). Otherwise: a root of
 # its own (SANDBOX_ROOT, an absolute path even when TMPDIR is relative), a fake HOME in it, a
 # private tmux socket (SANDBOX_SOCKET, with TMUX_TMPDIR in the root, so a bare tmux starts its
 # server there too), XDG_RUNTIME_DIR a mode-700 folder in the root, SHELL a stub in the root that
@@ -59,7 +64,7 @@ console.log(`${clock}=${s.now}`);
 # refuses one by adding its name to sandbox.refuseIfSet.
 # The root and its tmux servers go when the script exits. It sets the script's EXIT trap.
 sandbox() {
-	local clock tmp f
+	local clock tmp f n
 	# NODE_OPTIONS, when set, reaches node empty: no preload loads, and refuseIfSet still sees it.
 	clock=$(env ${NODE_OPTIONS+NODE_OPTIONS=} node -e "$_SANDBOX_READ" "$SANDBOX_CONFIG") || exit 1
 	[[ $clock =~ ^[A-Z_][A-Z0-9_]*_NOW=[0-9]+$ ]] || {
@@ -67,6 +72,14 @@ sandbox() {
 		exit 1
 	}
 	tmp=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P) || exit 1
+	# The longest socket path it places, as mktemp will make it: a bare tmux's, TMUX_TMPDIR/tmux-UID/default
+	# (SANDBOX_SOCKET, tmux.sock, is shorter). Measured in bytes, in a subshell so LC_ALL=C stays there.
+	f=$tmp/e2e-sandbox.XXXXXX/tmux-${UID:-$(id -u)}/default
+	n=$(LC_ALL=C; printf %s "${#f}")
+	((n <= _SANDBOX_SUN_MAX)) || {
+		echo "sandbox: refusing to start: its tmux socket $f would be $n bytes, over the $_SANDBOX_SUN_MAX a socket path can be (AF_UNIX sun_path is $((_SANDBOX_SUN_MAX + 1)) bytes with its NUL), so tmux would fail on it with \"File name too long\". Set TMPDIR to a shorter folder." >&2
+		exit 1
+	}
 	SANDBOX_ROOT=$(mktemp -d "$tmp/e2e-sandbox.XXXXXX") || exit 1
 	# The path is written into the trap now, so reassigning SANDBOX_ROOT later changes nothing.
 	trap "sandbox_cleanup $(printf %q "$SANDBOX_ROOT")" EXIT
