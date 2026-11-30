@@ -563,7 +563,8 @@ export interface RenderStatus {
   limit: number;
   limitIdle: number;
   limitDuringSuite: number;
-  holders: { session: string; pid: number; tool: string; since: string; heldSec: number }[];
+  /** since is null, and heldSec with it, when the claim's since is not an ISO date. */
+  holders: { session: string; pid: number; tool: string; since: string | null; heldSec: number | null }[];
   waiting: { session: string; count: number; oldestWaitSec: number; tools: string[] }[];
   /** The turn log (log/turns.jsonl and its previous generation), as numbers: no session, tool or URL. */
   log: RenderLogSummary;
@@ -607,29 +608,44 @@ export function renderLogSummary(): RenderLogSummary {
  * (any version) in a shared directory, so the name is cleaned again on read, not trusted.
  */
 const shownTool = (tool: unknown) => queueLabel(typeof tool === 'string' ? tool : '');
+/** A claim's or a ticket's session, on the same rule: its file-safe spelling, or 'unknown'. */
+const shownSession = (session: unknown) => (typeof session === 'string' && fileKey(session)) || 'unknown';
+/**
+ * A claim's since: only an ISO date as toISOString() writes it, given back in that form,
+ * else null. Date.parse alone is lenient (it reads "2026-01-01 <any text>"), so the shape is checked first.
+ */
+const shownSince = (since: unknown): string | null => {
+  if (typeof since !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(since)) return null;
+  const t = Date.parse(since);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+};
+/** Whole seconds from an ISO time to now, never negative; null when there is no time. */
+const secsSince = (iso: string | null, now: number) => (iso === null ? null : Math.max(0, Math.round((now - Date.parse(iso)) / 1000)));
 
 /** The render lane as it stands. Read-only: dead entries are left out, not removed. */
 export async function renderStatus(now = Date.now()): Promise<RenderStatus> {
   const holders: RenderStatus['holders'] = [];
   for (const c of readClaims()) {
     if (!c.holder || !(await ticketAlive(c.holder))) continue;
+    const since = shownSince(c.holder.since);
     holders.push({
-      session: c.holder.session,
-      pid: c.holder.pid,
+      session: shownSession(c.holder.session),
+      pid: Number(c.holder.pid),
       tool: shownTool(c.holder.tool),
-      since: c.holder.since,
-      heldSec: Math.round((now - Date.parse(c.holder.since)) / 1000),
+      since,
+      heldSec: secsSince(since, now),
     });
   }
   const bySession = new Map<string, RenderStatus['waiting'][number]>();
   for (const w of readWaiters()) {
     if (!(await ticketAlive(w))) continue;
-    const row = bySession.get(w.session) ?? { session: w.session, count: 0, oldestWaitSec: 0, tools: [] };
+    const session = shownSession(w.session);
+    const row = bySession.get(session) ?? { session, count: 0, oldestWaitSec: 0, tools: [] };
     row.count += 1;
-    row.oldestWaitSec = Math.max(row.oldestWaitSec, Math.round((now - Date.parse(w.enqueuedAt)) / 1000));
+    row.oldestWaitSec = Math.max(row.oldestWaitSec, secsSince(shownSince(w.enqueuedAt), now) ?? 0);
     const tool = shownTool(w.tool);
     if (row.tools.length < 3 && !row.tools.includes(tool)) row.tools.push(tool);
-    bySession.set(w.session, row);
+    bySession.set(session, row);
   }
   return {
     limit: renderLimit(),
@@ -646,7 +662,7 @@ export function formatRenderStatus(r: RenderStatus): string {
     `Render lane (browser_* calls and web_fetch renders; ${r.holders.length}/${r.limit} in use; ` +
       `limit ${r.limitIdle}, ${r.limitDuringSuite} while a suite runs):`,
   ];
-  for (const h of r.holders) lines.push(`  RENDER  ${short(h.session)} ${h.tool} for ${h.heldSec}s [pid ${h.pid}]`);
+  for (const h of r.holders) lines.push(`  RENDER  ${short(h.session)} ${h.tool}${h.heldSec === null ? '' : ` for ${h.heldSec}s`} [pid ${h.pid}]`);
   for (const w of r.waiting)
     lines.push(`  WAIT    ${short(w.session)}: ${w.count} call${w.count === 1 ? '' : 's'} (${w.tools.join(', ')}), oldest ${w.oldestWaitSec}s`);
   if (!r.holders.length && !r.waiting.length) lines.push('  idle');
