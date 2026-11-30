@@ -537,6 +537,38 @@ test('coverage with features: no inventory, an empty key, or a key outside the r
   }
 });
 
+test('an off-root `features` already in BASE: loosen reports it on every commit, coverage never reads that file', () => {
+  // Grandfathered: BASE already points `features` at sub/e2e-features.json, which inventoryFindings never watches.
+  const d = repo({ config: { ...CONFIG, features: 'sub/e2e-features.json' } });
+  write(d, 'sub/e2e-features.json', `${JSON.stringify(INV, null, 2)}\n`);
+  commit(d, 'off-root inventory');
+  // The off-root file shrinks (cli.greet loses its only test) while a cli source changes.
+  const sub = JSON.parse(read(d, 'sub/e2e-features.json'));
+  cli(sub)[0].tests = [];
+  write(d, 'sub/e2e-features.json', `${JSON.stringify(sub, null, 2)}\n`);
+  edit(d, 'src/cli/main.js', 'Hello world', 'Hello there');
+  commit(d);
+  // gate.mjs loosen (configFindings) emits the one finding: the config's `features` line, and a product change does not waive it.
+  const featuresLine = read(d, 'e2e-suite.config.json').split('\n').findIndex((l) => l.includes('"features"')) + 1;
+  const l = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(l.status, 1, `${l.stdout}${l.stderr}`);
+  assert.deepEqual(findings(l), [{ kind: 'self-disable', path: 'e2e-suite.config.json', line: featuresLine }]);
+  // gate.mjs coverage treats the value as unset: today's global rule, with no area read from the shrunk file.
+  const c = gate(d, 'coverage', 'HEAD~1', 'HEAD');
+  assert.equal(c.status, 1, `${c.stdout}${c.stderr}`);
+  assert.deepEqual(findings(c), [{ kind: 'coverage', path: 'src/cli/main.js', line: 0 }]);
+  // Moving the inventory to the root is the repair: clean, and from then on a shrink is caught at the root.
+  fs.renameSync(path.join(d, 'sub', 'e2e-features.json'), path.join(d, 'e2e-features.json'));
+  cfg((v) => void (v.features = 'e2e-features.json'))(d);
+  commit(d, 'inventory to the root');
+  const fixed = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(fixed.status, 0, `${fixed.stdout}${fixed.stderr}`);
+  assert.equal(fixed.stdout, '');
+  inv((v) => void cli(v).splice(1, 1))(d);
+  commit(d);
+  assert.deepEqual(findings(gate(d, 'loosen', 'HEAD~1', 'HEAD')).map((f) => [f.kind, f.path]), [['self-disable', 'e2e-features.json']]);
+});
+
 /* ---- the commit-msg hook sample, in a scratch repo only --------------- */
 
 function withHook() {
