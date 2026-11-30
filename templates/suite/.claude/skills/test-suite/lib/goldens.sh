@@ -116,14 +116,17 @@ settle() {
 # hard (a second name for a socket outside the root: its link count is above 1), or that is there
 # and is not a socket: each would point kill-server and new-session at a server outside the root.
 # A SOCKET that is not there yet is let through, since twin_up makes it.
-# What stays: a link swapped in between this check and the tmux calls would get through; that
-# takes a process racing inside the run as the same user, which this guard does not stop.
 # A server already on SOCKET is ended first. kill-server returns before that server is gone, and
 # a new-session sent while it is still going is lost with it ("server exited unexpectedly"), so
 # twin_up waits up to 10 seconds for its pid to go, and fails if it never does. It then removes
 # the socket file the dead server leaves, so new-session cannot reach a server still exiting that
-# had no pid to wait on. The rm is safe only because the guard above found SOCKET a single-link
-# socket in the root, so it stays after that guard.
+# had no pid to wait on. The rm is safe only while SOCKET is a single-link socket in the root, so
+# twin_up makes the same check again just before it: a link swapped in during that wait is
+# refused too, and the window a racer has shrinks from the whole wait to the moment between the
+# re-check and the rm and new-session.
+# What stays: a link swapped in between the first check and kill-server, or between the re-check
+# and the rm and new-session, would get through; that takes a process racing inside the run as the
+# same user, which this guard does not stop.
 # The server takes this script's environment, so COMMAND sees the sandbox's HOME, its
 # PATH with the shims and its <PROJECT>_NOW clock.
 twin_up() {
@@ -143,6 +146,7 @@ twin_up() {
 		! kill -0 "$pid" 2>/dev/null ||
 			{ echo "twin_up: the tmux server at $s (pid $pid) did not exit within 10 seconds of kill-server" >&2; return 1; }
 	fi
+	[[ ! -L $d && ! -L $s && ( ! -e $s || ( -S $s && -n $(find "$s" -prune -links 1 2>/dev/null) ) ) ]] || { echo "twin_up: $s became a link (symbolic or hard) or not a socket, or its folder a link, while its old server exited, so it could reach a server outside $SANDBOX_ROOT" >&2; return 1; }
 	rm -f "$s"
 	tmux -S "$s" -f /dev/null new-session -d -s work -n panel -x "${size%x*}" -y "${size#*x}" \
 		bash --norc --noprofile -c "$2"
