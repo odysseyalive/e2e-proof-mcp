@@ -1,0 +1,19 @@
+{
+  "project": "e2e-proof-mcp",
+  "changes": {
+    "surfaces": [
+      ":(glob)src/**",
+      ":(glob)templates/**",
+      "install.sh",
+      "install.ps1",
+      ":(glob)scripts/merge-*.mjs",
+      "scripts/provision-libs.mjs",
+      "scripts/check-browser.mjs"
+    ]
+  },
+  "features": "",
+  "proof": {
+    "run": ["node", "--test", "scripts/test-*.mjs"],
+    "suiteFiles": [":(glob)scripts/test-*.mjs", "scripts/fixtures", "scripts/smoke.mjs"]
+  }
+}
