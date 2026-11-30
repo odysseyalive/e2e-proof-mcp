@@ -22,6 +22,8 @@
  *     new integrity.allow or errorCapture entry, fail4xx turned off, a name dropped from
  *     sandbox.refuseIfSet, any change to proof.suiteFiles, a surface dropped from
  *     changes.surfaces, or the config deleted
+ *   - a shrunk e2e-features.json (self-disable): a `working` feature, or a test of one, that
+ *     BASE lists and HEAD does not (dropped, renamed, or no longer `working`), or the file gone
  * A product change in the same diff waives a finding (kind self-disable excepted: the gate's
  * own scope is not explained by a product change), unless --no-product-escape. A
  * `Test-Loosening-OK:` trailer in the message waives any.
@@ -29,12 +31,18 @@
  * coverage: the diff touched a user-visible surface (a path matching changes.surfaces, git
  * pathspecs) and no test-set file changed. A `No-Test-Needed:` trailer waives it. No config,
  * or no surfaces: nothing to check, exit 0 with no output.
+ *   With the optional `features` key naming an inventory (e2e-features.json) that BASE holds,
+ *   the rule is per area instead: an area whose `sources` changed while none of its own tests
+ *   (its `working` features' tests, as BASE or HEAD lists them) did is a finding
+ *   { kind, path, line, area, run, review }: run is every test of every area the diff touched,
+ *   review is this area's tests, which may now be out of date. A surface path no area claims
+ *   keeps the global rule above.
  *
  * A waived finding is still printed: the trailer is an audit mark written by whoever
  * commits, not an authentication.
  *
  * Test set: proof.suiteFiles (prefixes) or, when the key is absent, DEFAULT_SUITE, plus
- * e2e-suite.config.json, playwright.config.*, .claude/skills/test-suite/** and
+ * e2e-suite.config.json, e2e-features.json, playwright.config.*, .claude/skills/test-suite/** and
  * .agents/skills/test-suite/**. Product source: every other path. Keep DEFAULT_SUITE equal to
  * e2e-proof-mcp's own (a parity test checks it).
  */
@@ -45,7 +53,8 @@ import { pathToFileURL } from 'node:url';
 
 export const CONFIG_NAME = 'e2e-suite.config.json';
 export const DEFAULT_SUITE = /(^|\/)(tests?|e2e|specs?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
-const FIXED_TEST_SET = [/^e2e-suite\.config\.json$/, /^playwright\.config\.[^/]+$/, /^\.claude\/skills\/test-suite\//, /^\.agents\/skills\/test-suite\//];
+const INVENTORY_NAME = 'e2e-features.json';
+const FIXED_TEST_SET = [/^e2e-suite\.config\.json$/, /^e2e-features\.json$/, /^playwright\.config\.[^/]+$/, /^\.claude\/skills\/test-suite\//, /^\.agents\/skills\/test-suite\//];
 
 /** proof.suiteFiles as prefixes, or undefined when the key is absent or not a list. */
 export function suiteFilesOf(cfg) {
@@ -63,7 +72,7 @@ export function classify(p, suiteFiles) {
 
 class GateError extends Error {}
 
-function git(args, { input, allowFail = false } = {}) {
+export function git(args, { input, allowFail = false } = {}) {
   const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', ...args], {
     input,
     encoding: 'utf8',
@@ -79,7 +88,7 @@ function git(args, { input, allowFail = false } = {}) {
 
 const DIFF_FLAGS = ['--no-ext-diff', '--no-textconv', '--no-color', '-M'];
 
-function treeOf(rev) {
+export function treeOf(rev) {
   if (typeof rev !== 'string' || !rev || rev.startsWith('-')) throw new GateError(`not a tree-ish: ${rev}`);
   return git(['rev-parse', '--verify', '-q', '--end-of-options', `${rev}^{tree}`]).trim();
 }
@@ -102,7 +111,7 @@ function configAt(tree) {
 }
 
 /** Changed paths between two trees: { status, old, path }, renames paired. */
-function changedPaths(base, head) {
+export function changedPaths(base, head) {
   const parts = git(['diff', '--name-status', '-z', ...DIFF_FLAGS, base, head, '--']).split('\0');
   const out = [];
   for (let i = 0; i < parts.length && parts[i]; ) {
@@ -229,6 +238,44 @@ function configFindings(base, head) {
   return f;
 }
 
+/** The working coverage an e2e-features.json lists: one key per `working` feature and per test of one. */
+function coverageKeys(inv) {
+  const keys = new Set();
+  const list = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === 'object') : []);
+  for (const area of list(inv?.areas)) {
+    for (const ft of list(area.features)) {
+      if (ft.status !== 'working') continue;
+      keys.add(JSON.stringify([ft.id]));
+      for (const t of list(ft.tests)) keys.add(JSON.stringify([ft.id, t.runner, t.file, t.grep ?? null]));
+    }
+  }
+  return keys;
+}
+
+/** Removed coverage in e2e-features.json is the gate's own scope shrinking: self-disable. */
+function inventoryFindings(base, head) {
+  const a = blob(base, INVENTORY_NAME);
+  if (a === null) return [];
+  let was;
+  try {
+    was = coverageKeys(JSON.parse(a));
+  } catch {
+    return [];
+  }
+  const b = blob(head, INVENTORY_NAME);
+  if (b === null) return [{ kind: 'self-disable', path: INVENTORY_NAME, line: 1 }];
+  let now;
+  try {
+    now = coverageKeys(JSON.parse(b));
+  } catch {
+    throw new GateError(`${INVENTORY_NAME} at ${head} does not parse as JSON`);
+  }
+  const lost = [...was].find((k) => !now.has(k));
+  if (lost === undefined) return [];
+  const i = b.split('\n').findIndex((l) => l.includes(JSON.stringify(JSON.parse(lost)[0])));
+  return [{ kind: 'self-disable', path: INVENTORY_NAME, line: i < 0 ? 1 : i + 1 }];
+}
+
 /** Trailer keys (lower case) with a non-empty value, from a commit message file. */
 function trailers(file) {
   if (!file) return new Set();
@@ -254,10 +301,10 @@ function loosen(baseRev, headRev, opts) {
   const headCfg = configAt(head);
   const suite = suiteFilesOf(baseCfg.cfg);
   const changes = changedPaths(base, head);
-  const findings = configFindings(baseCfg, headCfg);
+  const findings = [...configFindings(baseCfg, headCfg), ...inventoryFindings(base, head)];
   for (const c of changes) {
     if (classify(c.old, suite) !== 'test' && classify(c.path, suite) !== 'test') continue;
-    if (c.path === CONFIG_NAME || c.old === CONFIG_NAME) continue;
+    if ([c.path, c.old].some((p) => p === CONFIG_NAME || p === INVENTORY_NAME)) continue;
     if (c.status === 'D') findings.push({ kind: 'dropped-check', path: c.path, line: 0 });
     else findings.push(...fileFindings(c, hunks(base, head, c)));
   }
@@ -272,7 +319,7 @@ function loosen(baseRev, headRev, opts) {
 }
 
 /** `git status --porcelain -z` paths (both sides of a rename). */
-function statusPaths(extra = []) {
+export function statusPaths(extra = []) {
   const parts = git(['status', '--porcelain', '-z', '--untracked-files=normal', '--', ...extra]).split('\0');
   const out = [];
   for (let i = 0; i < parts.length && parts[i]; ) {
@@ -281,6 +328,81 @@ function statusPaths(extra = []) {
     if (e[0] === 'R' || e[0] === 'C') out.push(parts[i++]);
   }
   return out;
+}
+
+/** The inventory the config's `features` key names, parsed from `text`, or null: unset, outside the repository, absent, or not an inventory. */
+function inventoryOf(name, text) {
+  if (typeof name !== 'string' || !name || path.isAbsolute(name) || name.split(/[\\/]/).includes('..') || text === null) return null;
+  try {
+    const inv = JSON.parse(text);
+    return inv && typeof inv === 'object' && Array.isArray(inv.areas) ? inv : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The tests of an area's `working` features, as { runner, file, grep? }. */
+function areaTests(area) {
+  const list = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === 'object') : []);
+  return list(area?.features)
+    .filter((ft) => ft.status === 'working')
+    .flatMap((ft) => (Array.isArray(ft.tests) ? ft.tests : []).map((t) => (typeof t === 'string' ? { runner: 'unknown', file: t } : t)))
+    .filter((t) => t && typeof t.file === 'string' && t.file)
+    .map((t) => ({ runner: typeof t.runner === 'string' ? t.runner : 'unknown', file: t.file, ...(typeof t.grep === 'string' && t.grep ? { grep: t.grep } : {}) }));
+}
+
+/** coverage with `features` set: one finding per area whose sources changed and whose own tests did not. */
+function areaCoverage(base, cfg, inv, args, opts) {
+  const name = cfg.features;
+  const suite = suiteFilesOf(cfg);
+  let changed;
+  let matching;
+  let later;
+  if (opts.worktree) {
+    // From the top, so pathspecs and ls-files paths are repository-relative, as git status's are.
+    process.chdir(git(['rev-parse', '--show-toplevel']).trim());
+    // Untracked files one by one: git status names a new folder as `dir/`, and a test inside it must count.
+    const others = (s) => git(['ls-files', '-z', '--others', '--exclude-standard', '--', ...s]).split('\0').filter(Boolean);
+    matching = (s) => [...new Set([...statusPaths(s).filter((p) => !p.endsWith('/')), ...others(s)])];
+    changed = new Set(matching([]));
+    let text = null;
+    try {
+      text = fs.readFileSync(name, 'utf8');
+    } catch {
+      /* gone from the work tree: BASE's list alone */
+    }
+    later = inventoryOf(name, text);
+  } else {
+    const head = treeOf(args[1]);
+    changed = new Set(changedPaths(base, head).flatMap((c) => [c.old, c.path]));
+    matching = (s) => git(['diff', '--name-only', '-z', ...DIFF_FLAGS, base, head, '--', ...s]).split('\0').filter(Boolean);
+    later = inventoryOf(name, blob(head, name));
+  }
+  // Sources come from BASE only; HEAD may add tests to an area (a new test listed with the change), never move them out.
+  const headAreas = new Map((later?.areas ?? []).filter((a) => a && typeof a === 'object').map((a) => [a.id, a]));
+  const key = (t) => JSON.stringify([t.runner, t.file, t.grep ?? null]);
+  const run = new Map();
+  const claimed = new Set();
+  const findings = [];
+  for (const a of inv.areas) {
+    if (!a || typeof a !== 'object') continue;
+    const sources = Array.isArray(a.sources) ? a.sources.filter((s) => typeof s === 'string' && s) : [];
+    if (!sources.length) continue; // an empty pathspec list would match every path
+    const hit = matching(sources).filter((p) => changed.has(p));
+    if (!hit.length) continue;
+    for (const p of hit) claimed.add(p);
+    const tests = [...new Map([...areaTests(a), ...areaTests(headAreas.get(a.id))].map((t) => [key(t), t])).values()];
+    for (const t of tests) run.set(key(t), t);
+    if (!tests.some((t) => changed.has(t.file))) findings.push({ kind: 'coverage', path: hit[0], line: 0, area: String(a.id), review: tests });
+  }
+  const surfaces = get(cfg, 'changes.surfaces');
+  const specs = Array.isArray(surfaces) ? surfaces.filter((s) => typeof s === 'string' && s) : [];
+  const outside = specs.length ? matching(specs).filter((p) => changed.has(p) && !claimed.has(p)) : [];
+  if (outside.length && ![...changed].some((p) => classify(p, suite) === 'test')) findings.push({ kind: 'coverage', path: outside[0], line: 0 });
+  if (!findings.length) return 0;
+  const waived = trailers(opts.messageFile).has('no-test-needed');
+  const out = findings.map(({ review, ...f }) => ({ ...f, ...(review ? { run: [...run.values()], review } : {}), ...(waived ? { waived: 'No-Test-Needed' } : {}) }));
+  return emit(out);
 }
 
 function coverage(args, opts) {
@@ -295,6 +417,8 @@ function coverage(args, opts) {
     base = treeOf(args[0]);
   }
   const { cfg } = configAt(base);
+  const inv = inventoryOf(cfg?.features, typeof cfg?.features === 'string' && cfg.features ? blob(base, cfg.features) : null);
+  if (inv) return areaCoverage(base, cfg, inv, args, opts);
   const surfaces = get(cfg, 'changes.surfaces');
   if (!Array.isArray(surfaces)) return 0;
   const specs = surfaces.filter((s) => typeof s === 'string' && s);

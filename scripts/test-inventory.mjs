@@ -1,0 +1,365 @@
+// The feature inventory helper (templates/suite/.claude/skills/test-suite/lib/inventory.mjs), plan
+// feature-inventory-2026-11-29 Steps 1-2. Every repository is a `git init -b main` scratch repo under
+// a temp dir of this file's own, with a temp HOME and XDG dirs. The helper runs from the server's
+// template folder with cwd set to the scratch repo (as suite_select runs it), and once as a project
+// copy beside gate.mjs (as a scaffolded project runs it). Nothing here imports dist/.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const REPO = fileURLToPath(new URL('..', import.meta.url));
+const LIB = path.join(REPO, 'templates', 'suite', '.claude', 'skills', 'test-suite', 'lib');
+const INVENTORY = path.join(LIB, 'inventory.mjs');
+
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'inventory-')));
+for (const d of ['home', 'cache', 'config', 'state']) fs.mkdirSync(path.join(TMP, d));
+const ENV = {
+  ...process.env,
+  HOME: path.join(TMP, 'home'),
+  XDG_CACHE_HOME: path.join(TMP, 'cache'),
+  XDG_CONFIG_HOME: path.join(TMP, 'config'),
+  XDG_STATE_HOME: path.join(TMP, 'state'),
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: path.join(TMP, 'gitconfig'),
+  GIT_AUTHOR_NAME: 'inventory test',
+  GIT_AUTHOR_EMAIL: 'inventory@test.invalid',
+  GIT_COMMITTER_NAME: 'inventory test',
+  GIT_COMMITTER_EMAIL: 'inventory@test.invalid',
+  NODE_TEST_CONTEXT: '',
+};
+fs.writeFileSync(ENV.GIT_CONFIG_GLOBAL, '');
+test.after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
+function sh(dir, cmd, args) {
+  return spawnSync(cmd, args, { cwd: dir, encoding: 'utf8', env: ENV });
+}
+function git(dir, ...args) {
+  const r = sh(dir, 'git', args);
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+const write = (dir, rel, body) => {
+  fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+  fs.writeFileSync(path.join(dir, rel), body);
+};
+const commit = (dir, msg = 'change') => {
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', msg);
+  return git(dir, 'rev-parse', 'HEAD');
+};
+const inventory = (dir, ...args) => sh(dir, process.execPath, [INVENTORY, ...args]);
+const json = (r) => JSON.parse(r.stdout);
+const lines = (r) => r.stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+
+let count = 0;
+/** A committed scratch repo holding `files` ({ rel: body }). */
+function repo(files) {
+  const dir = path.join(TMP, `r${++count}`);
+  fs.mkdirSync(dir);
+  git(dir, 'init', '-q', '-b', 'main');
+  for (const [rel, body] of Object.entries(files)) write(dir, rel, body);
+  commit(dir, 'base');
+  return dir;
+}
+const runnerOf = (out, file) => out.draft.unmapped.tests.find((t) => t.file === file)?.runner;
+
+/* ---- propose: runner detection ----------------------------------------- */
+
+test('propose: each runner is detected by its config file, scoped to its folder, and nothing is written', () => {
+  const dir = repo({
+    'playwright.config.ts': "export default { testDir: './e2e' };\n",
+    'e2e/login.spec.ts': "test('logs in with a password', async () => {});\ntest.skip('logs out', () => {});\n",
+    'vitest.config.ts': 'export default {};\n',
+    'src/util.test.ts': "it('adds', () => {});\n",
+    'src/util.ts': 'export const add = (a, b) => a + b;\n',
+    'cypress.config.js': 'module.exports = {};\n',
+    'cypress/e2e/home.cy.js': "describe('home', () => { it('loads', () => {}); });\n",
+    'cypress/support/commands.js': '',
+    'pkg/jest.config.js': 'module.exports = {};\n',
+    'pkg/__tests__/sum.js': "test('sums', () => {});\n",
+    'pkg/index.js': '',
+    'tests/run.sh': 'check "help" "cli --help"\n',
+    'tests/fixtures/page.html': '<p>fixture</p>\n',
+    'README.md': '# demo\n',
+  });
+  const r = inventory(dir, 'propose', '--json');
+  assert.equal(r.status, 0, r.stderr);
+  const out = json(r);
+  assert.equal(runnerOf(out, 'e2e/login.spec.ts'), 'playwright');
+  assert.equal(runnerOf(out, 'src/util.test.ts'), 'vitest', 'outside playwright testDir, so vitest alone claims it');
+  assert.equal(runnerOf(out, 'cypress/e2e/home.cy.js'), 'cypress');
+  assert.equal(runnerOf(out, 'pkg/__tests__/sum.js'), 'jest');
+  assert.equal(runnerOf(out, 'tests/run.sh'), 'unknown', 'DEFAULT_SUITE pattern, no runner');
+  assert.equal(runnerOf(out, 'tests/fixtures/page.html'), undefined, 'a fixture is not a test');
+  assert.equal(runnerOf(out, 'cypress/support/commands.js'), undefined);
+  assert.equal(runnerOf(out, 'playwright.config.ts'), undefined, 'a config file is not a test');
+  const pw = out.runners.find((x) => x.runner === 'playwright');
+  assert.deepEqual(pw.configs, ['playwright.config.ts']);
+  assert.deepEqual(pw.files[0].titles, ['logs in with a password', 'logs out']);
+  assert.deepEqual(out.sources, ['pkg', 'src'], 'source folders: not cypress/, e2e/ or tests/');
+  assert.deepEqual(out.draft.areas.map((a) => a.sources), [[':(glob)pkg/**'], [':(glob)src/**']]);
+  assert.equal(out.draft.version, 1);
+  assert.equal(git(dir, 'status', '--porcelain', '--untracked-files=all'), '', 'propose writes nothing');
+  assert.ok(!fs.existsSync(path.join(dir, 'e2e-features.json')));
+  const t = inventory(dir, 'propose');
+  assert.equal(t.status, 0, t.stderr);
+  assert.match(t.stdout, /^runner playwright \(playwright\.config\.ts\): 1 test file\(s\)$/m);
+  assert.match(t.stdout, /^ {2}tests\/run\.sh \(DEFAULT_SUITE pattern\)$/m);
+});
+
+test('propose: a Playwright testDir written with a trailing slash still claims its files', () => {
+  const out = json(inventory(repo({ 'playwright.config.ts': "export default { testDir: './e2e/' };\n", 'e2e/a.spec.ts': '' }), 'propose', '--json'));
+  assert.equal(runnerOf(out, 'e2e/a.spec.ts'), 'playwright');
+});
+
+test('propose: pytest by pytest.ini, by conftest.py, and by pyproject.toml only with [tool.pytest]', () => {
+  const py = { 'app/core.py': '', 'test_core.py': 'def test_adds():\n    pass\nclass TestCore:\n    pass\n', 'pkg/core_test.py': 'async def test_waits():\n    pass\n' };
+  for (const cfg of [{ 'pytest.ini': '[pytest]\n' }, { 'conftest.py': '' }, { 'pyproject.toml': '[project]\nname = "x"\n\n[tool.pytest.ini_options]\naddopts = "-q"\n' }]) {
+    const out = json(inventory(repo({ ...py, ...cfg }), 'propose', '--json'));
+    assert.equal(runnerOf(out, 'test_core.py'), 'pytest', Object.keys(cfg)[0]);
+    assert.equal(runnerOf(out, 'pkg/core_test.py'), 'pytest', Object.keys(cfg)[0]);
+    assert.deepEqual(out.runners[0].files.map((f) => f.titles), [['test_waits'], ['test_adds', 'TestCore']]);
+  }
+  const none = json(inventory(repo({ ...py, 'pyproject.toml': '[project]\nname = "x"\n' }), 'propose', '--json'));
+  assert.deepEqual(none.runners, [], 'a pyproject.toml with no [tool.pytest] detects nothing');
+  assert.equal(runnerOf(none, 'test_core.py'), undefined);
+});
+
+test('propose: two runners claiming one file at the same depth leave it unknown, naming both', () => {
+  const out = json(inventory(repo({ 'playwright.config.ts': 'export default {};\n', 'vitest.config.ts': '', 'src/a.spec.ts': '' }), 'propose', '--json'));
+  assert.equal(runnerOf(out, 'src/a.spec.ts'), 'unknown');
+  assert.deepEqual(out.unknown[0].claimedBy, ['playwright', 'vitest']);
+});
+
+/* ---- select ------------------------------------------------------------ */
+
+const INV = {
+  version: 1,
+  areas: [
+    {
+      id: 'checkout',
+      title: 'Checkout',
+      sources: [':(glob)src/checkout/**'],
+      features: [
+        { id: 'checkout.pay-card', title: 'Pay by card', status: 'working', tests: [{ runner: 'playwright', file: 'tests/checkout.spec.ts', grep: 'pays by card' }] },
+        { id: 'checkout.pay-later', title: 'Pay later', status: 'planned', tests: [{ runner: 'playwright', file: 'tests/later.spec.ts' }] },
+      ],
+    },
+    {
+      id: 'account',
+      title: 'Account',
+      sources: [':(glob)src/account/**'],
+      features: [{ id: 'account.login', title: 'Log in', status: 'working', tests: [{ runner: 'cypress', file: 'cypress/e2e/login.cy.js' }] }],
+    },
+  ],
+  unmapped: { tests: [], sources: [] },
+};
+function shop() {
+  return repo({
+    'e2e-features.json': `${JSON.stringify(INV, null, 2)}\n`,
+    'playwright.config.ts': "export default { testDir: './tests' };\n",
+    'cypress.config.js': '',
+    'src/checkout/pay.js': 'export const pay = 1;\n',
+    'src/account/login.js': 'export const login = 1;\n',
+    'tests/checkout.spec.ts': "test('pays by card', () => {});\n",
+    'tests/later.spec.ts': '',
+    'cypress/e2e/login.cy.js': '',
+  });
+}
+const files = (entries) => entries.map((e) => e.file);
+
+test('select BASE HEAD: a rename counts both paths; out of an area, and within one', () => {
+  const dir = shop();
+  const base = git(dir, 'rev-parse', 'HEAD');
+  fs.mkdirSync(path.join(dir, 'lib'));
+  git(dir, 'mv', 'src/checkout/pay.js', 'lib/pay.js');
+  git(dir, 'mv', 'src/account/login.js', 'src/account/signin.js');
+  const head = commit(dir, 'move pay, rename login');
+  const r = inventory(dir, 'select', base, head, '--json');
+  assert.equal(r.status, 1, r.stderr);
+  const out = json(r);
+  assert.deepEqual(out.changed, ['lib/pay.js', 'src/account/login.js', 'src/account/signin.js', 'src/checkout/pay.js']);
+  assert.deepEqual(out.run, [
+    { area: 'checkout', feature: 'checkout.pay-card', runner: 'playwright', file: 'tests/checkout.spec.ts', grep: 'pays by card' },
+    { area: 'account', feature: 'account.login', runner: 'cypress', file: 'cypress/e2e/login.cy.js' },
+  ]);
+  assert.deepEqual(files(out.review), ['tests/checkout.spec.ts', 'cypress/e2e/login.cy.js'], 'the areas changed, their tests did not');
+  assert.deepEqual(out.unmapped, ['lib/pay.js'], 'the old side of a rename within an area is mapped too');
+});
+
+test('select BASE HEAD: a planned feature is not regression coverage; an area whose test changed leaves review', () => {
+  const dir = shop();
+  const base = git(dir, 'rev-parse', 'HEAD');
+  write(dir, 'src/checkout/pay.js', 'export const pay = 2;\n');
+  write(dir, 'tests/checkout.spec.ts', "test('pays by card', () => { expect(2); });\n");
+  const head = commit(dir);
+  const r = inventory(dir, 'select', base, head, '--json');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const out = json(r);
+  assert.deepEqual(files(out.run), ['tests/checkout.spec.ts'], 'tests/later.spec.ts is planned');
+  assert.deepEqual(out.review, []);
+  assert.deepEqual(out.unmapped, [], 'a listed test file is mapped');
+});
+
+test('select --worktree: new files in a new folder are matched exactly, from any cwd; a test edit empties review', () => {
+  const dir = shop();
+  write(dir, 'src/account/sso/google.js', 'export const g = 1;\n');
+  write(dir, 'notes/todo.md', 'x\n');
+  const r = inventory(path.join(dir, 'src'), 'select', '--worktree', '--json');
+  assert.equal(r.status, 1, r.stderr);
+  const out = json(r);
+  assert.deepEqual(out.changed, ['notes/todo.md', 'src/account/sso/google.js']);
+  assert.deepEqual(files(out.run), ['cypress/e2e/login.cy.js']);
+  assert.deepEqual(files(out.review), ['cypress/e2e/login.cy.js']);
+  assert.deepEqual(out.unmapped, ['notes/todo.md'], 'a changed path no area claims');
+  fs.rmSync(path.join(dir, 'notes'), { recursive: true });
+  write(dir, 'cypress/e2e/login.cy.js', "it('logs in with google', () => {});\n");
+  const r2 = inventory(dir, 'select', '--worktree');
+  assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+  assert.match(r2.stdout, /^review \(0\)/m);
+  assert.match(r2.stdout, /^ {2}cypress cypress\/e2e\/login\.cy\.js {2}\(account \/ account\.login\)$/m);
+  assert.match(r2.stdout, /^unmapped \(0\)/m);
+});
+
+test('select: runs as a project copy beside gate.mjs, as a scaffolded project has it', () => {
+  const dir = shop();
+  for (const f of ['gate.mjs', 'inventory.mjs']) write(dir, `.claude/skills/test-suite/lib/${f}`, fs.readFileSync(path.join(LIB, f)));
+  commit(dir, 'skill');
+  write(dir, 'src/checkout/pay.js', 'export const pay = 3;\n');
+  const r = sh(dir, process.execPath, ['.claude/skills/test-suite/lib/inventory.mjs', 'select', '--worktree', '--json']);
+  assert.equal(r.status, 1, r.stderr);
+  assert.deepEqual(files(json(r).run), ['tests/checkout.spec.ts']);
+});
+
+/* ---- check ------------------------------------------------------------- */
+
+test('check: clean inventory exits 0; a missing test, a dead pathspec, an untested feature and an unlisted test are found', () => {
+  const dir = shop();
+  const clean = inventory(dir, 'check');
+  assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+  assert.equal(clean.stdout, '');
+  fs.rmSync(path.join(dir, 'tests/checkout.spec.ts'));
+  write(dir, 'tests/refund.spec.ts', "test('refunds', () => {});\n");
+  const inv = structuredClone(INV);
+  inv.areas[1].sources.push(':(glob)src/billing/**');
+  inv.areas[1].features.push({ id: 'account.sso', title: 'SSO', status: 'working', tests: [] });
+  write(dir, 'e2e-features.json', JSON.stringify(inv));
+  const r = inventory(dir, 'check');
+  assert.equal(r.status, 1, r.stderr);
+  assert.deepEqual(lines(r), [
+    { kind: 'missing-test', path: 'tests/checkout.spec.ts', area: 'checkout', feature: 'checkout.pay-card' },
+    { kind: 'dead-source', path: ':(glob)src/billing/**', area: 'account' },
+    { kind: 'untested-feature', path: 'e2e-features.json', area: 'account', feature: 'account.sso' },
+    { kind: 'unlisted-test', path: 'tests/refund.spec.ts' },
+  ]);
+});
+
+test('check: a draft from propose, written as is, checks clean', () => {
+  const dir = shop();
+  fs.rmSync(path.join(dir, 'e2e-features.json'));
+  write(dir, 'e2e-features.json', JSON.stringify(json(inventory(dir, 'propose', '--json')).draft));
+  const r = inventory(dir, 'check');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
+/* ---- usage and parse errors: exit 2 ------------------------------------ */
+
+test('exit 2: usage, an option as a revision, no inventory, bad JSON, a bad status, a path outside the repository', () => {
+  const dir = shop();
+  assert.equal(inventory(dir).status, 2);
+  assert.equal(inventory(dir, 'select', 'HEAD').status, 2);
+  assert.equal(inventory(dir, 'select', '--worktree', 'HEAD').status, 2);
+  assert.equal(inventory(dir, 'check', '--json').status, 2);
+  assert.equal(inventory(dir, 'propose', '--bogus').status, 2);
+  const opt = inventory(dir, 'select', 'HEAD', '--output=x');
+  assert.equal(opt.status, 2);
+  const outside = path.join(TMP, 'not-a-repo');
+  fs.mkdirSync(outside);
+  assert.match(inventory(outside, 'check').stderr, /not inside a git repository/);
+  const bad = (body, re) => {
+    write(dir, 'e2e-features.json', body);
+    const r = inventory(dir, 'select', '--worktree');
+    assert.equal(r.status, 2, `${body}: ${r.stdout}`);
+    assert.match(r.stderr, re);
+  };
+  bad('{', /does not parse as JSON/);
+  bad('{"version":2,"areas":[]}', /version must be 1/);
+  const inv = structuredClone(INV);
+  inv.areas[0].features[0].status = 'done';
+  bad(JSON.stringify(inv), /status must be working, broken or planned/);
+  for (const file of ['../outside.spec.ts', '/etc/passwd', 'tests/../../x.ts', '--exec=x']) {
+    const v = structuredClone(INV);
+    v.areas[0].features[0].tests[0].file = file;
+    bad(JSON.stringify(v), /must be a path inside the repository/);
+  }
+  fs.rmSync(path.join(dir, 'e2e-features.json'));
+  const none = inventory(dir, 'check');
+  assert.equal(none.status, 2);
+  assert.match(none.stderr, /no e2e-features\.json/);
+  const r = inventory(dir, 'select', '-x', 'HEAD');
+  assert.equal(r.status, 2);
+});
+
+/* ---- the inventory is read only as a regular file: exit 2, content-free --- */
+
+const REFUSED = /e2e-features\.json is not a regular file under 1 MB, so it is not read/;
+
+test('exit 2: a symlinked inventory is refused without reading it; the target content never reaches the output', () => {
+  const dir = shop();
+  const secretDir = path.join(TMP, `secret-${++count}`);
+  fs.mkdirSync(secretDir);
+  const SECRET = 'SECRET-k3y';
+  const target = path.join(secretDir, 'token.txt');
+  fs.writeFileSync(target, SECRET);
+  fs.rmSync(path.join(dir, 'e2e-features.json'));
+  fs.symlinkSync(target, path.join(dir, 'e2e-features.json'));
+  const outputs = [];
+  for (const args of [['select', '--worktree'], ['select', '--worktree', '--json'], ['select', 'HEAD', 'HEAD'], ['check']]) {
+    const r = inventory(dir, ...args);
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.stdout}${r.stderr}`);
+    assert.ok(!r.stdout.includes(SECRET) && !r.stderr.includes(SECRET), `${args.join(' ')} leaked the target: ${r.stdout}${r.stderr}`);
+    assert.ok(!r.stderr.includes(target), `${args.join(' ')} named the target path`);
+    assert.match(r.stderr, REFUSED);
+    outputs.push(r.stderr);
+  }
+  // A dangling link reads the same as a live one: the refusal says nothing of the target.
+  fs.rmSync(target);
+  const dangling = inventory(dir, 'check');
+  assert.equal(dangling.status, 2);
+  assert.equal(dangling.stderr, outputs[3]);
+});
+
+test('exit 2: a folder or an oversized file named e2e-features.json is refused; a regular one still reads', () => {
+  const dir = shop();
+  const file = path.join(dir, 'e2e-features.json');
+  assert.equal(inventory(dir, 'check').status, 0);
+  fs.writeFileSync(file, `${JSON.stringify(INV)}${' '.repeat(1 << 20)}\n`);
+  const over = inventory(dir, 'check');
+  assert.equal(over.status, 2, over.stdout + over.stderr);
+  assert.match(over.stderr, REFUSED);
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  const folder = inventory(dir, 'select', '--worktree');
+  assert.equal(folder.status, 2, folder.stdout + folder.stderr);
+  assert.match(folder.stderr, REFUSED);
+  fs.rmdirSync(file);
+  fs.writeFileSync(file, `${JSON.stringify(INV, null, 2)}\n`);
+  assert.equal(inventory(dir, 'check').status, 0);
+});
+
+test('exit 2: a FIFO named e2e-features.json is refused at once, never opened', { skip: process.platform === 'win32' && 'no mkfifo on Windows' }, () => {
+  const dir = shop();
+  const file = path.join(dir, 'e2e-features.json');
+  fs.rmSync(file);
+  const mk = sh(dir, 'mkfifo', [file]);
+  assert.equal(mk.status, 0, `mkfifo: ${mk.stderr}`);
+  // Opening a FIFO blocks until a writer comes; the timeout turns that hang into a failure.
+  const r = spawnSync(process.execPath, [INVENTORY, 'check'], { cwd: dir, encoding: 'utf8', env: ENV, timeout: 10_000 });
+  assert.equal(r.error, undefined, `the helper hung on the FIFO: ${r.error}`);
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, REFUSED);
+});

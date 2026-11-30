@@ -34,8 +34,10 @@ const KEY_FILES = [
   path.join('.claude', 'skills', 'test-suite', 'references', 'web-driver.md'),
   path.join('.claude', 'skills', 'test-suite', 'references', 'authoring-workflow.md'),
   path.join('.claude', 'skills', 'test-suite', 'references', 'audit-workflow.md'),
+  path.join('.claude', 'skills', 'test-suite', 'references', 'inventory-workflow.md'),
   path.join('.claude', 'skills', 'steward', 'SKILL.md'),
   path.join('.claude', 'skills', 'test-suite', 'lib', 'gate.mjs'),
+  path.join('.claude', 'skills', 'test-suite', 'lib', 'inventory.mjs'),
   path.join('.claude', 'skills', 'test-suite', 'hooks', 'commit-msg.sample'),
   path.join('.claude', 'skills', 'test-suite', 'hooks', 'ci-gate.yml.sample'),
   path.join('.claude', 'skills', 'test-suite', 'hooks', 'stop-notice.mjs'),
@@ -46,8 +48,10 @@ const KEY_FILES = [
   path.join('.agents', 'skills', 'test-suite', 'references', 'web-driver.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'authoring-workflow.md'),
   path.join('.agents', 'skills', 'test-suite', 'references', 'audit-workflow.md'),
+  path.join('.agents', 'skills', 'test-suite', 'references', 'inventory-workflow.md'),
   path.join('.agents', 'skills', 'steward', 'SKILL.md'),
   path.join('.agents', 'skills', 'test-suite', 'lib', 'gate.mjs'),
+  path.join('.agents', 'skills', 'test-suite', 'lib', 'inventory.mjs'),
   path.join('.agents', 'skills', 'test-suite', 'hooks', 'commit-msg.sample'),
   path.join('.agents', 'skills', 'test-suite', 'hooks', 'ci-gate.yml.sample'),
   path.join('.agents', 'skills', 'test-suite', 'hooks', 'stop-notice.mjs'),
@@ -145,7 +149,7 @@ test('an existing .agents/skills copy alone blocks the scaffold without force', 
 });
 
 test('suite_methodology serves the shipped references (single source, placeholders neutralized)', async () => {
-  for (const topic of ['overview', 'methodology', 'web', 'authoring', 'audit', 'all']) {
+  for (const topic of ['overview', 'methodology', 'web', 'authoring', 'audit', 'inventory', 'all']) {
     const res = await suiteMethodologyTool.handler({ topic });
     assert.ok(!res.isError, `topic ${topic} errored`);
     const text = res.content[0].text;
@@ -161,7 +165,8 @@ test('suite_methodology serves the shipped references (single source, placeholde
 const WEB_TERMS = /selector|DOM|storageState|session_login|[Pp]laywright|browser_|pageIntegrity|page-integrity|auth\.setup|\.\.\/fixture/;
 
 test('suite_methodology keeps the neutral topics free of browser terms', async () => {
-  for (const topic of ['methodology', 'audit']) {
+  // inventory is served to every driver and to projects with no suite at all.
+  for (const topic of ['methodology', 'audit', 'inventory']) {
     const text = (await suiteMethodologyTool.handler({ topic })).content[0].text;
     const hit = text.match(WEB_TERMS);
     assert.equal(hit, null, `${topic} topic carries the browser term ${hit?.[0]}`);
@@ -172,8 +177,14 @@ test('suite_methodology keeps the neutral topics free of browser terms', async (
   }
   const all = (await suiteMethodologyTool.handler({ topic: 'all' })).content[0].text;
   assert.ok(all.includes(web), 'all topic does not carry the web-driver text');
+  const inventory = (await suiteMethodologyTool.handler({ topic: 'inventory' })).content[0].text;
+  assert.ok(all.includes(inventory), 'all topic does not carry the inventory workflow');
+  for (const tok of ['e2e-features.json', 'propose', 'select', 'check']) {
+    assert.ok(inventory.includes(tok), `inventory topic missing ${tok}`);
+  }
   const unknown = await suiteMethodologyTool.handler({ topic: 'nope' });
   assert.ok(unknown.isError && /\|web\|/.test(unknown.content[0].text), 'unknown-topic error must list web');
+  assert.ok(/\|inventory\|/.test(unknown.content[0].text), 'unknown-topic error must list inventory');
 });
 
 /* ---- driver: browser | terminal | cli ---------------------------------- */
@@ -195,12 +206,14 @@ const NEUTRAL_FILES = ['e2e-suite.config.json', '.gitignore', path.join('.claude
       'SKILL.md',
       path.join('references', 'methodology.md'),
       path.join('references', 'audit-workflow.md'),
+      path.join('references', 'inventory-workflow.md'),
       path.join('lib', 'sandbox.sh'),
       path.join('lib', 'goldens.sh'),
       path.join('lib', 'cli-goldens.sh'),
       path.join('lib', 'mask.py'),
       path.join('lib', 'box.py'),
       path.join('lib', 'gate.mjs'),
+      path.join('lib', 'inventory.mjs'),
       path.join('hooks', 'commit-msg.sample'),
       path.join('hooks', 'ci-gate.yml.sample'),
       path.join('hooks', 'stop-notice.mjs'),

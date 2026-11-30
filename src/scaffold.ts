@@ -61,6 +61,8 @@ const NEUTRAL_MANIFEST: ReadonlyArray<{ dir: string; rel: string }> = [
   { dir: NEUTRAL_SKILL_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'SKILL.md') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'references', 'methodology.md') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'references', 'audit-workflow.md') },
+  // The feature inventory (e2e-features.json): its workflow and its helper, for every driver.
+  { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'references', 'inventory-workflow.md') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'sandbox.sh') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'goldens.sh') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'cli-goldens.sh') },
@@ -71,6 +73,7 @@ const NEUTRAL_MANIFEST: ReadonlyArray<{ dir: string; rel: string }> = [
   // The anti-loosening gate and coverage check (Stage 6). The hooks/ files are inert samples:
   // nothing here writes .git/hooks, .github/workflows or any hook settings file.
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'gate.mjs') },
+  { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'lib', 'inventory.mjs') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'hooks', 'commit-msg.sample') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'hooks', 'ci-gate.yml.sample') },
   { dir: SUITE_TEMPLATE_DIR, rel: path.join(TEST_SUITE_SKILL, 'hooks', 'stop-notice.mjs') },

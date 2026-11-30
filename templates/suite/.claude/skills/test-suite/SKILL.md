@@ -1,6 +1,6 @@
 ---
 name: test-suite
-description: "E2E regression suite for __PROJECT_NAME__ (scaffolded by e2e-proof-mcp suite_scaffold). Modes: run [spec|grep], author <what to cover>, audit [spec] (run e2e + fix test scripts only). Usage: /test-suite [mode] [args]"
+description: "E2E regression suite for __PROJECT_NAME__ (scaffolded by e2e-proof-mcp suite_scaffold). Modes: run [spec|grep], author <what to cover>, audit [spec] (run e2e + fix test scripts only), inventory [propose|select|check] (features by area -> tests to run after a change). Usage: /test-suite [mode] [args]"
 when_to_use: "After changing code, before claiming a fix works, when tests fail, when adding a feature with no test coverage, when a test failure needs TEST-DEFECT vs PRODUCT-BUG classification"
 ---
 
@@ -21,6 +21,7 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 | `run [spec\|--grep pattern]` | Run the suite (or a slice). Environment guard + session guard fire automatically. Always run from the PROJECT ROOT. |
 | `author <what to cover>` | Create or update a spec. Read [references/authoring-workflow.md](references/authoring-workflow.md) FIRST — live-page discovery before assertions, session opt-in decision, integrity default. |
 | `audit [spec ...]` | Run all/named specs, adjudicate every failure TEST-DEFECT vs PRODUCT-BUG, fix **e2e scripts only**. Read [references/audit-workflow.md](references/audit-workflow.md) FIRST. Product bugs are reported + handed off, never papered over. |
+| `inventory [propose\|select\|check]` | Build or use `e2e-features.json`: the project's working features by area, each pointing at the tests that already cover it, in whatever runner. `select` names the tests to run and to review after a change. Read [references/inventory-workflow.md](references/inventory-workflow.md) FIRST; the file is written only after the human confirms the draft. |
 
 ## Non-negotiable rules (condensed — full rationale in references/methodology.md and references/web-driver.md)
 
@@ -50,6 +51,9 @@ If this project already has e2e tests in another framework (Cypress, Jest, Vites
 pytest), use `suite_audit` with `reportPath` to audit them: it parses Playwright JSON,
 TAP (node --test, TAP 13/14) and check()-style pass/FAIL logs. Do not scaffold a
 parallel suite for a driver the project already covers.
+To pick which of those tests to run after a change, the `inventory` mode maps them in
+place (`e2e-features.json`): it lists each feature's tests where they already are, in
+their own runner, and moves or rewrites none of them.
 
 ## Project blanks (fill these in -- the scaffold cannot know them)
 
@@ -111,7 +115,10 @@ changes must fail on the parent and pass on the commit. Not part of pre-commit o
   methodology: session reuse (rule 4), the page-integrity gate (rule 5), live-page evidence
 - [references/authoring-workflow.md](references/authoring-workflow.md) -- before creating/updating any spec
 - [references/audit-workflow.md](references/audit-workflow.md) -- before running an audit
+- [references/inventory-workflow.md](references/inventory-workflow.md) -- before building or
+  updating `e2e-features.json`, and after a change to pick the tests to run and review
 - e2e-proof-mcp tools: `proof_run` (proof loop), `session_login` / `session_status`
-  (session), `suite_audit` (run + failure dossiers), `suite_methodology` (this playbook
+  (session), `suite_audit` (run + failure dossiers), `suite_select` (tests to run after a change, from
+  `e2e-features.json`), `suite_methodology` (this playbook
   on demand), `browser_navigate` -> `browser_snapshot` (live-page discovery)
 <!-- /origin -->
