@@ -854,6 +854,22 @@ test('suiteFiles: any other pathspec magic, or a glob this gate cannot read as g
   assert.equal(G.suiteEntry('a/../src/'), 'src');
 });
 
+test('suiteFiles: a plain entry holding *, ? or [ is unreadable, not a literal that silently matches nothing', () => {
+  // git reads a plain pathspec with wildcards as a glob; this gate reads a plain entry as a path. Rather
+  // than disagree with git, it refuses the entry, so the user writes :(glob)<pattern> and keeps the coverage.
+  for (const raw of ['scripts/test-*.mjs', 'tests/a?.spec.js', 'tests/[ab].spec.js', './tests/*', 'tests/**', 'a/../tests/*/']) {
+    assert.equal(G.suiteEntry(raw), null, raw);
+    assert.deepEqual(G.suiteFilesOf({ proof: { suiteFiles: ['tests', raw] } }), ['tests'], raw);
+  }
+  assert.equal(G.suiteEntry(':(glob)scripts/test-*.mjs'), ':(glob)scripts/test-*.mjs', 'the same pattern as a glob is read');
+  const d = repo({ config: { ...CONFIG, proof: { ...CONFIG.proof, suiteFiles: ['tests', 'scripts/test-*.mjs'] } } });
+  edit(d, 'src/lib.js', '2', '3');
+  commit(d);
+  const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(r.status, 1, `an unchanged list still holding it is reported: ${r.stdout}${r.stderr}`);
+  assert.ok(findings(r).some((x) => x.kind === 'self-disable' && x.path === 'e2e-suite.config.json' && !x.waived), r.stdout);
+});
+
 test('loosen: an unreadable suiteFiles entry is self-disable on every commit until it is gone', () => {
   const d = repo({ config: { ...CONFIG, proof: { ...CONFIG.proof, suiteFiles: ['tests', ':(exclude)tests/a.spec.js'] } } });
   edit(d, 'src/lib.js', '2', '3');

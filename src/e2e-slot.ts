@@ -312,6 +312,7 @@ function ensureDirs(): void {
 // ── tickets ─────────────────────────────────────────────────────────────────
 
 export type SlotVia = 'cli' | 'detached' | 'suite_audit' | 'proof_run';
+const VIAS: readonly string[] = ['cli', 'detached', 'suite_audit', 'proof_run'];
 
 export interface Ticket {
   id: string;
@@ -321,7 +322,7 @@ export interface Ticket {
   session?: string;
   cwd: string;
   command: string;
-  via: SlotVia;
+  via: SlotVia | 'unknown';
   enqueuedAt: string;
   acquiredAt?: string;
   /** This run's own max hold: waiters judge "overdue" by the holder's value, not theirs. */
@@ -338,9 +339,53 @@ export interface Ticket {
 }
 
 export const clamp = (s: string) => {
-  const flat = s.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  // Control characters, C1, the line and paragraph separators and the bidi controls: each would
+  // start a line, or reorder one, in the text other sessions are shown.
+  const flat = s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
   return flat.length > TEXT_MAX ? `${flat.slice(0, TEXT_MAX - 1)}…` : flat;
 };
+
+// ── shown: a value another process wrote, as status shows it ────────────────
+//
+// Both lanes' state files (tickets and claims, here and in src/render-lane.ts) are
+// written by other servers, of any version, in a shared directory. What they hold is
+// cleaned when it is READ for showing, whatever the writer did, by these helpers and
+// no others, so the two lanes cannot drift apart.
+
+/** Free text (a cwd, a command, a log path): clamp()'d, or '' when it is not a string. */
+export const shownText = (v: unknown): string => (typeof v === 'string' ? clamp(v) : '');
+/** A session id: its file-safe spelling ([\w.-], at most 80), or 'unknown'. */
+export const shownSession = (v: unknown): string => (typeof v === 'string' && v.replace(/[^\w.-]/g, '_').slice(0, 80)) || 'unknown';
+/**
+ * A time: only an ISO date as toISOString() writes it, given back in that form, else null.
+ * Date.parse alone is lenient (it reads "2026-01-01 <any text>"), so the shape is checked first.
+ */
+export const shownIso = (v: unknown): string | null => {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(v)) return null;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+};
+/** Whole seconds from a time shownIso() admitted to now, never negative; null when there is none. */
+export const secsSince = (iso: string | null | undefined, now: number): number | null =>
+  iso ? Math.max(0, Math.round((now - Date.parse(iso)) / 1000)) : null;
+
+/**
+ * A ticket as read from disk, its shown fields cleaned. pid, start, maxHoldMs and the
+ * child's are logic, not text, and are left to the checks that use them.
+ */
+function cleanTicket(t: Ticket): Ticket {
+  const acquiredAt = shownIso(t.acquiredAt);
+  return {
+    ...t,
+    ...(t.session ? { session: shownSession(t.session) } : { session: undefined }),
+    cwd: shownText(t.cwd),
+    command: shownText(t.command),
+    via: VIAS.includes(t.via) ? t.via : 'unknown',
+    enqueuedAt: shownIso(t.enqueuedAt) ?? '',
+    acquiredAt: acquiredAt ?? undefined,
+    log: t.log ? shownText(t.log) : undefined,
+  };
+}
 
 /** A new ticket id: enqueue time first, so the names sort into queue order. */
 export function newTicketId(now = Date.now()): string {
@@ -369,7 +414,7 @@ export function writeAtomic(file: string, body: string): void {
 function readTicket(id: string): Ticket | undefined {
   try {
     const t = JSON.parse(fs.readFileSync(ticketPath(id), 'utf8')) as Ticket;
-    return t && t.id === id && Number.isInteger(t.pid) ? t : undefined;
+    return t && t.id === id && Number.isInteger(t.pid) ? cleanTicket(t) : undefined;
   } catch {
     return undefined;
   }
@@ -799,7 +844,7 @@ export interface SlotRow {
   session?: string;
   cwd: string;
   command: string;
-  via: SlotVia;
+  via: SlotVia | 'unknown';
   log?: string;
   enqueuedAt: string;
 }
@@ -846,13 +891,13 @@ export async function slotStatus(now = Date.now()): Promise<SlotStatus> {
       ...row(t),
       slot,
       ...(t.acquiredAt ? { acquiredAt: t.acquiredAt } : {}),
-      heldSec: t.acquiredAt ? Math.round((now - Date.parse(t.acquiredAt)) / 1000) : 0,
+      heldSec: secsSince(t.acquiredAt, now) ?? 0,
       maxHoldSec: Math.round(t.maxHoldMs / 1000),
       overdue: isOverdue(t, now),
     })),
     waiting: v.tickets
       .filter((t) => !held.has(t.id))
-      .map((t, i) => ({ ...row(t), position: i + 1, waitingSec: Math.round((now - Date.parse(t.enqueuedAt)) / 1000) })),
+      .map((t, i) => ({ ...row(t), position: i + 1, waitingSec: secsSince(t.enqueuedAt, now) ?? 0 })),
   };
 }
 

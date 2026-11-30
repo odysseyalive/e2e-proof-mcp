@@ -107,7 +107,7 @@ test('parity: gate.mjs classify and src/change-paths.ts isTestSet agree, and DEF
   const patterns = ['src/*', 'src/**', 'abc/**', 'abcfile/**', 'abc', '**', '**/x.mjs', '**/*.mjs', '**/abc/**', 'a/**/b', 'a**b', 'a/**b', '***/x.mjs', 'a/*/*/b', '*/x.mjs',
     'scripts', 'scripts/test-?.mjs', 'scripts/test-??.mjs', 'scripts/test-*.mjs', 'scripts/test-*', 'scripts/**/test-*.mjs', '*.mjs', 'scripts/*test*'];
   for (const pat of patterns) for (const f of files) assert.equal(leaf.globMatch(pat, f), gate.globMatch(pat, f), `${pat} ~ ${f}`);
-  for (const raw of [':(exclude)x', ':(glob)a//b', ':(glob)x', 'a/./b/', ':(glob)a\\b']) assert.equal(leaf.normalizeSuiteEntry(raw), gate.suiteEntry(raw), raw);
+  for (const raw of [':(exclude)x', ':(glob)a//b', ':(glob)x', 'a/./b/', ':(glob)a\\b', 'scripts/test-*.mjs', 'src/?', 'a/[b]', 'a/./*/']) assert.equal(leaf.normalizeSuiteEntry(raw), gate.suiteEntry(raw), raw);
 });
 
 /* ---- box 5 in suite_audit ----------------------------------------------- */
