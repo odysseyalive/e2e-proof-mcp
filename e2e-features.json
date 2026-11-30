@@ -623,7 +623,9 @@
       "scripts/check-docs.mjs",
       "scripts/smoke.mjs",
       "scripts/scaffold-e2e.mjs",
-      "scripts/merge-deny.mjs"
+      "scripts/merge-deny.mjs",
+      ".env.example",
+      "e2e-suite.config.json"
     ]
   }
 }
