@@ -307,7 +307,11 @@ The cleanup never touches sessions saved for reuse (`session_login`, `session_so
 
 On 2026-11-25 several e2e suites from different Claude sessions ran at once on a 4-core laptop and locked it up: load average 16, CPU pressure around 50%. The browser queue in the [previous section](#sharing-the-browser-between-agents) only orders calls inside one server, there's one server per session, and a suite started from a shell never goes through any of them. So e2e-proof-mcp keeps one scheduler for the whole machine, shared by every server, every session and every shell, in plain files under `~/.local/state/playwright-mcp/e2e-slot/` (`XDG_STATE_HOME` is respected; `%LOCALAPPDATA%\playwright-mcp\state\e2e-slot` on Windows). It has two lanes.
 
-**The suite lane** runs one e2e suite at a time. Run suites through the wrapper:
+**The suite lane** runs one e2e suite at a time by default (`E2E_PROOF_MCP_E2E_SLOTS`, default 1). Set it to 2 to allow a second suite to run concurrently, gated by Linux kernel pressure-stall information (PSI). The second slot opens only while all four readings are within limits: `/proc/pressure/cpu` "some avg60" under 25, `MemAvailable` over 6 GiB, `/proc/pressure/memory` "full avg10" at most 1, and `/proc/pressure/io` "full avg60" at most 5. Any reading that is unreadable shuts the gate. The gate is re-read on every poll; when shut it admits nobody new and kills nobody. On a host without PSI (not Linux, or a kernel that lacks it) the second slot is disabled and one suite runs at a time. Each holder's command environment carries a 2-CPU container cap (`E2E_PROOF_MCP_E2E_CONTAINER_CPUS`); nothing in the server starts or caps a container, but a suite's own `docker run` or compose file can read it.
+
+`browser_status`'s `e2eSlot` reports the current state: `slots` is the configured count, `slotsOpen` is how many may hold right now (equals `slots` when the gate is open, 1 when it is shut), `slotsNote` says why in words when `slotsOpen` is under `slots`, `workersCap` is the Playwright workers cap (half the cores), and `containerCpus` is the advisory container CPU cap (2).
+
+Run suites through the wrapper:
 
 ```bash
 node ~/.local/share/e2e-proof-mcp/dist/index.js --slot -- npx playwright test tests/checkout.spec.ts --workers=1 --retries=0
@@ -329,7 +333,11 @@ It prints its queue position and the log path, then returns at once. A runner in
 
 **The render lane** covers every `browser_*` call and every page `web_fetch` renders, from every server on the machine. Half the cores can render at once, and one while a suite holds the suite lane. Renders never wait for a suite, only for a render slot, so short page checks keep going through a four-hour regression, and a subagent can drive the browser while its own work order's suite holds the slot without deadlocking against it. A slot is taken per call, inside the server's own queue turn, and released when the call ends. `web_fetch` gives it back while it waits on a bot-wall window. Sessions take turns, so one busy session can't starve the others. A call that has waited 10 minutes goes ahead anyway and says so, and any call that waited more than a second says how long and behind whom. Uncontended, taking and releasing a slot costs well under a millisecond on this laptop.
 
-`node dist/index.js --slot-status` prints both lanes: the suite holder (session or folder, command, how long, overdue or not) and its queue with detached runs' logs, then the render holders and waiters by session. `--browsers` and `browser_status` show the same. The limits are environment variables, all optional, listed in `.env.example`.
+Every granted render turn is logged to `log/turns.jsonl` under the render lane directory (one JSON line per turn, appended with `O_APPEND`). `browser_status`'s `renderLane.log` summarizes it: `turns` is the total on record, `waited` counts turns that waited 1 second or more, `unslotted` counts turns that ran without a slot after the wait ran out, and `waitSec` gives `p50`, `p95`, `max` and `total` in seconds (rounded to 0.1 s) over every turn on record across both generations. Past `E2E_PROOF_MCP_RENDER_LOG_MAX_BYTES` (default 1 MiB) the log is renamed to `turns.1.jsonl` and a new generation starts; at most two generations are kept. A missing or unreadable log is zeros, not an error.
+
+`browser_status`'s `queue` field is this server's own browser queue only (identified by `serverPid`): the running call and its age, waiter count and oldest wait, and the lease holder with idle and max time left. It is in-memory, so only the server answering the call reports it.
+
+`node dist/index.js --slot-status` prints both lanes: the suite holder (session or folder, command, how long, overdue or not) and its queue with detached runs' logs, then the render holders and waiters by session. `--browsers` and `browser_status` show the same. The limits are environment variables, all optional, listed in `.env.example` (except `E2E_PROOF_MCP_RENDER_LOG_MAX_BYTES`, which is not listed there yet).
 
 [&#8593; Back to contents](#contents)
 

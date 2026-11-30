@@ -33,9 +33,12 @@ const definition: Tool = {
     `after ${Math.round(idleMs() / 60_000)} min unused and when its server exits; the next call relaunches it. ` +
     'pendingWalls lists bot-wall windows web_fetch opened that wait on the human (host, opened at, cleared, ' +
     'fetches waiting); once cleared, retry those fetches. e2eSlot shows the machine-wide e2e suite slot: ' +
+    'slots (configured), slotsOpen (how many may hold now: equals slots when the pressure gate is open, ' +
+    '1 when it is shut), slotsNote (why, in words), workersCap, containerCpus (advisory, 2), ' +
     'holder (session/cwd, command, held for, overdue) and the queue; renderLane shows the machine-wide render ' +
     'slots every browser_* call and web_fetch render takes (holders, waiters by session) and a log summary of ' +
-    'recorded turns and their waits. Renders never wait for a suite. queue is THIS server\'s browser_* queue only ' +
+    'recorded turns and their waits (turns, waited 1s+, unslotted, wait p50/p95/max/total in seconds). ' +
+    'Renders never wait for a suite. queue is THIS server\'s browser_* queue only ' +
     '(serverPid): the running call and its age, waiter count and oldest wait, and the lease holder with idle and ' +
     'max time left.',
   inputSchema: { type: 'object', properties: {} },

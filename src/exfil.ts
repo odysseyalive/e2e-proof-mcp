@@ -198,6 +198,21 @@ export function wrapUntrusted(text: string, url: string): string {
   );
 }
 
+/**
+ * Project- or report-derived text printed OUTSIDE a fence (a suite_audit dossier header, a
+ * proof_run line, a suite_scaffold coexistence note). C0/C1 control characters, line and
+ * paragraph separators, and bidi embeddings, overrides and isolates become spaces, so the
+ * value cannot start a line of its own or reorder what follows; `<` and `>` are
+ * entity-encoded, so no spelling of the fence delimiter survives. The one filter for the
+ * three: a fix here reaches all of them.
+ */
+export function plainText(s: string): string {
+  return s
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 // ── alphabet signature ────────────────────────────────────────────────────────
 
 interface Pair {

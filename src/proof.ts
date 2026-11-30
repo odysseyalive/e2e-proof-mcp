@@ -71,7 +71,7 @@ import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { SlotError, acquireSlot, heldByAncestor, type SlotHandle } from './e2e-slot.js';
 import { DEFAULT_SUITE } from './change-paths.js';
 import { env } from './env.js';
-import { guardOutbound, wrapUntrusted } from './exfil.js';
+import { guardOutbound, plainText, wrapUntrusted } from './exfil.js';
 import { pathRefusal, realLanding } from './file-roots.js';
 import { SUITE_TEMPLATE_DIR } from './scaffold.js';
 import { taskkillTree } from './proctable.js';
@@ -649,8 +649,7 @@ interface AuditRead {
 }
 
 /** A line printed outside a fence: no control characters, no markup. */
-const plain = (s: string) =>
-  s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const plain = plainText;
 const clip = (s: string, n = 200) => {
   const p = plain(s);
   return p.length > n ? `${p.slice(0, n)}… (cut)` : p;
@@ -1521,10 +1520,12 @@ const busy = new Set<string>();
 export const proofRunDefinition: Tool = {
   name: 'proof_run',
   description:
+    'After a code change, run the full e2e suite and prove nothing broke. ' +
     "Run the project's e2e suite to an end and prove it: the configured command (e2e-suite.config.json proof.run) " +
     'through the machine-wide e2e slot, env.up/env.down around it, suite_audit on its report. A clean run writes a ' +
     'proof record under .e2e-proof/proof/. Failures come back as ids with quarantined dossiers; call again with ' +
-    'verdicts (TEST_DEFECT, PRODUCT_BUG, FLAKE) to route them. A verdict never makes a run green. Stdio only: it runs code.',
+    'verdicts (TEST_DEFECT, PRODUCT_BUG, FLAKE) to route them. A verdict never makes a run green. ' +
+    'Use to gate a commit on a green suite, or to verify a fix before claiming it works. Stdio only: it runs code.',
   inputSchema: {
     type: 'object',
     properties: {
