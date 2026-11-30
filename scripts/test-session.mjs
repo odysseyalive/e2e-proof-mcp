@@ -32,6 +32,13 @@ const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challenge
   await import('../dist/tools/session.js');
 const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
   await import('../dist/secrets.js');
+// Every top-level await stays here, above the first test. node:test ends the root, running
+// test.after (which closes the app server and deletes TMP), whenever the tests registered so
+// far have all finished. A filtered run finishes them at once, so an await further down
+// ran test.after before test.before's server was up, and the open server kept the process alive.
+const { validateProfileDirectory, copyProfileEssentials, sqliteCopyIntact, DEFAULT_PROFILE_DIRECTORY } =
+  await import('../dist/tools/session.js');
+const { DatabaseSync } = await import('node:sqlite');
 
 /** Read once, before any test fakes it, so a leaked fake is detectable. */
 const REAL_PLATFORM = process.platform;
@@ -1604,9 +1611,8 @@ test('session_status reports a COMPLETED capture, so an abandoned call is still 
 // Every test here points E2E_PROOF_MCP_CHROME_USER_DATA_DIR at a FIXTURE user-data-
 // dir, so nothing in this block ever reads the host's real Chrome profiles.
 
-const { validateProfileDirectory, copyProfileEssentials, sqliteCopyIntact, DEFAULT_PROFILE_DIRECTORY } =
-  await import('../dist/tools/session.js');
-const { DatabaseSync } = await import('node:sqlite');
+// validateProfileDirectory, copyProfileEssentials, sqliteCopyIntact, DEFAULT_PROFILE_DIRECTORY
+// and DatabaseSync are imported at the top of the file: see the note there.
 
 /** A tiny Chrome-shaped cookie DB whose one row names the profile it came from. */
 function fakeCookieDb(file, marker) {
