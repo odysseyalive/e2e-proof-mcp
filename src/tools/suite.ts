@@ -33,9 +33,18 @@ import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { productHasLiteral, readSuiteFilesLenient } from '../change-paths.js';
 import { SlotError, acquireSlot, capWorkers, heldByAncestor, holderEnv, type SlotHandle } from '../e2e-slot.js';
-import { wrapUntrusted } from '../exfil.js';
+import { plainText, wrapUntrusted } from '../exfil.js';
 import { runEnv } from '../run-env.js';
-import { addE2eScripts, DRIVERS, scaffold, SUITE_TEMPLATE_DIR, E2E_RUN_NOTE, type Driver } from '../scaffold.js';
+import {
+  addE2eScripts,
+  checkForeignSuites,
+  DRIVERS,
+  foreignSuiteNote,
+  scaffold,
+  SUITE_TEMPLATE_DIR,
+  E2E_RUN_NOTE,
+  type Driver,
+} from '../scaffold.js';
 import type { ToolContext } from '../tools.js';
 
 const SKILL_REFS = path.join(SUITE_TEMPLATE_DIR, '.claude', 'skills', 'test-suite');
@@ -64,18 +73,21 @@ text alone — unrelated bugs can share one banner. Full workflow: suite_methodo
 const scaffoldDefinition: Tool = {
   name: 'suite_scaffold',
   description:
-    'Scaffold a full e2e TEST SUITE + methodology pack into a project. The driver parameter ' +
-    'chooses what the suite drives: "browser" (the default) writes a Playwright config ' +
-    '(captured-session reuse, setup guard), enforcing page-integrity gate, report-only error ' +
-    'capture, session-isolation rules, and test:e2e / test:e2e:direct npm scripts; ' +
+    'Scaffold a full e2e TEST SUITE + methodology pack into a project. Use when a project has no e2e ' +
+    'tests. The driver parameter chooses what the suite drives: "browser" (the default) writes a ' +
+    'Playwright config (captured-session reuse, setup guard), enforcing page-integrity gate, ' +
+    'report-only error capture, session-isolation rules, and test:e2e / test:e2e:direct npm scripts; ' +
     '"terminal" and "cli" write the driver-neutral test-suite skill, the methodology ' +
     'and audit references, e2e-suite.config.json, the sandbox (lib/sandbox.sh), the shell ' +
     'library (lib/goldens.sh, lib/cli-goldens.sh, lib/mask.py, lib/box.py) and CLI goldens. ' +
     'Every driver writes an environment guard (project-defined test-mode commands in ' +
     'e2e-suite.config.json) and a project-local test-suite skill that teaches an AI to ' +
     'run/author/audit the suite, written to both .claude/skills/ (Claude Code) and ' +
-    '.agents/skills/ (Codex; Crush reads either). Writes only templates — no session ' +
-    'data, no credentials; all project specifics stay in the target repo.',
+    '.agents/skills/ (Codex; Crush reads either). ' +
+    'If the project already has a non-Playwright e2e setup (Cypress, Jest, pytest, etc.), ' +
+    'this tool refuses by default: use suite_audit to work within the existing suite, or ' +
+    'suite_select to pick tests from it after a change. ' +
+    'Writes only templates — no session data, no credentials; all project specifics stay in the target repo.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -107,7 +119,8 @@ const scaffoldDefinition: Tool = {
       force: {
         type: 'boolean',
         description:
-          'Overwrite existing files instead of refusing. WARNING: rewrites the whole template ' +
+          'Overwrite existing files instead of refusing, and scaffold beside a non-Playwright suite ' +
+          '(a Cypress, Jest, Vitest or pytest config) instead of refusing. WARNING: rewrites the whole template ' +
           'set, including files you have customized since scaffolding. Default false.',
       },
     },
@@ -123,10 +136,14 @@ async function scaffoldHandler(args: Record<string, unknown>): Promise<CallToolR
   const driver = (args.driver === undefined ? 'browser' : args.driver) as Driver;
 
   try {
+    // Never clash with a suite the project already has: refused unless force (src/scaffold.ts).
+    const foreign = await checkForeignSuites(out, force);
+    const beside = foreign.length ? `Scaffolded beside the existing suite (force: true). ${foreignSuiteNote(out, foreign)}\n\n` : '';
     const written = scaffold({ session, project, out, force, driver, templateDir: SUITE_TEMPLATE_DIR });
     if (driver !== 'browser') {
       // No Playwright install, login, or npm scripts: none of those files were written.
       const text =
+        beside +
         `Scaffolded the ${driver} test-suite skill + config into ${out}:\n` +
         written.map((rel) => `  ${rel}`).join('\n') +
         `\n\nNext steps:\n` +
@@ -146,6 +163,7 @@ async function scaffoldHandler(args: Record<string, unknown>): Promise<CallToolR
     }
     const scripts = addE2eScripts(out);
     const text =
+      beside +
       `Scaffolded the e2e suite + methodology pack into ${out}:\n` +
       written.map((rel) => `  ${rel}`).join('\n') +
       `\n\nNext steps:\n` +
@@ -176,9 +194,12 @@ const auditDefinition: Tool = {
     "Audit a project's e2e suite: run its Playwright suite (run: true), or parse an existing " +
     'report (reportPath) — Playwright JSON, TAP (node --test, TAP 13/14), or a check()-style ' +
     'log of "pass"/"FAIL" lines ending "N passed, M failed" — and get back per-failure dossiers (test, location, error, ' +
-    'attachment paths) plus the TEST-DEFECT vs PRODUCT-BUG adjudication rubric. Use when ' +
-    'tests fail and you must decide whether to fix the SCRIPT or report a real bug — the ' +
-    'audit discipline fixes e2e scripts only and never papers over product bugs. A run takes the ' +
+    'attachment paths) plus the TEST-DEFECT vs PRODUCT-BUG adjudication rubric. Use after a code ' +
+    'change to find out whether failures are caused by the change (PRODUCT-BUG) or by stale test ' +
+    'scripts (TEST-DEFECT), when tests fail and you need to decide whether to fix the script or ' +
+    'report a real bug. The audit discipline fixes e2e scripts only and never papers over product ' +
+    'bugs. Works alongside any existing test suite through reportPath (hand it the suite\'s own ' +
+    'report in any supported format). A run takes the ' +
     "machine-wide e2e slot first (one suite at a time across every session; the result says how long it waited) " +
     'and caps an explicit --workers in specs at the slot\'s workers cap. Do not run it while a run you started ' +
     'yourself (e2e-proof-mcp-slot) still holds the slot: it would wait behind you.',
@@ -286,10 +307,7 @@ const HEADER_MAX = 300;
  * `<` and `>` are entity-encoded, so no spelling of the fence delimiter survives.
  */
 const headerText = (v: unknown): string => {
-  const s = stripAnsi(String(v ?? ''))
-    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  const s = plainText(stripAnsi(String(v ?? '')));
   // A cut value says so: a silently shortened attachment path names a file that is not there.
   return s.length > HEADER_MAX ? `${s.slice(0, HEADER_MAX)}\u2026 (cut)` : s;
 };

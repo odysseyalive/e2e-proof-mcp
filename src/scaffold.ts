@@ -13,7 +13,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { plainText } from './exfil.js';
 
 const PLACEHOLDER = '__SESSION_NAME__';
 const PROJECT_PLACEHOLDER = '__PROJECT_NAME__';
@@ -136,6 +138,125 @@ function walk(dir: string, base: string = dir): string[] {
     else out.push(path.relative(base, abs));
   }
   return out;
+}
+
+/*
+ * A test suite the project already has (Issue 879c3dc5/i1, item 3): suite_scaffold must not
+ * clash with it. Which file names a runner config is decided in ONE place, the RUNNERS table
+ * in the server's own copy of lib/inventory.mjs (playwright, cypress, jest, vitest and pytest
+ * configs; pyproject.toml only with a [tool.pytest section). Its exported detect() is reused
+ * here, never copied, so "which runner owns this project" cannot mean two things.
+ */
+const INVENTORY_HELPER = path.join(SUITE_TEMPLATE_DIR, '.claude', 'skills', 'test-suite', 'lib', 'inventory.mjs');
+
+/**
+ * Folder levels below the target searched for a runner config: the target itself, then two levels
+ * down (tests/conftest.py, packages/web/jest.config.js). Files in a third-level folder are not seen.
+ */
+const FOREIGN_SCAN_DEPTH = 2;
+/** Directory entries looked at, at most: a bound on a target that is a huge tree. */
+const FOREIGN_SCAN_MAX = 20_000;
+
+/** A runner config found in the target: runner name from the RUNNERS table, path relative to the target. */
+export interface ForeignSuite {
+  runner: string;
+  config: string;
+}
+
+/**
+ * Files (and symlinks) under root as absolute, forward-slash paths, FOREIGN_SCAN_DEPTH folders deep.
+ * Breadth-first, so a big folder cannot spend the FOREIGN_SCAN_MAX entry budget before a shallower
+ * config is seen. Skips node_modules and dot-folders (.git, .venv) and never enters a symlinked
+ * folder. A folder it cannot read, or a target that does not exist yet, adds nothing.
+ */
+function scanFiles(root: string): string[] {
+  const out: string[] = [];
+  let level = [root];
+  let left = FOREIGN_SCAN_MAX;
+  for (let depth = 0; depth <= FOREIGN_SCAN_DEPTH && level.length; depth++) {
+    const next: string[] = [];
+    for (const dir of level) {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (--left < 0) return out;
+        const abs = path.join(dir, entry.name);
+        // A symlinked file counts by its name (detect() matches names; the only files it reads are
+        // pyproject.toml and playwright.config.*, never through a link), so a linked jest.config.js
+        // still refuses rather than failing open.
+        if (entry.isFile() || entry.isSymbolicLink()) out.push(abs.split(path.sep).join('/'));
+        else if (entry.isDirectory() && entry.name !== 'node_modules' && !entry.name.startsWith('.')) next.push(abs);
+      }
+    }
+    level = next;
+  }
+  return out;
+}
+
+/** Every non-Playwright runner config in out, by inventory.mjs's detect(). A Playwright one is this suite's own kind. */
+export async function foreignSuites(out: string): Promise<ForeignSuite[]> {
+  const { detect } = (await import(pathToFileURL(INVENTORY_HELPER).href)) as {
+    detect: (files: string[]) => { configs: { runner: string; config: string }[] };
+  };
+  // Absolute paths: detect() reads pyproject.toml and playwright.config.* by the path it is
+  // given, and this server's cwd is not the target.
+  const root = path.resolve(out);
+  return detect(scanFiles(root))
+    .configs.filter((c) => c.runner !== 'playwright')
+    .map((c) => ({ runner: c.runner, config: path.relative(root, c.config) }));
+}
+
+/** Configs the note lists by name, at most; the rest are a count. A bound on the result's size. */
+const FOREIGN_NOTE_MAX = 20;
+
+/** A path for the note: plainText (src/exfil.ts) first, then JSON-quoted so where it starts and ends is plain. */
+const shownPath = (p: string) => JSON.stringify(plainText(p));
+
+/**
+ * The note for a target that already has a non-Playwright suite; printed unfenced (suite_scaffold
+ * is in CUSTOM_TOOL_EXEMPTIONS). The paths are the project's own file names, so each goes through
+ * plainText, the filter suite_audit headers and proof_run lines use: control characters, line
+ * separators and bidi controls become spaces and `<` `>` are entity-encoded. Runner names come from
+ * inventory.mjs's fixed RUNNERS table.
+ */
+export function foreignSuiteNote(out: string, found: ForeignSuite[]): string {
+  const runners = [...new Set(found.map((f) => f.runner))].join(', ');
+  const more = found.length - FOREIGN_NOTE_MAX;
+  return (
+    `${shownPath(out)} already has a test suite (${runners}):\n` +
+    found
+      .slice(0, FOREIGN_NOTE_MAX)
+      .map((f) => `  ${f.runner}: ${shownPath(f.config)}`)
+      .join('\n') +
+    (more > 0 ? `\n  +${more} more` : '') +
+    `\nWork within it rather than beside it:\n` +
+    `  - suite_audit({ cwd, reportPath }) reads that suite's own report (Playwright JSON, TAP, or a\n` +
+    `    check()-style pass/FAIL log) and returns per-failure dossiers for TEST-DEFECT vs PRODUCT-BUG.\n` +
+    `  - suite_select({ cwd, worktree: true }) picks the tests a change selects from the feature\n` +
+    `    inventory, e2e-features.json, which maps tests in whatever runner they use\n` +
+    `    (suite_methodology { topic: "inventory" } shows how to build it).`
+  );
+}
+
+/**
+ * suite_scaffold's coexistence check, run before scaffold() writes anything. Refuses by default
+ * when the target has a non-Playwright suite (the user's rule is "never clash"); with force it
+ * returns what it found, for the result to say so. Returns [] for a target with none.
+ */
+export async function checkForeignSuites(out: string, force: boolean): Promise<ForeignSuite[]> {
+  const found = await foreignSuites(out);
+  if (found.length && !force) {
+    throw new Error(
+      `refusing to scaffold: ${foreignSuiteNote(out, found)}\n` +
+        `Nothing was written. To scaffold beside it anyway, call again with force: true; force also\n` +
+        `overwrites every file the scaffold would write that already exists (a root README.md, for one).`,
+    );
+  }
+  return found;
 }
 
 /**

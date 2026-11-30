@@ -939,7 +939,8 @@ function errorResult(
 const definition: Tool = {
   name: 'web_fetch',
   description:
-    'Fetch a URL via headless Playwright with full JS rendering (handles SPAs and PDFs). ' +
+    'Fetch a URL via headless Playwright with full JS rendering: local dev servers (localhost), ' +
+    'live sites, SPAs and PDFs. ' +
     'Replaces the built-in WebFetch tool. Returns readable main text plus author/date/publisher ' +
     'citation data (CSL-JSON, plus citation.image: the page\'s og:image / twitter:image lead image as an ' +
     'absolute URL, when it has one) and page-health status. Set links:true to also harvest outbound ' +

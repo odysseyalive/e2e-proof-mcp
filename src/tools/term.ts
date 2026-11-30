@@ -813,6 +813,9 @@ const NOT_A_JAIL =
 const startDefinition: Tool = {
   name: 'term_start',
   description:
+    'Launch a local program (CLI, TUI, interactive tool) for e2e testing in a sandboxed terminal. ' +
+    'Use after a code change to verify the program still works, to build golden-file regression ' +
+    'tests, or to test interactive flows. ' +
     'Start a terminal program live in a tmux server of its own, inside the test-suite sandbox (a fresh HOME, ' +
     'a private tmux socket, the project\'s injected clock), and return an opaque session id for term_stop. ' +
     'The project must have an e2e-suite.config.json (suite_scaffold, driver "terminal"); its sandbox section ' +

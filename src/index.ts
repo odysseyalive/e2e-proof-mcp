@@ -135,10 +135,16 @@ function buildInstructions(
         'TEST-DEFECT (fix the script) or PRODUCT-BUG (report it). When a project has no e2e tests, ' +
         'suite_scaffold builds a full suite (browser, terminal or CLI driver) + a project-local AI skill. ' +
         'Read suite_methodology FIRST. suite_audit parses Playwright JSON, TAP and check()-style reports. ' +
-        'proof_run runs the full suite, audits the report and writes a proof record; use it after a change ' +
-        'to prove the suite still passes. Fix scripts only; never paper over product bugs. ' +
+        'Fix scripts only; never paper over product bugs. ' +
         'After a code change, suite_select picks which existing tests to run and which to review, ' +
         'from the project\'s e2e-features.json; build it with suite_methodology { topic: "inventory" }.',
+    );
+  }
+  if (names.has('proof_run')) {
+    lines.push(
+      '',
+      'PROOF: proof_run runs the full suite, audits the report and writes a proof record; use it after a change ' +
+        'to prove the suite still passes.',
     );
   }
   if (names.has('movie_record')) {
@@ -304,7 +310,11 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
   suite_scaffold:
     'scaffoldHandler (src/tools/suite.ts) reports scaffold()’s written paths and fixed next-step ' +
     'prose over SUITE_TEMPLATE_DIR — this server’s own shipped templates, not fetched content — plus ' +
-    'addE2eScripts’ line about the project’s own package.json script keys.',
+    'addE2eScripts’ line about the project’s own package.json script keys. A target with a non-Playwright ' +
+    'suite adds foreignSuiteNote (src/scaffold.ts): runner names from inventory.mjs’s fixed RUNNERS table and, ' +
+    'at most 20 of them, the project’s own config file paths, each passed through plainText (src/exfil.ts: control, ' +
+    'line-separator and bidi characters become spaces, < and > are entity-encoded) and then JSON-quoted — ' +
+    'no browser, no page.',
   suite_audit:
     'The two site-authored spans are fenced by wrapUntrusted at their interpolation points in ' +
     'auditHandler (src/tools/suite.ts): stderrTail on the no-report throw, and each failure’s ' +
@@ -325,7 +335,7 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
   browser_lease_acquire:
     'acquireHandler (src/tools/lease.ts) returns the LeaseGrant BrowserQueue.grant builds (src/queue.ts): ' +
     'a random token, two limits, a fixed note, and the `holder` label. The label is model-written text ' +
-    'echoed to other callers, never page content; cleanHolder keeps it to 64 printable characters. ' +
+    'echoed to other callers, never page content; cleanHolder keeps it a slug of at most 32 characters. ' +
     'Errors are the queue’s own sentences built from labels this server chose and that same holder.',
   browser_status:
     'handler (src/tools/browsers.ts) serialises browserStatus() (src/lifetime.ts): pids, start ' +
