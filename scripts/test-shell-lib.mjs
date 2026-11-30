@@ -373,6 +373,48 @@ test('twin_up refuses a socket that is a hard link, and the server outside the r
   assert.match(own.stdout, /^up=1\nup=2\nup=3\nup=b$/m, `twin_up on its own socket\n${own.stderr}`);
 });
 
+test('twin_up checks the socket again after the old server exits, so a link swapped in during that wait reaches nothing outside the root', needsTmux, (t) => {
+  const { dir, run } = setup(t);
+  const out = path.join(dir, 'outside');
+  fs.mkdirSync(out, { mode: 0o700 });
+  const decoy = path.join(out, 'a');
+  let decoyPid = 0;
+  try {
+    const up = tmuxAt(decoy, '-f', '/dev/null', 'new-session', '-d', '-s', 'decoy', 'sleep 300');
+    assert.equal(up.status, 0, up.stderr);
+    decoyPid = Number(tmuxAt(decoy, 'display', '-p', '#{pid}').stdout.trim());
+    // The race opened on purpose: a tmux that, once, right after twin_up's kill-server (so while
+    // twin_up waits for the old server to go, after its first check), swaps in a link to OUT.
+    // First the folder: without the second check, the rm would delete the decoy's socket through
+    // it and new-session would start a server at OUT/a. Then a hard link in the socket's place.
+    const r = run(
+      `swap_on_kill() {
+         SWAP=$1
+         tmux() { command tmux "$@"; local rc=$?; [[ " $* " == *" kill-server "* ]] && { unset -f tmux; eval "$SWAP" && echo swapped; }; return $rc; }
+       }
+       d=$SANDBOX_ROOT/tmux-swap
+       twin_up "$d/a" "sleep 60" || exit 1
+       swap_on_kill 'mv "$d" "$d-old" && ln -s "$OUT" "$d"'
+       twin_up "$d/a" "sleep 60"; echo "folder=$?"
+       s=$SANDBOX_ROOT/tmux-hard/c
+       twin_up "$s" "sleep 60" || exit 1
+       swap_on_kill 'rm -f "$s" && ln "$OUT/a" "$s"'
+       twin_up "$s" "sleep 60"; echo "hard=$?"`,
+      { OUT: out },
+    );
+    ok(r);
+    assert.match(r.stdout, /^swapped\nfolder=1\nswapped\nhard=1$/m, `twin_up let a link swapped in during its wait through\n${r.stderr}`);
+    assert.deepEqual(sessionsAt(decoy), ['decoy'], 'twin_up ended or changed a tmux server outside the root');
+    assert.deepEqual(fs.readdirSync(out), ['a'], 'something was written or removed outside the root');
+    assert.match(r.stderr, /twin_up: \S*\/tmux-swap\/a became a link \(symbolic or hard\) or not a socket, or its folder a link, while its old server exited/);
+    assert.match(r.stderr, /twin_up: \S*\/tmux-hard\/c became a link \(symbolic or hard\)/);
+  } finally {
+    // The decoy by pid too: a twin_up that let the swap through leaves it with no socket to reach it by.
+    tmuxAt(decoy, 'kill-server');
+    if (decoyPid > 0) try { process.kill(decoyPid); } catch {}
+  }
+});
+
 // ── twin_up and a server still exiting: the restart waits for it to go ──
 
 test('twin_up restarts on a socket whose old server is slow to exit, and on one already exiting', needsTmux, (t) => {
