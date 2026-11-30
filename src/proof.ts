@@ -69,7 +69,7 @@ import path from 'node:path';
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { SlotError, acquireSlot, heldByAncestor, type SlotHandle } from './e2e-slot.js';
-import { DEFAULT_SUITE } from './change-paths.js';
+import { DEFAULT_SUITE, inSuiteFiles, normalizeSuiteEntry } from './change-paths.js';
 import { env } from './env.js';
 import { guardOutbound, plainText, wrapUntrusted } from './exfil.js';
 import { pathRefusal, realLanding } from './file-roots.js';
@@ -167,7 +167,7 @@ export interface ProofConfig {
   run: string[];
   /** Project-relative, when the suite writes its report to a fixed place. */
   report?: string;
-  /** Project-relative files or folders hashed into the proof record (default: test-looking paths). */
+  /** Project-relative files or folders, or `:(glob)` patterns, hashed into the proof record (default: test-looking paths). */
   suiteFiles?: string[];
   routes: { githubIssue: boolean; agentSay: boolean };
   env: { up: string; down: string; verifyUrl: string; verifyAbsent: string };
@@ -179,7 +179,7 @@ export interface ProofConfig {
  *   "proof": {
  *     "run": ["npx", "playwright", "test"],      argv, never a shell string; required
  *     "report": "test-results/last-run.json",    optional; else $E2E_PROOF_REPORT
- *     "suiteFiles": ["tests"],                   optional
+ *     "suiteFiles": ["tests"],                   optional; a path or ":(glob)<pattern>"
  *     "routes": { "githubIssue": false, "agentSay": false }
  *   }
  *
@@ -242,7 +242,10 @@ export function loadConfig(project: string): ProofConfig {
   if (proof.suiteFiles !== undefined) {
     if (!Array.isArray(proof.suiteFiles) || proof.suiteFiles.some((p) => typeof p !== 'string' || !p || path.isAbsolute(p) || /[\u0000-\u001f]/.test(p)))
       throw new ProofError(`${CONFIG_NAME}: proof.suiteFiles must be a list of project-relative paths.`);
-    suiteFiles = (proof.suiteFiles as string[]).map((p) => path.posix.normalize(p.replace(/\\/g, '/')).replace(/\/+$/, ''));
+    const entries = (proof.suiteFiles as string[]).map(normalizeSuiteEntry);
+    if (entries.some((p) => p === null))
+      throw new ProofError(`${CONFIG_NAME}: proof.suiteFiles takes paths and ":(glob)<pattern>" entries only (no other pathspec magic; no [, backslash, . or .. in a glob).`);
+    suiteFiles = entries as string[];
     if (suiteFiles.some((p) => p === '..' || p.startsWith('../')))
       throw new ProofError(`${CONFIG_NAME}: proof.suiteFiles may not leave the project.`);
   }
@@ -616,7 +619,7 @@ function treeFacts(project: string, suite: string[] | undefined): TreeFacts {
       const p = m[2];
       const wanted =
         p === CONFIG_NAME ||
-        (suite ? suite.some((s) => p === s || p.startsWith(`${s}/`)) : DEFAULT_SUITE.test(p));
+        (suite ? inSuiteFiles(p, suite) : DEFAULT_SUITE.test(p));
       if (wanted) suiteFiles[p] = m[1];
     }
     const status = git(project, ['status', '--porcelain', '-z', '--untracked-files=normal', '--', '.', `:(exclude)${PROOF_DIR}`]);

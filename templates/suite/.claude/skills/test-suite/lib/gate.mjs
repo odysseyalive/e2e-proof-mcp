@@ -13,14 +13,17 @@
  * line of stdout, { kind, path, line } plus `waived` when it is waived; callers word them.
  *
  * loosen: a change in the test set that makes a test weaker. The signals are FIXED and narrow:
- *   - dropped check: the file's count of `expect(`, `check `, `golden `, `settle `, `twins`
- *     falls; a test file is deleted (after rename pairing); `.skip`, `.fixme` or `|| true` added
+ *   - dropped check: the file's count of `expect(`, a node:assert call (`assert(`, `assert.x(`,
+ *     `t.assert.x(`), `check `, `golden `, `settle `, `twins` falls; a test file is deleted
+ *     (after rename pairing); `.skip`, `.fixme` or `|| true` added
  *   - widened regex: in a regex literal (/…/flags, or RegExp('…')) on a changed line, an anchor
  *     (^ or $) removed, `.*` or `.+` added, an `i` flag added, or `|` added
  *   - longer timeout: a number on a timeout / tries / retries line goes up
  *   - a loosened e2e-suite.config.json, read from BASE: a new mask, a lower integrity.mode, a
  *     new integrity.allow or errorCapture entry, fail4xx turned off, a name dropped from
- *     sandbox.refuseIfSet, any change to proof.suiteFiles, a surface dropped from
+ *     sandbox.refuseIfSet, any change to proof.suiteFiles (a widening too: coverage passes on any
+ *     test-set change, so a wider set can silence it) or an entry in it this gate cannot read
+ *     (flagged on every commit until it is gone), a surface dropped from
  *     changes.surfaces, the `features` key changed to anything but e2e-features.json (unset or
  *     pointed elsewhere) or left pointing off the root (any other non-empty string, in HEAD), or
  *     the config deleted
@@ -45,10 +48,15 @@
  * A waived finding is still printed: the trailer is an audit mark written by whoever
  * commits, not an authentication.
  *
- * Test set: proof.suiteFiles (prefixes) or, when the key is absent, DEFAULT_SUITE, plus
+ * Test set: proof.suiteFiles or, when the key is absent, DEFAULT_SUITE, plus
  * e2e-suite.config.json, e2e-features.json, playwright.config.*, .claude/skills/test-suite/** and
- * .agents/skills/test-suite/**. Product source: every other path. Keep DEFAULT_SUITE equal to
- * e2e-proof-mcp's own (a parity test checks it).
+ * .agents/skills/test-suite/**. Product source: every other path. A suiteFiles entry is a plain
+ * path (the path itself and everything under it) or a git glob pathspec, `:(glob)<pattern>`
+ * (`*` and `?` within a folder, `**` across folders, as git reads it; for example
+ * `:(glob)scripts/test-*.mjs`). Any other pathspec magic (`:(exclude)`, `:!`, `:(icase)`, ...),
+ * and a glob with `[`, `\`, `.`/`..` or an empty segment, matches nothing and is flagged (see
+ * suiteEntry). Keep DEFAULT_SUITE and this rule equal to e2e-proof-mcp's own src/change-paths.ts
+ * (a parity test checks them).
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -89,17 +97,95 @@ export function regularText(p) {
 }
 
 
-/** proof.suiteFiles as prefixes, or undefined when the key is absent or not a list. */
+const GLOB = ':(glob)';
+
+/**
+ * One proof.suiteFiles entry, normalized: a plain path (slashes forward, `.`/`..` folded, no
+ * trailing slash) or `:(glob)<pattern>` kept as written. null when this gate cannot read it the
+ * way git does: any other pathspec magic (`:(exclude)`, `:!`, `:^`, `:/`, `:(icase)`, a
+ * combination), a plain path that folds to one starting with `:`, or a glob pattern that is
+ * empty, absolute, holds `\`, `[` or a control character, or has an empty, `.` or `..` segment.
+ */
+export function suiteEntry(raw) {
+  if (raw.startsWith(':')) {
+    const g = raw.slice(GLOB.length);
+    const ok = raw.startsWith(GLOB) && g && !/[\\[\u0000-\u001f\u007f]/.test(g) && g.split('/').every((s) => s && s !== '.' && s !== '..');
+    return ok ? raw : null;
+  }
+  const p = path.posix.normalize(raw.replace(/\\/g, '/')).replace(/\/+$/, '');
+  return p.startsWith(':') ? null : p;
+}
+
+/** proof.suiteFiles normalized (an entry suiteEntry cannot read is left out), or undefined when the key is absent or not a list. */
 export function suiteFilesOf(cfg) {
   const v = cfg?.proof?.suiteFiles;
   if (!Array.isArray(v)) return undefined;
-  return v.filter((p) => typeof p === 'string' && p).map((p) => path.posix.normalize(p.replace(/\\/g, '/')).replace(/\/+$/, ''));
+  return v.filter((p) => typeof p === 'string' && p).map(suiteEntry).filter((p) => p !== null);
+}
+
+/** One path segment against one pattern segment: `*` any run, `?` one byte, the rest literal. */
+function segmentMatch(pat, s) {
+  let p = 0;
+  let i = 0;
+  let star = -1;
+  let mark = 0;
+  while (i < s.length) {
+    if (pat[p] === '*') {
+      star = p++;
+      mark = i;
+    } else if (p < pat.length && (pat[p] === '?' || pat[p] === s[i])) {
+      p++;
+      i++;
+    } else if (star >= 0) {
+      p = star + 1;
+      i = ++mark;
+    } else return false;
+  }
+  while (pat[p] === '*') p++;
+  return p === pat.length;
+}
+
+/**
+ * git's `:(glob)` pathspec (wildmatch with WM_PATHNAME, the pattern as suiteEntry admits it):
+ * the path equals the pattern or is under it, or it matches segment by segment, where `*` and `?`
+ * stay inside a segment and a segment of only `*`s (`**`) is zero or more folders (one or more at
+ * the end). Bytes, as git compares them. No regex: two pointers, no backtracking blow-up.
+ */
+export function globMatch(pattern, p) {
+  if (p === pattern || p.startsWith(`${pattern}/`)) return true;
+  const bytes = (s) => Buffer.from(s, 'utf8').toString('latin1').split('/');
+  const pat = bytes(pattern).map((s) => (/^\*{2,}$/.test(s) ? '**' : s));
+  if (pat[pat.length - 1] === '**') pat.splice(-1, 1, '*', '**');
+  const segs = bytes(p);
+  let k = 0;
+  let j = 0;
+  let star = -1;
+  let mark = 0;
+  while (j < segs.length) {
+    if (pat[k] === '**') {
+      star = k++;
+      mark = j;
+    } else if (k < pat.length && segmentMatch(pat[k], segs[j])) {
+      k++;
+      j++;
+    } else if (star >= 0) {
+      k = star + 1;
+      j = ++mark;
+    } else return false;
+  }
+  while (pat[k] === '**') k++;
+  return k === pat.length;
+}
+
+/** Whether a path is named by a normalized suiteFiles list: equal to or under a plain entry, or matching a glob. */
+export function inSuiteFiles(p, suiteFiles) {
+  return suiteFiles.some((s) => (s.startsWith(GLOB) ? globMatch(s.slice(GLOB.length), p) : p === s || p.startsWith(`${s}/`)));
 }
 
 /** 'test' or 'product', for a repository-relative path with forward slashes. */
 export function classify(p, suiteFiles) {
   if (FIXED_TEST_SET.some((r) => r.test(p))) return 'test';
-  const inSuite = suiteFiles ? suiteFiles.some((s) => p === s || p.startsWith(`${s}/`)) : DEFAULT_SUITE.test(p);
+  const inSuite = suiteFiles ? inSuiteFiles(p, suiteFiles) : DEFAULT_SUITE.test(p);
   return inSuite ? 'test' : 'product';
 }
 
@@ -181,7 +267,10 @@ function hunks(base, head, c) {
 }
 
 const count = (lines, re) => lines.reduce((k, l) => k + (l.text.match(re) ?? []).length, 0);
-const CHECK_TOKENS = /expect\(|\bcheck |\bgolden |\bsettle |\btwins\b/g;
+// node:assert counts as a call only: `assert(`, `assert.equal(`, `t.assert.ok(` once each; `import assert from …` never.
+// At most three `.name` links after `assert` (assert.strict.deepEqual( needs two): an unbounded chain is quadratic
+// on a crafted line (`.assert` repeated), since every `assert` in it would rescan the rest of the line.
+export const CHECK_TOKENS = /expect\(|\bassert(?:\.[A-Za-z_$][\w$]*){0,3}\s*\(|\bcheck |\bgolden |\bsettle |\btwins\b/g;
 const DISABLERS = /\.(skip|fixme)\b|\|\|\s*true\b/g;
 const TIMEOUT_LINE = /timeout|tries|retries/i;
 
@@ -268,7 +357,11 @@ function configFindings(base, head) {
     if (grew(ea[k], eb[k]) || (ea[k] === true && eb[k] !== true)) f.push(at('mask', `errorCapture.${k}`));
   }
   if (shrank(get(a, 'sandbox.refuseIfSet'), get(b, 'sandbox.refuseIfSet'))) f.push(at('mask', 'sandbox.refuseIfSet'));
-  if (JSON.stringify(get(a, 'proof.suiteFiles')) !== JSON.stringify(get(b, 'proof.suiteFiles'))) f.push(at('self-disable', 'proof.suiteFiles'));
+  // ANY change, a widening too: coverage passes when any test-set file changed, so a wider set can silence it. An entry
+  // suiteEntry cannot read matches nothing and is flagged on every commit until it is gone, as an off-root `features` is.
+  const sf = get(b, 'proof.suiteFiles');
+  const unread = Array.isArray(sf) && sf.some((p) => typeof p === 'string' && p && suiteEntry(p) === null);
+  if (unread || JSON.stringify(get(a, 'proof.suiteFiles')) !== JSON.stringify(sf)) f.push(at('self-disable', 'proof.suiteFiles'));
   if (shrank(get(a, 'changes.surfaces'), get(b, 'changes.surfaces'))) f.push(at('self-disable', 'changes.surfaces'));
   // Only the root inventory is watched (FIXED_TEST_SET, inventoryFindings) or read (coverage): unset or pointed elsewhere, per-area
   // coverage is off. A value left off the root (grandfathered, or kept after a waived move) is flagged on every commit until it is

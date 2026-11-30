@@ -35,7 +35,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { isTestSet, normalizeSuiteFiles, SUITE_CONFIG_NAME } from './change-paths.js';
+import { isTestSet, normalizeSuiteEntry, normalizeSuiteFiles, SUITE_CONFIG_NAME } from './change-paths.js';
 import { git, MemoryStore, PROOF_DIR, ProofError, proofLoop, writeServerFile, type RunState } from './proof.js';
 
 export const PROOF_RULE_LIMIT =
@@ -112,13 +112,18 @@ export async function proveTests(project: string, rev: string, signal?: AbortSig
 
   let suiteFiles: string[] | undefined;
   let configAtC = false;
+  let unread = false;
   try {
     const raw = git(project, ['cat-file', 'blob', `${commit}:${SUITE_CONFIG_NAME}`]);
     configAtC = true;
-    suiteFiles = normalizeSuiteFiles((JSON.parse(raw) as { proof?: { suiteFiles?: unknown } })?.proof?.suiteFiles);
+    const listed = (JSON.parse(raw) as { proof?: { suiteFiles?: unknown } })?.proof?.suiteFiles;
+    suiteFiles = normalizeSuiteFiles(listed);
+    unread = Array.isArray(listed) && listed.some((p) => typeof p === 'string' && !!p && normalizeSuiteEntry(p) === null);
   } catch {
     /* no config, or not JSON: DEFAULT_SUITE; the loop itself refuses a missing config */
   }
+  // An entry that cannot be read leaves the test set unknown: never a step toward PROVEN.
+  if (unread) return notProven('proof.suiteFiles has an entry that is neither a path nor a :(glob) pattern; the test set is unknown.');
   const parts = git(project, ['-c', 'core.quotepath=off', 'diff', '--name-status', '-z', '-M', '--no-ext-diff', '--no-textconv', parent, commit, '--']).split('\0');
   const changed: string[] = [];
   for (let i = 0; i < parts.length && parts[i]; ) {
