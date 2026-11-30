@@ -16,11 +16,14 @@
  *                       judgment stays with the calling model.
  *   suite_methodology — return the shipped playbook (single source: the same
  *                       reference files suite_scaffold writes).
+ *   suite_select      — read-only: run the server's own lib/inventory.mjs
+ *                       `select` on a project and return the tests a change
+ *                       selects from its e2e-features.json. Runs no test.
  *
  * Spec: /session-method (Consumer 2 extension). DEC-2026-07-04-suite-builder-tools.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -31,6 +34,7 @@ import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { productHasLiteral, readSuiteFilesLenient } from '../change-paths.js';
 import { SlotError, acquireSlot, capWorkers, heldByAncestor, holderEnv, type SlotHandle } from '../e2e-slot.js';
 import { wrapUntrusted } from '../exfil.js';
+import { runEnv } from '../run-env.js';
 import { addE2eScripts, DRIVERS, scaffold, SUITE_TEMPLATE_DIR, E2E_RUN_NOTE, type Driver } from '../scaffold.js';
 import type { ToolContext } from '../tools.js';
 
@@ -1063,6 +1067,221 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
 }
 
 /* ------------------------------------------------------------------ */
+/* suite_select                                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * suite_select runs the SERVER'S OWN lib/inventory.mjs (plan feature-inventory-2026-11-29,
+ * Step 5 and decision Q4), never the project's copy: a project needs nothing installed, and a
+ * project file can never choose the code that runs. The helper reads the project's git and its
+ * e2e-features.json and writes nothing; this tool adds the input checks below, a git
+ * environment that takes no optional locks, and the grouping. It starts no test runner.
+ *
+ * TRUST BOUNDARY. cwd, base and head come from the caller. PATH_ARGS (src/file-roots.ts)
+ * covers only filename/paths, so cwd is checked here. base/head are checked as commits the way
+ * gate.mjs treeOf checks a tree-ish, and only the resolved object names reach the helper.
+ */
+const INVENTORY_HELPER = path.join(SKILL_REFS, 'lib', 'inventory.mjs');
+const SELECT_TIMEOUT_MS = 60_000;
+const REV_MAX = 256;
+/** A full object name as `git rev-parse --verify` prints it: SHA-1 or SHA-256. */
+const OBJECT_NAME = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** No optional locks: `git status` must not refresh and rewrite the project's index. */
+const SELECT_GIT_ENV = { GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', PAGER: 'cat' };
+
+const selectDefinition: Tool = {
+  name: 'suite_select',
+  description:
+    "Read-only: which of a project's tests a change selects, from its e2e-features.json (features by area " +
+    'and the tests that cover them; build it with suite_methodology { topic: "inventory" }). Pass { cwd, base, ' +
+    'head } for the change between two commits, or { cwd, worktree: true } for HEAD against the working tree. ' +
+    "Runs this server's own copy of the inventory helper, so nothing needs installing. Returns the run set " +
+    'grouped by runner, the review set (tests of an area that changed while none of its tests did), the ' +
+    'changed paths no area claims, and for Playwright a ready `specs` list for suite_audit (relative to cwd). ' +
+    'Runs no test and writes nothing. A selected run is fast feedback, not proof: the full suite stays the proof.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      cwd: {
+        type: 'string',
+        description:
+          "Absolute path to a directory inside the project's git work tree (required). The helper works at the " +
+          'repository top level and reads e2e-features.json there, from disk, in both modes.',
+      },
+      base: {
+        type: 'string',
+        description: 'The commit the change starts from (a SHA, branch or tag naming a commit). With head; not with worktree.',
+      },
+      head: {
+        type: 'string',
+        description: 'The commit the change ends at. With base; not with worktree.',
+      },
+      worktree: {
+        type: 'boolean',
+        description: 'true: select for HEAD against the working tree (tracked changes plus untracked files). Not with base/head.',
+      },
+    },
+    required: ['cwd'],
+  },
+};
+
+class SelectInputError extends Error {}
+
+/** One read-only git call in `dir`, with the flags gate.mjs's git() pins; null on any failure. */
+function selectGit(dir: string, args: string[]): string | null {
+  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', ...args], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: runEnv(SELECT_GIT_ENV),
+    timeout: 10_000,
+    maxBuffer: 1024 * 1024,
+    windowsHide: true,
+  });
+  return r.error || r.status !== 0 ? null : r.stdout;
+}
+
+/** The caller's cwd, checked: an absolute, existing directory inside a git work tree. */
+function selectCwd(raw: unknown): { cwd: string; top: string } {
+  // Defends against a missing or non-string cwd: path.resolve('') would quietly become the SERVER's cwd.
+  if (typeof raw !== 'string' || !raw.trim()) throw new SelectInputError('cwd is required: an absolute path inside the project');
+  // Defends against a relative cwd, which would resolve against the server process's cwd, not the caller's project.
+  if (!path.isAbsolute(raw)) throw new SelectInputError(`cwd must be an absolute path: ${raw}`);
+  // Defends against a NUL byte, which no real path has and which truncates a path at the OS boundary.
+  if (raw.includes('\0')) throw new SelectInputError('cwd contains a NUL byte');
+  // suite_audit's precedent: defends against a file or a dangling path posing as the project directory.
+  const cwd = path.resolve(raw);
+  if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new SelectInputError(`cwd is not a directory: ${cwd}`);
+  // Defends against a cwd outside a git work tree (also a bare repo or the inside of .git): the helper reads its git.
+  const top = selectGit(cwd, ['rev-parse', '--show-toplevel'])?.trim();
+  if (!top) throw new SelectInputError(`cwd is not inside a git work tree: ${cwd}`);
+  return { cwd, top };
+}
+
+/** A caller's base/head, resolved to the full name of a COMMIT, or a SelectInputError. */
+function selectCommit(top: string, raw: unknown, which: 'base' | 'head'): string {
+  // Defends against a missing, non-string or empty value before git sees anything.
+  if (typeof raw !== 'string' || !raw) throw new SelectInputError(`${which} must be a non-empty string naming a commit`);
+  // Defends against option injection: a leading '-' is never read as a git option (treeOf's first guard).
+  if (raw.startsWith('-')) throw new SelectInputError(`${which} is not a commit: ${raw}`);
+  // Defends against control characters (NUL, newline) and an over-long value: no real revision has them.
+  if (raw.length > REV_MAX || /[\x00-\x1f\x7f]/.test(raw)) {
+    throw new SelectInputError(`${which} is not a commit: ${JSON.stringify(raw.slice(0, 80))}`);
+  }
+  // treeOf's resolution, with ^{commit} for ^{tree}: --verify -q names exactly one object, --end-of-options
+  // keeps the value an argument, and ^{commit} refuses a tree, a blob or a path (`HEAD:file`).
+  const sha = selectGit(top, ['rev-parse', '--verify', '-q', '--end-of-options', `${raw}^{commit}`])?.trim();
+  // Defends against anything git did not resolve to one full object name: only that name reaches the helper.
+  if (!sha || !OBJECT_NAME.test(sha)) throw new SelectInputError(`${which} is not a commit in ${top}: ${raw}`);
+  return sha;
+}
+
+interface SelectEntry {
+  area: string;
+  feature: string;
+  runner: string;
+  file: string;
+  grep?: string;
+}
+interface SelectResult {
+  changed: string[];
+  run: SelectEntry[];
+  review: SelectEntry[];
+  unmapped: string[];
+}
+
+/** `inventory.mjs select ... --json` at the repository top. Exit 0 and 1 are results; 2 is an error. */
+function runSelect(top: string, argv: string[], signal?: AbortSignal): Promise<SelectResult> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      process.execPath,
+      [INVENTORY_HELPER, 'select', ...argv, '--json'],
+      {
+        cwd: top,
+        shell: false, // explicit: argv is a fixed subcommand plus verified object names, and no shell sees it
+        windowsHide: true,
+        timeout: SELECT_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
+        env: runEnv(SELECT_GIT_ENV),
+        signal,
+      },
+      (err, stdout, stderr) => {
+        const code = err ? (err as NodeJS.ErrnoException).code : 0;
+        // The helper's contract: 0 = clean, 1 = the review set or unmapped is non-empty. Both are results.
+        if (!err || (code as unknown) === 1) {
+          try {
+            resolve(JSON.parse(stdout) as SelectResult);
+          } catch {
+            reject(new Error('suite_select: the inventory helper printed no JSON result'));
+          }
+          return;
+        }
+        if ((err as Error & { killed?: boolean }).killed) {
+          reject(new Error(`suite_select: the inventory helper timed out after ${SELECT_TIMEOUT_MS}ms`));
+          return;
+        }
+        // Exit 2 (usage, parse or git error) or a failed start. The message can quote the project's
+        // e2e-features.json (a parse error names a value), so it rides in a fence.
+        reject(
+          new Error(
+            `suite_select: the inventory helper refused (exit ${String(code)}). Its message is quarantined below.\n` +
+              wrapUntrusted(stripAnsi(stderr ?? '').slice(-2000), `inventory.mjs select (repository ${top})`),
+          ),
+        );
+      },
+    );
+  });
+}
+
+async function selectHandler(args: Record<string, unknown>, ctx?: ToolContext): Promise<CallToolResult> {
+  try {
+    const { cwd, top } = selectCwd(args.cwd);
+    // Defends against a mixed or empty call: exactly one of { cwd, base, head } or { cwd, worktree: true }.
+    if (args.worktree !== undefined && typeof args.worktree !== 'boolean') {
+      throw new SelectInputError('worktree must be true or false');
+    }
+    const worktree = args.worktree === true;
+    const hasRange = args.base !== undefined || args.head !== undefined;
+    if (worktree === hasRange) throw new SelectInputError('pass either { cwd, base, head } or { cwd, worktree: true }');
+    const argv = worktree ? ['--worktree'] : [selectCommit(top, args.base, 'base'), selectCommit(top, args.head, 'head')];
+    const result = await runSelect(top, argv, ctx?.signal);
+
+    const byRunner: Record<string, SelectEntry[]> = {};
+    for (const e of result.run) (byRunner[e.runner] ??= []).push(e);
+    // Playwright run-set files as suite_audit takes them: relative to the caller's cwd, which is where
+    // its playwright.config.* must be. A file outside cwd cannot be named from there, so it is listed apart.
+    const realCwd = fs.realpathSync(cwd);
+    const specs: string[] = [];
+    const outsideCwd: string[] = [];
+    for (const e of byRunner.playwright ?? []) {
+      const rel = path.relative(realCwd, path.join(top, e.file)).split(path.sep).join('/');
+      const into = rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) ? outsideCwd : specs;
+      if (!into.includes(rel)) into.push(rel);
+    }
+    const payload = {
+      repository: top,
+      mode: worktree ? 'worktree: HEAD against the working tree' : `commits: ${argv[0]} to ${argv[1]}`,
+      changed: result.changed.length,
+      run: byRunner,
+      review: result.review,
+      unmapped: result.unmapped,
+      specs,
+      ...(outsideCwd.length ? { specsOutsideCwd: outsideCwd } : {}),
+    };
+    const summary =
+      `suite_select: ${result.changed.length} changed path(s); run ${result.run.length} test(s) across ` +
+      `${Object.keys(byRunner).length} runner(s); review ${result.review.length}; unmapped ${result.unmapped.length}; ` +
+      `${specs.length} Playwright spec(s) for suite_audit { cwd, run: true, specs }. Nothing was run or written.\n` +
+      'A selected run is fast feedback, not proof: the full suite stays the proof. Read every test in the review ' +
+      'set and place every unmapped path in e2e-features.json. Area, feature, grep and file names below come from the project.';
+    // The body carries the project's own strings (area/feature ids, grep, paths), so it rides in a fence.
+    const body = wrapUntrusted(JSON.stringify(payload, null, 2), `suite_select (repository ${top})`);
+    return { content: [{ type: 'text', text: `${summary}\n\n${body}` }] };
+  } catch (err) {
+    return { content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], isError: true };
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* suite_methodology                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -1073,14 +1292,16 @@ const methodologyDefinition: Tool = {
     'suite_scaffold installs). Topics: "overview" (the suite skill front page), ' +
     '"methodology" (the driver-neutral lessons), "web" (the browser-only lessons: session ' +
     'reuse, the page-integrity gate, live-page evidence), "authoring" (create/edit a spec), ' +
-    '"audit" (classify failures, scripts-only fixes), "all". Use BEFORE creating, editing, or ' +
+    '"audit" (classify failures, scripts-only fixes), "inventory" (build and keep ' +
+    'e2e-features.json, the map of working features by area to the tests that cover them, ' +
+    'alongside any existing suite), "all". Use BEFORE creating, editing, or ' +
     'auditing e2e tests in any project.',
   inputSchema: {
     type: 'object',
     properties: {
       topic: {
         type: 'string',
-        enum: ['overview', 'methodology', 'web', 'authoring', 'audit', 'all'],
+        enum: ['overview', 'methodology', 'web', 'authoring', 'audit', 'inventory', 'all'],
         description: 'Which section to return (default "all").',
       },
     },
@@ -1093,12 +1314,14 @@ const TOPIC_FILES: Record<string, string[]> = {
   web: ['references/web-driver.md'],
   authoring: ['references/authoring-workflow.md'],
   audit: ['references/audit-workflow.md'],
+  inventory: ['references/inventory-workflow.md'],
   all: [
     'SKILL.md',
     'references/methodology.md',
     'references/web-driver.md',
     'references/authoring-workflow.md',
     'references/audit-workflow.md',
+    'references/inventory-workflow.md',
   ],
 };
 
@@ -1106,7 +1329,7 @@ async function methodologyHandler(args: Record<string, unknown>): Promise<CallTo
   try {
     const topic = String(args.topic ?? 'all');
     const files = TOPIC_FILES[topic];
-    if (!files) throw new Error(`unknown topic: ${topic} (overview|methodology|web|authoring|audit|all)`);
+    if (!files) throw new Error(`unknown topic: ${topic} (overview|methodology|web|authoring|audit|inventory|all)`);
     const text = files
       .map((rel) =>
         fs
@@ -1129,3 +1352,4 @@ async function methodologyHandler(args: Record<string, unknown>): Promise<CallTo
 export const suiteScaffoldTool = { definition: scaffoldDefinition, handler: scaffoldHandler };
 export const suiteAuditTool = { definition: auditDefinition, handler: auditHandler };
 export const suiteMethodologyTool = { definition: methodologyDefinition, handler: methodologyHandler };
+export const suiteSelectTool = { definition: selectDefinition, handler: selectHandler };

@@ -136,7 +136,9 @@ function buildInstructions(
         'suite_scaffold builds a full suite (browser, terminal or CLI driver) + a project-local AI skill. ' +
         'Read suite_methodology FIRST. suite_audit parses Playwright JSON, TAP and check()-style reports. ' +
         'proof_run runs the full suite, audits the report and writes a proof record; use it after a change ' +
-        'to prove the suite still passes. Fix scripts only; never paper over product bugs.',
+        'to prove the suite still passes. Fix scripts only; never paper over product bugs. ' +
+        'After a code change, suite_select picks which existing tests to run and which to review, ' +
+        'from the project\'s e2e-features.json; build it with suite_methodology { topic: "inventory" }.',
     );
   }
   if (names.has('movie_record')) {
@@ -315,6 +317,11 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
   suite_methodology:
     'methodologyHandler (src/tools/suite.ts) returns this server’s shipped playbook files, selected ' +
     'by the fixed TOPIC_FILES map under SUITE_TEMPLATE_DIR — no caller-supplied path, no page.',
+  suite_select:
+    'selectHandler (src/tools/suite.ts) returns a server-authored summary line of counts, then the inventory ' +
+    'helper\'s JSON result (area/feature ids, grep strings and paths from the project\'s e2e-features.json and ' +
+    'git) inside one wrapUntrusted fence; the helper\'s stderr on a refusal is fenced the same way. Input-check ' +
+    'errors are this server\'s sentences around the caller\'s own cwd/base/head. No browser, no page.',
   browser_lease_acquire:
     'acquireHandler (src/tools/lease.ts) returns the LeaseGrant BrowserQueue.grant builds (src/queue.ts): ' +
     'a random token, two limits, a fixed note, and the `holder` label. The label is model-written text ' +

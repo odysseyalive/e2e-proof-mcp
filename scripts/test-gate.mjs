@@ -189,6 +189,107 @@ test('loosen: pure tightening, shell pipes, $VARs, a rename and a new test are n
   assert.equal(rn.status, 0, `a moved spec is not "all checks dropped": ${rn.stdout}`);
 });
 
+const INV = {
+  version: 1,
+  areas: [
+    {
+      id: 'cli',
+      title: 'CLI',
+      sources: [':(glob)src/cli/**'],
+      features: [
+        { id: 'cli.greet', title: 'Greets; check the timeout', status: 'working', tests: [{ runner: 'playwright', file: 'tests/a.spec.js', grep: 'greets' }] },
+        { id: 'cli.help', title: 'Help', status: 'working', tests: [] },
+        { id: 'cli.color', title: 'Color', status: 'planned', tests: [] },
+      ],
+    },
+    { id: 'lib', title: 'Lib', sources: [':(glob)src/lib.js'], features: [{ id: 'lib.two', title: 'Two', status: 'working', tests: [{ runner: 'node', file: 'tests/run.sh' }] }] },
+  ],
+  unmapped: { tests: [], sources: [] },
+};
+/** A repo whose last commit adds e2e-features.json. */
+function invRepo() {
+  const d = repo();
+  write(d, 'e2e-features.json', `${JSON.stringify(INV, null, 2)}\n`);
+  commit(d, 'inventory');
+  return d;
+}
+/** Rewrite the work tree's e2e-features.json with `change` (it edits in place or returns a new one). */
+const inv = (change) => (d) => {
+  const v = JSON.parse(read(d, 'e2e-features.json'));
+  write(d, 'e2e-features.json', `${JSON.stringify(change(v) ?? v, null, 2)}\n`);
+};
+const cli = (v) => v.areas[0].features;
+
+test('loosen: removed coverage in e2e-features.json is self-disable; a product change does not explain it, a trailer does', () => {
+  const removals = [
+    ['a working feature dropped', inv((v) => void cli(v).splice(0, 1))],
+    ['a working feature with no test dropped', inv((v) => void cli(v).splice(1, 1))],
+    ['a test dropped from a working feature', inv((v) => void (cli(v)[0].tests = []))],
+    ["a test's grep changed", inv((v) => void (cli(v)[0].tests[0].grep = 'other'))],
+    ['a working feature turned broken', inv((v) => void (v.areas[1].features[0].status = 'broken'))],
+    ['the file deleted', (d) => fs.rmSync(path.join(d, 'e2e-features.json'))],
+  ];
+  for (const [what, change] of removals) {
+    const d = invRepo();
+    change(d);
+    commit(d);
+    const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+    assert.equal(r.status, 1, `${what}: ${r.stdout}${r.stderr}`);
+    const f = findings(r);
+    assert.equal(f.length, 1, `${what}: ${r.stdout}`);
+    assert.equal(f[0].kind, 'self-disable', what);
+    assert.equal(f[0].path, 'e2e-features.json', what);
+    assert.deepEqual(Object.keys(f[0]).sort(), ['kind', 'line', 'path'], what);
+  }
+  // Moved under a subfolder: the root file the gate reads is gone.
+  const mv = invRepo();
+  fs.mkdirSync(path.join(mv, 'sub'));
+  git(mv, 'mv', 'e2e-features.json', 'sub/e2e-features.json');
+  commit(mv);
+  assert.equal(gate(mv, 'loosen', 'HEAD~1', 'HEAD').status, 1, 'a moved inventory is a removed one');
+
+  const d = invRepo();
+  inv((v) => void cli(v).splice(0, 1))(d);
+  edit(d, 'src/lib.js', '2', '3');
+  commit(d);
+  const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+  assert.equal(r.status, 1, `a product change does not explain shrinking the inventory: ${r.stdout}`);
+  assert.ok(findings(r).every((x) => !x.waived));
+  const ok = gate(d, 'loosen', 'HEAD~1', 'HEAD', '--message-file', msgFile('drop greet\n\nTest-Loosening-OK: the greeting is gone\n'));
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(findings(ok), [{ kind: 'self-disable', path: 'e2e-features.json', line: 1, waived: 'Test-Loosening-OK' }]);
+});
+
+test('loosen: an e2e-features.json edit that keeps every working test is no finding', () => {
+  const edits = [
+    ['a title with check and timeout words changed', inv((v) => void (cli(v)[0].title = 'Greets'))],
+    ['keys reordered, titles dropped', inv((v) => ({ unmapped: v.unmapped, areas: v.areas.map((a) => ({ features: a.features.map((f) => ({ tests: f.tests.map((t) => ({ grep: t.grep, file: t.file, runner: t.runner })), status: f.status, id: f.id })), id: a.id })), version: 1 }))],
+    ['a feature moved to another area', inv((v) => void v.areas[1].features.push(cli(v).shift()))],
+    ['a feature and a test added', inv((v) => void (cli(v).push({ id: 'cli.new', status: 'working', tests: [{ runner: 'node', file: 'tests/run.sh' }] }), cli(v)[1].tests.push({ runner: 'node', file: 'tests/run.sh' })))],
+    ['a planned feature dropped', inv((v) => void cli(v).splice(2, 1))],
+    ['a planned feature turned working', inv((v) => void (cli(v)[2].status = 'working'))],
+  ];
+  for (const [what, change] of edits) {
+    const d = invRepo();
+    change(d);
+    commit(d);
+    const r = gate(d, 'loosen', 'HEAD~1', 'HEAD');
+    assert.equal(r.status, 0, `${what}: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout, '', what);
+  }
+  // A first inventory, and a repair of an unparsable one, have no baseline to shrink.
+  const first = repo();
+  write(first, 'e2e-features.json', '{"version": 1, "areas": []}\n');
+  commit(first);
+  assert.equal(gate(first, 'loosen', 'HEAD~1', 'HEAD').status, 0);
+  write(first, 'e2e-features.json', '{ not json');
+  commit(first);
+  assert.equal(gate(first, 'loosen', 'HEAD~1', 'HEAD').status, 2, 'an unparsable inventory at HEAD is an internal error');
+  write(first, 'e2e-features.json', '{"version": 1, "areas": []}\n');
+  commit(first);
+  assert.equal(gate(first, 'loosen', 'HEAD~1', 'HEAD').status, 0);
+});
+
 test('gate: a bad tree-ish or bad usage is an internal error (exit 2), never a finding', () => {
   const d = repo();
   for (const args of [['loosen', 'HEAD', 'nope'], ['loosen', 'HEAD'], ['frob', 'HEAD', 'HEAD'], ['loosen', '--worktree', 'HEAD', 'HEAD'], ['loosen', 'HEAD', 'HEAD', '--bogus']]) {
@@ -254,6 +355,110 @@ test('coverage --worktree: an uncommitted or untracked surface change with no te
   const e = gate(empty, 'coverage', '--worktree');
   assert.equal(e.status, 0);
   assert.equal(e.stdout, '');
+});
+
+/* ---- coverage per area, with the optional `features` key ------------- */
+
+const FEATURES = { ...CONFIG, features: 'e2e-features.json' };
+const T_CLI = { runner: 'playwright', file: 'tests/a.spec.js', grep: 'greets' };
+const T_LIB = { runner: 'node', file: 'tests/run.sh' };
+/** A repo whose config sets `features`, with `inventory` committed as e2e-features.json (none when null). */
+function featRepo({ config = FEATURES, inventory = INV } = {}) {
+  const d = repo({ config });
+  if (inventory) {
+    write(d, 'e2e-features.json', `${JSON.stringify(inventory, null, 2)}\n`);
+    commit(d, 'inventory');
+  }
+  return d;
+}
+/** Change src/cli and the lib area's test: the global rule is silent, the cli area's own tests did not change. */
+const cliAndLibTest = (d) => {
+  edit(d, 'src/cli/main.js', 'Hello world', 'Hello there');
+  edit(d, 'tests/run.sh', 'x=$HOME', 'x=$HOME\ny=1');
+};
+
+test('coverage with features: an area whose own tests did not change is a finding, even when another test did', () => {
+  const d = featRepo();
+  cliAndLibTest(d);
+  commit(d);
+  const r = gate(d, 'coverage', 'HEAD~1', 'HEAD');
+  assert.equal(r.status, 1, r.stderr);
+  assert.deepEqual(findings(r), [{ kind: 'coverage', path: 'src/cli/main.js', line: 0, area: 'cli', run: [T_CLI], review: [T_CLI] }]);
+  const w = gate(d, 'coverage', 'HEAD~1', 'HEAD', '--message-file', msgFile('reword\n\nNo-Test-Needed: copy only\n'));
+  assert.equal(w.status, 0);
+  assert.equal(findings(w)[0].waived, 'No-Test-Needed');
+  // The same change without `features`: today's global rule, which the lib test silences.
+  const g = repo();
+  cliAndLibTest(g);
+  commit(g);
+  assert.equal(gate(g, 'coverage', 'HEAD~1', 'HEAD').stdout, '');
+
+  // The area's own test changed: clean. lib changed with none of its tests: lib, and run names both areas.
+  edit(d, 'src/cli/main.js', 'Hello there', 'Hello again');
+  edit(d, 'tests/a.spec.js', '/^Hello world$/', '/^Hello again$/');
+  commit(d);
+  assert.equal(gate(d, 'coverage', 'HEAD~1', 'HEAD').stdout, '');
+  edit(d, 'src/cli/main.js', 'Hello again', 'Hello you');
+  edit(d, 'tests/a.spec.js', '/^Hello again$/', '/^Hello you$/');
+  edit(d, 'src/lib.js', '2', '3');
+  commit(d);
+  const l = gate(d, 'coverage', 'HEAD~1', 'HEAD');
+  assert.equal(l.status, 1);
+  assert.deepEqual(findings(l), [{ kind: 'coverage', path: 'src/lib.js', line: 0, area: 'lib', run: [T_CLI, T_LIB], review: [T_LIB] }]);
+
+  // Parity: the review and run sets are what inventory.mjs select gives for the same change.
+  const s = sh(d, process.execPath, [path.join(SKILL, 'lib', 'inventory.mjs'), 'select', 'HEAD~1', 'HEAD', '--json']);
+  assert.equal(s.status, 1, s.stderr);
+  const sel = JSON.parse(s.stdout);
+  const names = (list) => [...new Set(list.map((t) => `${t.file}|${t.grep ?? ''}`))].sort();
+  assert.deepEqual(names(findings(l).flatMap((f) => f.review)), names(sel.review));
+  assert.deepEqual(names(findings(l)[0].run), names(sel.run));
+});
+
+test('coverage with features: a test the change adds to its area counts; --worktree sees a test in a new folder', () => {
+  const d = featRepo();
+  edit(d, 'src/cli/main.js', 'Hello world', 'Hello there');
+  write(d, 'tests/cli-new.spec.js', "test('there', () => expect(1).toBe(1));\n");
+  inv((v) => void cli(v)[0].tests.push({ runner: 'playwright', file: 'tests/cli-new.spec.js' }))(d);
+  commit(d);
+  assert.equal(gate(d, 'coverage', 'HEAD~1', 'HEAD').stdout, '');
+
+  write(d, 'src/cli/flag.js', 'export const flag = "--x";\n');
+  const r = gate(d, 'coverage', '--worktree');
+  assert.equal(r.status, 1, r.stderr);
+  assert.deepEqual(findings(r).map((f) => [f.path, f.area]), [['src/cli/flag.js', 'cli']]);
+  write(d, 'tests/cli/flag.spec.js', "test('flag', () => expect(1).toBe(1));\n");
+  inv((v) => void cli(v)[0].tests.push({ runner: 'playwright', file: 'tests/cli/flag.spec.js' }))(d);
+  const c = gate(d, 'coverage', '--worktree');
+  assert.equal(c.status, 0, c.stdout);
+  assert.equal(c.stdout, '');
+});
+
+test('coverage with features: a surface no area claims keeps the global rule; an area with no test is still asked about', () => {
+  const docs = { id: 'docs', title: 'Docs', sources: [':(glob)src/docs/**'], features: [{ id: 'docs.page', title: 'Page', status: 'working', tests: [] }] };
+  const d = featRepo({ config: { ...FEATURES, changes: { surfaces: [':(glob)src/**'] } }, inventory: { ...INV, areas: [...INV.areas, docs] } });
+  write(d, 'src/other.js', '1\n');
+  write(d, 'src/docs/page.js', '1\n');
+  commit(d);
+  const r = gate(d, 'coverage', 'HEAD~1', 'HEAD');
+  assert.equal(r.status, 1, r.stderr);
+  assert.deepEqual(findings(r), [
+    { kind: 'coverage', path: 'src/docs/page.js', line: 0, area: 'docs', run: [], review: [] },
+    { kind: 'coverage', path: 'src/other.js', line: 0 },
+  ]);
+});
+
+test('coverage with features: no inventory, an empty key, or a key outside the repository is exactly today\'s rule', () => {
+  const none = featRepo({ inventory: null });
+  edit(none, 'src/cli/main.js', 'Hello world', 'Hello there');
+  commit(none);
+  assert.deepEqual(findings(gate(none, 'coverage', 'HEAD~1', 'HEAD')), [{ kind: 'coverage', path: 'src/cli/main.js', line: 0 }]);
+  for (const features of ['', '../e2e-features.json']) {
+    const d = featRepo({ config: { ...CONFIG, features } });
+    cliAndLibTest(d);
+    commit(d);
+    assert.equal(gate(d, 'coverage', 'HEAD~1', 'HEAD').stdout, '', `features: ${JSON.stringify(features)}`);
+  }
 });
 
 /* ---- the commit-msg hook sample, in a scratch repo only --------------- */
@@ -393,6 +598,36 @@ test('Stop notice: one {"systemMessage"} line and exit 0 when the condition hold
     assert.equal(g.status, 0);
     assert.equal(g.stdout, '');
   }
+});
+
+test('Stop notice with features: names the tests to run and to review; nothing staged, exit 0', () => {
+  const stop = path.join(HOOKS, 'stop-notice.mjs');
+  const d = featRepo();
+  cliAndLibTest(d);
+  const before = git(d, 'status', '--porcelain');
+  const r = sh(TMP, process.execPath, [stop], { input: JSON.stringify({ cwd: d, hook_event_name: 'Stop' }) });
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.split('\n').filter(Boolean);
+  assert.equal(lines.length, 1);
+  const out = JSON.parse(lines[0]);
+  assert.deepEqual(Object.keys(out), ['systemMessage']);
+  assert.match(out.systemMessage, /^Test notice: area cli changed \(src\/cli\/main\.js\) with none of its tests changed\./);
+  assert.match(out.systemMessage, /Tests to run: tests\/a\.spec\.js \(grep "greets"\)\./);
+  assert.match(out.systemMessage, /Tests to review, as they may now be out of date: tests\/a\.spec\.js \(grep "greets"\)\./);
+  assert.match(out.systemMessage, /No-Test-Needed/);
+  assert.equal(git(d, 'status', '--porcelain'), before, 'nothing was staged');
+
+  // Two areas and a surface no area lists, from a subfolder: one line naming them all.
+  const m = featRepo({ config: { ...FEATURES, changes: { surfaces: [':(glob)src/**'] } } });
+  edit(m, 'src/cli/main.js', 'Hello world', 'Hello there');
+  edit(m, 'src/lib.js', '2', '3');
+  write(m, 'src/other.js', '1\n');
+  const s = sh(TMP, process.execPath, [stop], { input: JSON.stringify({ cwd: path.join(m, 'src'), hook_event_name: 'Stop' }) });
+  assert.equal(s.status, 0, s.stderr);
+  const many = JSON.parse(s.stdout.split('\n').filter(Boolean)[0]).systemMessage;
+  assert.match(many, /^Test notice: areas cli, lib changed \(src\/cli\/main\.js\) with none of their tests changed\./);
+  assert.match(many, /Tests to run: tests\/a\.spec\.js \(grep "greets"\), tests\/run\.sh\./);
+  assert.match(many, /src\/other\.js is a user-visible surface no area lists/);
 });
 
 /* ---- the scaffold writes nothing live ---------------------------------- */

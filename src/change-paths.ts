@@ -5,9 +5,9 @@
  * never import proof.ts).
  *
  * Test set: proof.suiteFiles as prefixes (a path equal to one, or under it), or DEFAULT_SUITE
- * when the key is absent, plus FIXED inclusions: e2e-suite.config.json, playwright.config.*,
- * .claude/skills/test-suite/** and .agents/skills/test-suite/**. Product source: every other
- * tracked path. The scaffolded gate (templates/suite/.claude/skills/test-suite/lib/gate.mjs)
+ * when the key is absent, plus FIXED inclusions: e2e-suite.config.json, e2e-features.json,
+ * playwright.config.*, .claude/skills/test-suite/** and .agents/skills/test-suite/**. Product
+ * source: every other tracked path. The scaffolded gate (templates/suite/.claude/skills/test-suite/lib/gate.mjs)
  * carries the same rule for runs with no package installed; scripts/test-stale-literal.mjs
  * checks the two agree.
  */
@@ -23,7 +23,7 @@ export const SUITE_CONFIG_NAME = 'e2e-suite.config.json';
 /** Paths a test suite lives in, when the config names none. */
 export const DEFAULT_SUITE = /(^|\/)(tests?|e2e|specs?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
 
-const FIXED_TEST_SET = [/^e2e-suite\.config\.json$/, /^playwright\.config\.[^/]+$/, /^\.claude\/skills\/test-suite\//, /^\.agents\/skills\/test-suite\//];
+const FIXED_TEST_SET = [/^e2e-suite\.config\.json$/, /^e2e-features\.json$/, /^playwright\.config\.[^/]+$/, /^\.claude\/skills\/test-suite\//, /^\.agents\/skills\/test-suite\//];
 
 const CONFIG_MAX_BYTES = 256 * 1024;
 

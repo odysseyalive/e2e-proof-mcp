@@ -82,7 +82,7 @@ npm run gate
 
 ## What you get
 
-Forty-six tools total. Twenty-three are the wrapped `browser_*` set (navigate, snapshot, click, screenshot, and the rest). The twenty-three custom ones, grouped by what they do:
+Forty-eight tools total. Twenty-three are the wrapped `browser_*` set (navigate, snapshot, click, screenshot, and the rest). The twenty-five custom ones, grouped by what they do:
 
 **Browse and fetch.** `web_fetch` stealth-renders any URL and returns readable text with citation metadata and page-health data. See [Browse and fetch](#browse-and-fetch).
 
@@ -90,7 +90,7 @@ Forty-six tools total. Twenty-three are the wrapped `browser_*` set (navigate, s
 
 **Authenticated end-to-end tests.** `session_scaffold_tests` generates a deterministic Playwright E2E test suite wired to a captured session. See [Authenticated end-to-end tests](#authenticated-end-to-end-tests).
 
-**Test-suite builder.** `suite_scaffold`, `suite_audit`, `suite_methodology` carry a full e2e (end-to-end) test-suite methodology: scaffold, audit, playbook. See [Test-suite builder](#test-suite-builder).
+**Test-suite builder.** `suite_scaffold`, `suite_audit`, `suite_methodology`, `suite_select` carry a full e2e (end-to-end) test-suite methodology: scaffold, audit, playbook, and test selection from a committed feature inventory (`e2e-features.json`). After a code change, `suite_select` picks which existing tests to run and which to review; it works alongside any existing suite. See [Test-suite builder](#test-suite-builder).
 
 **Terminal and CLI testing.** `term_start`, `term_keys`, `term_shot`, `term_settle`, `term_stop` drive a program in a sandboxed terminal pane for testing command-line tools. See [Terminal and CLI testing](#terminal-and-cli-testing).
 
@@ -150,13 +150,14 @@ The generated config resolves the storageState from the same path `session_login
 
 ## Test-suite builder
 
-Beyond the basic scaffold, three `suite_*` tools carry a full, project-agnostic e2e methodology. It was distilled from running a large production regression suite, so an AI assistant can build, maintain, and audit test suites the same disciplined way in any project. All project specifics (fixtures, selectors, credentials, what "test mode" means) stay in the target repo; the server ships only templates, playbook text, and a report parser.
+Beyond the basic scaffold, four `suite_*` tools carry a full, project-agnostic e2e methodology. It was distilled from running a large production regression suite, so an AI assistant can build, maintain, and audit test suites the same disciplined way in any project. All project specifics (fixtures, selectors, credentials, what "test mode" means) stay in the target repo; the server ships only templates, playbook text, and a report parser.
 
 - **`suite_scaffold`** writes the pack into a project. `driver` picks what the suite drives: `browser` (the default), `terminal` or `cli`. Every driver gets an environment guard and the `test-suite` skill; `terminal` and `cli` get the sandbox (`lib/sandbox.sh`), the shell library (`lib/goldens.sh`, `lib/cli-goldens.sh`, `lib/mask.py`, `lib/box.py`), and CLI goldens; their MCP driver is the five `term_*` tools (stdio only). The shell library and CLI goldens require python3. For `browser` the pack is: Playwright config with captured-session reuse, an environment guard driven by `e2e-suite.config.json` (your test-mode up/down commands, with took-effect verification), an ENFORCING page-integrity gate (rendered server errors, leaked template tokens, `undefined`/`NaN` text fail the test), report-only error capture, session-isolation rules, plus a generated `test-suite` skill that teaches the AI the run/author/audit discipline for that project. The skill is written twice, to `.claude/skills/test-suite/` for Claude Code and `.agents/skills/test-suite/` for Codex, because neither reads the other's folder. Crush reads both and lists the skill once. Keep the two copies the same when you edit one.
 - **`suite_audit`** runs a project's Playwright suite (`run: true`) or parses an existing report (`reportPath`) in any of the three supported formats (Playwright JSON, TAP, or a check()-style pass/FAIL log), and returns per-failure dossiers plus the adjudication rubric. Every failure is classified TEST-DEFECT (fix the script) or PRODUCT-BUG (report and hand off; never relax an assertion to go green). The judgment stays with the model; the tool makes the evidence cheap and structured.
-- **`suite_methodology`** is the playbook on demand (`overview` / `methodology` / `web` / `authoring` / `audit`), served from the same files the scaffolder installs, so there is exactly one source of truth.
+- **`suite_select`** picks which of a project's existing tests to run after a code change and which to review, from a committed feature inventory (`e2e-features.json` at the project root: a map of working features by area to the tests that cover them). It returns the run set grouped by runner, the review set, the changed paths no area claims, and for Playwright a ready `specs` list for `suite_audit`. It runs no test, writes nothing, and needs nothing installed (the server runs its own helper copy). A selected run is fast feedback, not proof: the full suite stays the proof.
+- **`suite_methodology`** is the playbook on demand (`overview` / `methodology` / `web` / `authoring` / `audit` / `inventory`), served from the same files the scaffolder installs, so there is exactly one source of truth.
 
-`suite_scaffold`, `suite_audit` and `suite_methodology` are all available on the stdio surface.
+`suite_scaffold`, `suite_audit`, `suite_methodology` and `suite_select` are all available on the stdio surface.
 
 [&#8593; Back to contents](#contents)
 

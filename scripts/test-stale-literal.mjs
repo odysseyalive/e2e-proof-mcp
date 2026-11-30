@@ -81,10 +81,13 @@ test('parity: gate.mjs classify and src/change-paths.ts isTestSet agree, and DEF
   const paths = [
     'src/app.ts', 'src/app.test.ts', 'src/app.spec.mjs', 'lib/x.test.cjs', 'tests/a.spec.ts', 'test/run.sh', 'e2e/flow.ts',
     'spec/a.rb', 'specs/x.js', '__tests__/y.jsx', 'a/tests/z.py', 'contest/x.js', 'latest/x.ts', 'testing/x.ts', 'src/spec.ts',
-    'e2e-suite.config.json', 'sub/e2e-suite.config.json', 'playwright.config.ts', 'playwright.config.mjs', 'web/playwright.config.ts',
+    'e2e-suite.config.json', 'sub/e2e-suite.config.json', 'e2e-features.json', 'sub/e2e-features.json', 'playwright.config.ts', 'playwright.config.mjs', 'web/playwright.config.ts',
     '.claude/skills/test-suite/lib/gate.mjs', '.agents/skills/test-suite/SKILL.md', '.claude/skills/steward/SKILL.md',
     'tests', 'tests2/a.js', 'checks/run.sh', 'checks', 'checks/deep/x.sh', 'README.md', 'docs/tests.md',
   ];
+  // Agreement alone would pass two copies that are wrong the same way: the inventory is root-only.
+  assert.equal(gate.classify('e2e-features.json', undefined), 'test');
+  assert.equal(gate.classify('sub/e2e-features.json', undefined), 'product');
   for (const raw of [undefined, ['tests'], [], ['checks/', './checks'], ['e2e\\flows']]) {
     const tsSet = leaf.normalizeSuiteFiles(raw);
     const mjsSet = gate.suiteFilesOf(raw === undefined ? {} : { proof: { suiteFiles: raw } });

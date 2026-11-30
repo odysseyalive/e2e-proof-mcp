@@ -57,7 +57,7 @@ import {
   sessionAttachTool,
 } from './tools/session.js';
 import { sessionScaffoldTool } from './tools/scaffold.js';
-import { suiteScaffoldTool, suiteAuditTool, suiteMethodologyTool } from './tools/suite.js';
+import { suiteScaffoldTool, suiteAuditTool, suiteMethodologyTool, suiteSelectTool } from './tools/suite.js';
 import { leaseAcquireTool, leaseReleaseTool } from './tools/lease.js';
 import { browserStatusTool } from './tools/browsers.js';
 import {
@@ -81,6 +81,7 @@ const registry: CustomTool[] = [
   suiteScaffoldTool,
   suiteAuditTool,
   suiteMethodologyTool,
+  suiteSelectTool,
   leaseAcquireTool,
   leaseReleaseTool,
   browserStatusTool,
