@@ -22,7 +22,8 @@
  *     new integrity.allow or errorCapture entry, fail4xx turned off, a name dropped from
  *     sandbox.refuseIfSet, any change to proof.suiteFiles, a surface dropped from
  *     changes.surfaces, the `features` key changed to anything but e2e-features.json (unset or
- *     pointed elsewhere), or the config deleted
+ *     pointed elsewhere) or left pointing off the root (any other non-empty string, in HEAD), or
+ *     the config deleted
  *   - a shrunk e2e-features.json (self-disable): a `working` feature, or a test of one, that
  *     BASE lists and HEAD does not (dropped, renamed, or no longer `working`), an area's `sources`
  *     entry dropped, or the file gone
@@ -33,8 +34,9 @@
  * coverage: the diff touched a user-visible surface (a path matching changes.surfaces, git
  * pathspecs) and no test-set file changed. A `No-Test-Needed:` trailer waives it. No config,
  * or no surfaces: nothing to check, exit 0 with no output.
- *   With the optional `features` key naming an inventory (e2e-features.json) that BASE holds,
- *   the rule is per area instead: an area whose `sources` changed while none of its own tests
+ *   With the optional `features` key set to e2e-features.json (the root inventory, the only one
+ *   read; any other value is treated as unset) and BASE holding it, the rule is per area
+ *   instead: an area whose `sources` changed while none of its own tests
  *   (its `working` features' tests, as BASE or HEAD lists them) did is a finding
  *   { kind, path, line, area, run, review }: run is every test of every area the diff touched,
  *   review is this area's tests, which may now be out of date. A surface path no area claims
@@ -239,8 +241,11 @@ function configFindings(base, head) {
   if (shrank(get(a, 'sandbox.refuseIfSet'), get(b, 'sandbox.refuseIfSet'))) f.push(at('mask', 'sandbox.refuseIfSet'));
   if (JSON.stringify(get(a, 'proof.suiteFiles')) !== JSON.stringify(get(b, 'proof.suiteFiles'))) f.push(at('self-disable', 'proof.suiteFiles'));
   if (shrank(get(a, 'changes.surfaces'), get(b, 'changes.surfaces'))) f.push(at('self-disable', 'changes.surfaces'));
-  // Only the root inventory is watched (FIXED_TEST_SET, inventoryFindings): unset or pointed elsewhere, per-area coverage goes unwatched.
-  if (JSON.stringify(a.features) !== JSON.stringify(b.features) && b.features !== INVENTORY_NAME) f.push(at('self-disable', 'features'));
+  // Only the root inventory is watched (FIXED_TEST_SET, inventoryFindings) or read (coverage): unset or pointed elsewhere, per-area
+  // coverage is off. A value left off the root (grandfathered, or kept after a waived move) is flagged on every commit until it is
+  // the root; an empty one, the template's default, is unset.
+  const offRoot = typeof b.features === 'string' && b.features !== '' && b.features !== INVENTORY_NAME;
+  if (b.features !== INVENTORY_NAME && (offRoot || JSON.stringify(a.features) !== JSON.stringify(b.features))) f.push(at('self-disable', 'features'));
   return f;
 }
 
@@ -338,9 +343,9 @@ export function statusPaths(extra = []) {
   return out;
 }
 
-/** The inventory the config's `features` key names, parsed from `text`, or null: unset, outside the repository, absent, or not an inventory. */
-function inventoryOf(name, text) {
-  if (typeof name !== 'string' || !name || path.isAbsolute(name) || name.split(/[\\/]/).includes('..') || text === null) return null;
+/** The root e2e-features.json, parsed from `text`, or null: absent or not an inventory. */
+function inventoryOf(text) {
+  if (text === null) return null;
   try {
     const inv = JSON.parse(text);
     return inv && typeof inv === 'object' && Array.isArray(inv.areas) ? inv : null;
@@ -359,9 +364,8 @@ function areaTests(area) {
     .map((t) => ({ runner: typeof t.runner === 'string' ? t.runner : 'unknown', file: t.file, ...(typeof t.grep === 'string' && t.grep ? { grep: t.grep } : {}) }));
 }
 
-/** coverage with `features` set: one finding per area whose sources changed and whose own tests did not. */
+/** coverage with `features` set to the root: one finding per area whose sources changed and whose own tests did not. */
 function areaCoverage(base, cfg, inv, args, opts) {
-  const name = cfg.features;
   const suite = suiteFilesOf(cfg);
   let changed;
   let matching;
@@ -375,16 +379,16 @@ function areaCoverage(base, cfg, inv, args, opts) {
     changed = new Set(matching([]));
     let text = null;
     try {
-      text = fs.readFileSync(name, 'utf8');
+      text = fs.readFileSync(INVENTORY_NAME, 'utf8');
     } catch {
       /* gone from the work tree: BASE's list alone */
     }
-    later = inventoryOf(name, text);
+    later = inventoryOf(text);
   } else {
     const head = treeOf(args[1]);
     changed = new Set(changedPaths(base, head).flatMap((c) => [c.old, c.path]));
     matching = (s) => git(['diff', '--name-only', '-z', ...DIFF_FLAGS, base, head, '--', ...s]).split('\0').filter(Boolean);
-    later = inventoryOf(name, blob(head, name));
+    later = inventoryOf(blob(head, INVENTORY_NAME));
   }
   // Sources come from BASE only; HEAD may add tests to an area (a new test listed with the change), never move them out.
   const headAreas = new Map((later?.areas ?? []).filter((a) => a && typeof a === 'object').map((a) => [a.id, a]));
@@ -425,7 +429,8 @@ function coverage(args, opts) {
     base = treeOf(args[0]);
   }
   const { cfg } = configAt(base);
-  const inv = inventoryOf(cfg?.features, typeof cfg?.features === 'string' && cfg.features ? blob(base, cfg.features) : null);
+  // Only the root inventory: a `features` value off the root is unset here, and loosen reports it (configFindings).
+  const inv = cfg?.features === INVENTORY_NAME ? inventoryOf(blob(base, INVENTORY_NAME)) : null;
   if (inv) return areaCoverage(base, cfg, inv, args, opts);
   const surfaces = get(cfg, 'changes.surfaces');
   if (!Array.isArray(surfaces)) return 0;
