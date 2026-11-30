@@ -744,9 +744,18 @@ function ruleRepo(name, files) {
   git(dir, 'commit', '-q', '-m', 'base');
   return { dir, next: (more, msg = 'next') => (put(more), git(dir, 'add', '-A'), git(dir, 'commit', '-q', '-m', msg)) };
 }
+// The proof rule makes its worktrees in a fresh os.tmpdir() folder. Its runs get a temp dir of
+// this file's own, outside WORK and every project, so the leftover check sees only this file's
+// folders: the shared os.tmpdir() also holds a parallel gate's live e2e-proof-rule-* folders.
+const RULE_TMP = path.join(TMP, 'rule-tmp');
+fs.mkdirSync(RULE_TMP);
 const prove = (dir, ...args) =>
-  spawnSync(process.execPath, [PROOF_BIN, '--project', dir, '--prove-tests', ...args], { cwd: WORK, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: '' } });
-const ruleTemps = () => fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('e2e-proof-rule-'));
+  spawnSync(process.execPath, [PROOF_BIN, '--project', dir, '--prove-tests', ...args], {
+    cwd: WORK,
+    encoding: 'utf8',
+    env: { ...process.env, NODE_TEST_CONTEXT: '', TMPDIR: RULE_TMP, TMP: RULE_TMP, TEMP: RULE_TMP },
+  });
+const ruleTemps = () => fs.readdirSync(RULE_TMP).filter((f) => f.startsWith('e2e-proof-rule-'));
 function assertCleaned(dir) {
   assert.equal(git(dir, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 1, 'only the main worktree is left');
   assert.deepEqual(ruleTemps(), [], 'no proof-rule temp folder is left');
@@ -765,6 +774,10 @@ test('14. --prove-tests: a new test that fails on the parent and passes on HEAD 
   assert.match(r.stdout, /Limit: each side runs in a fresh detached worktree/);
   const kept = /run reports: (.*)\/\n/.exec(r.stdout)?.[1];
   assert.ok(kept && fs.existsSync(path.join(kept, 'parent-report.md')) && fs.existsSync(path.join(kept, 'head-report.md')), r.stdout);
+  assert.ok(
+    fs.readFileSync(path.join(kept, 'parent-report.md'), 'utf8').includes(`- project: ${path.join(RULE_TMP, 'e2e-proof-rule-')}`),
+    'the worktrees were made in RULE_TMP, so the leftover check reads the folder the rule really writes to',
+  );
   assert.equal(git(dir, 'status', '--porcelain', '--', '.', ':(exclude).e2e-proof'), '', 'the project tree is untouched');
   assertCleaned(dir);
 });

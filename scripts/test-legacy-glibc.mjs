@@ -434,9 +434,12 @@ test('a host that reports NO glibc version is treated as healthy at module load 
  * The directory names Playwright's `_validateHostRequirements` ldds, per browser
  * registry entry, read out of the pinned playwright-core bundle. Throws when the
  * call shape it looks for is gone: regex rot must fail this test, not pass it.
+ * The bundle is found by Node's module resolution, as executableDirName() and
+ * src/stealth.ts load it, not at REPO/node_modules: a worktree nested in a
+ * checkout has no node_modules of its own and resolves its parent's.
  */
 function validatedDirNames() {
-  const src = fs.readFileSync(path.join(REPO, 'node_modules', 'playwright-core', 'lib', 'coreBundle.js'), 'utf8');
+  const src = fs.readFileSync(createRequire(import.meta.url).resolve('playwright-core/lib/coreBundle'), 'utf8');
   const re = /this\._validateHostRequirements\(sdkLanguage,\s*([A-Za-z0-9_$]+)\.dir,\s*\[([^\]]*)\]/g;
   const out = new Map();
   for (const m of src.matchAll(re))
