@@ -31,6 +31,7 @@ import { secretInventory, secretsEnvValues } from './secrets.js';
 import { cleanStaleProfiles, closeBrowser } from './browser.js';
 import {
   armFileGuard,
+  rearmFileGuard,
   initUpstream,
   getUpstream,
   closeUpstream,
@@ -703,7 +704,10 @@ export function createOutwardServer(
         const turn = await takeRender(name, { signal: ctx.signal, progress: ctx.progress });
         renderWait = renderNote(turn);
         try {
+          // Every call, not only one naming a file: URL: a call can remove the
+          // guard's route, and a page's own links name no URL here (src/upstream.ts).
           if (opensFile) await armFileGuard();
+          else await rearmFileGuard();
           const call = () => upstreamOf().callTool({ name, arguments: forward });
           // A dev server started a moment ago may not be listening yet (src/loopback-wait.ts).
           const out =

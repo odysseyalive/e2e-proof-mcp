@@ -598,6 +598,17 @@
               "file": "scripts/test-instructions-cap.mjs"
             }
           ]
+        },
+        {
+          "id": "core.file-guard-rearm",
+          "title": "Call handler re-arms the file: guard",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-file-roots.mjs"
+            }
+          ]
         }
       ]
     }

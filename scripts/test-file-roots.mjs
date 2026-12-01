@@ -399,6 +399,57 @@ function tree(w, r) {
   return yml ? fs.readFileSync(path.join(w.project, yml), 'utf8') : text(r);
 }
 
+// ── the guard after a call removes it (2026-11-30) ─────────────────────────────
+// browser_run_code_unsafe running page.context().unrouteAll() took the guard's
+// route off, and the guard never came back: it was trusted as installed for the
+// context's life. It is now put back before every browser_* call once armed.
+// What reads the context's routes is the server's own run_code tool; `_routes`
+// is Playwright's private list, so its absence fails the read rather than passing.
+
+const UNROUTE_ALL = 'async (page) => { await page.context().unrouteAll(); return "unrouted"; }';
+const FILE_ROUTES =
+  'async (page) => { const r = page.context()._routes; if (!Array.isArray(r)) throw new Error("no _routes"); return r.filter((h) => h.matches("file:///x")).length; }';
+
+/** How many of the context's routes a file: request would meet. */
+async function fileRoutes(s) {
+  const r = await s.call('browser_run_code_unsafe', { code: FILE_ROUTES });
+  assert.ok(!r.isError, text(r));
+  const n = /### Result\s+(\d+)/.exec(text(r))?.[1];
+  assert.ok(n !== undefined, `a count in the result: ${text(r)}`);
+  return Number(n);
+}
+
+async function unrouteAll(s) {
+  const r = await s.call('browser_run_code_unsafe', { code: UNROUTE_ALL });
+  assert.match(text(r), /unrouted/, text(r));
+}
+
+/** The world, with a marker on the out-of-root page that no other page shows. */
+function walledWorld() {
+  const w = world();
+  fs.writeFileSync(path.join(w.outside, 'secret.html'), '<title>secret</title><p>SECRET-MARK-5d2</p>');
+  w.secret = pathToFileURL(path.join(w.outside, 'secret.html')).href;
+  return w;
+}
+
+// First of the real tests: arming is for the process's life, and nothing before
+// this in the file arms it (every file: URL the stub tests send is refused).
+test('real: a server that never opened a file: page installs no route (the HTTP cache stays on)', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+  const w = world();
+  const page = http.createServer((_q, res) => res.end('<title>dev page</title>'));
+  await new Promise((r) => page.listen(0, '127.0.0.1', r));
+  const s = await realServer(w);
+  try {
+    const nav = await s.call('browser_navigate', { url: `http://127.0.0.1:${page.address().port}/` });
+    assert.ok(!nav.isError, text(nav));
+    await s.call('browser_snapshot', {});
+    assert.equal(await fileRoutes(s), 0, 'no file: route on a server that never opened a file: page');
+  } finally {
+    page.close();
+    await s.close();
+  }
+});
+
 test('real: file:// inside the project opens; outside, through a symlink, /etc/passwd and a link out stay blocked', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
   const w = world();
   const s = await realServer(w);
@@ -465,6 +516,63 @@ test('real: the page-side guard refuses a stdio page\'s in-root link to every tu
       const reached = /Page URL: file:\S*linked\.html/.test(text(click));
       assert.equal(reached, trust === 'stdio', `${trust ?? 'no tier'}: ${text(click)}`);
     }
+  } finally {
+    await s.close();
+  }
+});
+
+// The real exposure: after the route is gone, the next call names no file: URL
+// at all, so nothing but the page-side guard sees where the page goes.
+test('real: after unrouteAll() the guard is back for a call that names no file: URL (a page\'s link out of the root)', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+  const w = walledWorld();
+  fs.writeFileSync(path.join(w.project, 'door.html'), `<title>door</title><a href="${w.secret}">out</a>`);
+  const s = await realServer(w);
+  try {
+    const open = await s.call('browser_navigate', { url: pathToFileURL(path.join(w.project, 'door.html')).href });
+    assert.ok(!open.isError, text(open));
+    const ref = /link "out" \[ref=(\w+)\]/.exec(tree(w, await s.call('browser_snapshot', {})))?.[1];
+    assert.ok(ref, 'the link out is in the snapshot');
+    await unrouteAll(s);
+    const click = await s.call('browser_click', { element: 'out link', target: ref });
+    assert.doesNotMatch(text(click), /Page URL: file:\S*secret\.html/, text(click));
+    assert.doesNotMatch(tree(w, await s.call('browser_snapshot', {})), /SECRET-MARK/);
+  } finally {
+    await s.close();
+  }
+});
+
+test('real: after unrouteAll() a navigation is still guarded: out of the root refused, and an in-root page\'s out-of-root frame refused', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+  const w = walledWorld();
+  fs.writeFileSync(path.join(w.project, 'framed.html'), `<title>framed</title><p>FRAMED-MARK-0a4</p><iframe src="${w.secret}"></iframe>`);
+  const s = await realServer(w);
+  try {
+    const open = await s.call('browser_navigate', { url: pathToFileURL(path.join(w.project, 'inside.html')).href });
+    assert.ok(!open.isError, text(open));
+    await unrouteAll(s);
+    const out = await s.call('browser_navigate', { url: w.secret });
+    assert.ok(out.isError, `${w.secret} must be refused`);
+    assert.doesNotMatch(text(out), /SECRET-MARK/);
+    const framed = await s.call('browser_navigate', { url: pathToFileURL(path.join(w.project, 'framed.html')).href });
+    assert.ok(!framed.isError, text(framed));
+    const snap = tree(w, await s.call('browser_snapshot', {}));
+    assert.match(snap, /FRAMED-MARK/, 'the in-root page itself opened');
+    assert.doesNotMatch(`${text(framed)}\n${snap}`, /SECRET-MARK/);
+  } finally {
+    await s.close();
+  }
+});
+
+test('real: once armed, every call puts back exactly one file: route: none pile up, and one comes back after unrouteAll()', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+  const w = world();
+  const inside = pathToFileURL(path.join(w.project, 'inside.html')).href;
+  const s = await realServer(w);
+  try {
+    await s.call('browser_navigate', { url: inside });
+    for (let i = 0; i < 3; i++) await s.call('browser_snapshot', {});
+    await s.call('browser_navigate', { url: inside });
+    assert.equal(await fileRoutes(s), 1, 'one route after repeated calls');
+    await unrouteAll(s);
+    assert.equal(await fileRoutes(s), 1, 'the next call put it back, once');
   } finally {
     await s.close();
   }
