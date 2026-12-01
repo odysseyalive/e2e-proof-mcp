@@ -865,3 +865,23 @@ test('served/ and the turn log: a FIFO or symlink there is never waited on, foll
     'status read symlink': 'turns 0',
   });
 });
+
+test('residue: a non-canonical slot folder (slots/00) is swept by its own name; the live claim in slots/0 and a claim being made are not', { skip: !POSIX && 'POSIX names' }, async () => {
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '600' });
+  const [held, release] = gate(l.dir);
+  const h = server('H', held, l);
+  await until(() => marks(l.log).some((m) => m.name === 'H0'), 10_000, 'H to hold the slot');
+  const slots = path.join(l.dir, 'render', 'slots');
+  const liveId = fs.readdirSync(path.join(slots, '0'))[0];
+  fs.mkdirSync(path.join(slots, '00'));
+  fs.writeFileSync(path.join(slots, '00', liveId), '{}');
+  fs.mkdirSync(path.join(slots, '.tmp-00000000000003-1-making'));
+  fs.writeFileSync(path.join(slots, '.tmp-00000000000003-1-making', '00000000000003-1-making'), '{}');
+  // A second render finds the lane full, so it takes the slow path, whose sweep runs on every poll.
+  await server('B', 10, l).done;
+  const seen = { slot00: fs.existsSync(path.join(slots, '00')), making: fs.existsSync(path.join(slots, '.tmp-00000000000003-1-making')), live: fs.existsSync(path.join(slots, '0', liveId)) };
+  release();
+  await h.done;
+  assert.deepEqual(seen, { slot00: false, making: true, live: true });
+  assert.ok(marks(l.log).some((m) => m.kind === 'unslotted' && m.name === 'B0'), 'B waited behind the live holder, then ran unslotted');
+});

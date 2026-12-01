@@ -1140,3 +1140,68 @@ if (process.argv.includes('--runner')) {
   assert.deepEqual({ hung, code: r?.code }, { hung: false, code: 1 }, `the launcher blocked reading a FIFO log: ${r?.stdout}`);
   assert.match(r.stdout, /the detached runner \(pid \d+\) exited within/);
 });
+
+test('residue: an unparseable ticket and a non-canonical slot folder are swept by their own names; a live claim, a claim being made and a ticket being written are not', { skip: !POSIX && 'POSIX names' }, async () => {
+  // engineering-security R-f and the last batch's open item d: a ticket that is not JSON was never counted and
+  // never removed, and slots/00 (never read since 6b2e31a) was never removed either. Only files are planted.
+  const { dir, env, log } = lane();
+  const [held, release] = gate(dir);
+  const a = wrap(hold('A', held, log), env);
+  await until(() => markers(log).some((m) => m.name === 'A'), 10_000, 'A to start');
+  const liveId = fs.readdirSync(path.join(dir, 'slots', '0')).find((f) => !f.startsWith('.'));
+  const p = (...s) => path.join(dir, ...s);
+  const put = (file, body = '') => (fs.mkdirSync(path.dirname(file), { recursive: true }), fs.writeFileSync(file, body), file);
+  const planted = {
+    unparseable: put(p('tickets', '00000000000001-1-notjsn.json'), '{"id": "00000000000001-1-notjsn", "pid'),
+    wrongShape: put(p('tickets', '00000000000002-1-shaped.json'), '{"id": "someone-else"}'),
+    slot00: put(p('slots', '00', liveId), ''),
+    slot007: put(p('slots', '007'), 'a file'),
+    claimBeingMade: put(p('slots', '.tmp-00000000000003-1-making', '00000000000003-1-making'), ''),
+    ticketBeingWritten: put(p('tickets', '.tmp-00000000000004-1-writin.json-a1b2c3'), '{"id": "0000'),
+  };
+  const r = await wrap(['--max-wait', '1s', ...hold('B', 10, log)], env).done;
+  const left = Object.fromEntries(Object.entries(planted).map(([k, f]) => [k, fs.existsSync(f)]));
+  const liveClaim = fs.existsSync(p('slots', '0', liveId));
+  release();
+  await a.done;
+  assert.deepEqual(
+    { ...left, liveClaim, code: r.code },
+    { unparseable: false, wrongShape: true, slot00: false, slot007: false, claimBeingMade: true, ticketBeingWritten: true, liveClaim: true, code: 124 },
+  );
+});
+
+test('residue: a live process rewriting its own ticket is never swept, however often the queue is pruned meanwhile', async () => {
+  // Every ticket is written whole by rename (writeAtomic), so no prune ever sees a half-written one under its
+  // own name: the unparseable-ticket sweep must not remove a live waiter's ticket while it is being rewritten.
+  const { dir, env, log } = lane();
+  const [held, release] = gate(dir);
+  const a = wrap(hold('A', held, log), env);
+  await until(() => markers(log).some((m) => m.name === 'A'), 10_000, 'A to start');
+  const id = '00000000000005-1-rewrit';
+  const stop = path.join(dir, 'writer-stop');
+  const writer = spawn(process.execPath, ['--input-type=module', '-e', `
+const { writeAtomic } = await import(${JSON.stringify(new URL(`file://${path.join(ROOT, 'dist', 'e2e-slot.js')}`).href)});
+const fs = await import('node:fs');
+const [file, stop] = process.argv.slice(1);
+let n = 0;
+while (!fs.existsSync(stop)) {
+  const t = { id: ${JSON.stringify(id)}, pid: process.pid, start: null, cwd: '/', command: 'x'.repeat(n++ % 4000), via: 'cli', enqueuedAt: new Date().toISOString(), maxHoldMs: 3600000 };
+  writeAtomic(file, JSON.stringify(t, null, 1));
+  await new Promise((r) => setImmediate(r));
+}`, path.join(dir, 'tickets', `${id}.json`), stop], { stdio: 'ignore' });
+  children.add(writer);
+  try {
+    await until(() => fs.existsSync(path.join(dir, 'tickets', `${id}.json`)), 10_000, 'the writer\'s first ticket');
+    // B prunes every 50 ms poll for 2 s while the writer rewrites; each round checks the ticket is still there.
+    const b = wrap(['--max-wait', '2s', ...hold('B', 10, log)], env);
+    let gone = 0;
+    while (!(await Promise.race([b.done.then(() => true), sleep(20).then(() => false)]))) if (!fs.existsSync(path.join(dir, 'tickets', `${id}.json`))) gone++;
+    assert.equal(gone, 0, 'the live ticket vanished while it was being rewritten');
+  } finally {
+    fs.writeFileSync(stop, '');
+    await new Promise((r) => (writer.exitCode !== null ? r() : writer.on('exit', r)));
+    children.delete(writer);
+    release();
+    await a.done;
+  }
+});

@@ -544,6 +544,23 @@ export function scanSlots(dir: string): SlotEntry[] {
 }
 
 /**
+ * Remove every slots/<n> whose all-digit name is not one a lane writes (slots/00, slots/007): no lane
+ * reads, counts or claims under such a name (scanSlots), so it holds no live claim, and nothing else
+ * would ever remove it. Each goes by the exact name readdir gave, never through String(Number(name)),
+ * which is how slots/00 once broke the live claim in slots/0. A claim being made (`.tmp-<id>`, renamed
+ * into place as String(i)) is not all digits and is never touched. Never throws.
+ */
+export function sweepStraySlots(dir: string): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const n of names) if (/^\d+$/.test(n) && String(Number(n)) !== n) dropJunk(path.join(dir, n));
+}
+
+/**
  * Break a junk slot entry, each step one that fails on the wrong kind of entry, so a stale view can
  * never remove a successor's claim: the junk file by its exact name then rmdir (which fails once a
  * successor is in), unlink for a non-directory (unlink never removes a directory), rmdir for an
@@ -595,6 +612,9 @@ function readTicket(id: string, junk?: string[]): Ticket | undefined {
     const t = JSON.parse(r.text) as Ticket;
     return t && t.id === id && Number.isInteger(t.pid) ? cleanTicket(t) : undefined;
   } catch {
+    // writeAtomic() renames only a whole ticket into place (a write in flight is a .tmp- name), so a
+    // ticket that does not parse never will: junk. One that parses to the wrong shape is left as before.
+    junk?.push(`${id}.json`);
     return undefined;
   }
 }
@@ -791,6 +811,7 @@ async function view(prune: boolean): Promise<View> {
     else if (prune) removeTicket(t.id);
   }
   if (prune) for (const n of junk) dropJunk(path.join(ticketsDir(), n));
+  if (prune) sweepStraySlots(slotsDir());
   const junkSlots: number[] = [];
   for (const e of scanSlots(slotsDir())) if (e.junk && !(prune && breakJunkSlot(slotsDir(), e))) junkSlots.push(e.slot);
   const byId = new Map(live.map((t) => [t.id, t]));

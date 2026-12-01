@@ -60,6 +60,7 @@ import {
   readStateFile,
   scanSlots,
   type SlotEntry,
+  sweepStraySlots,
   ownStart,
   sleep,
   slotDir,
@@ -267,6 +268,7 @@ let lastSuiteSweep = 0;
 
 /** The slow path's sweep: dead holders' claims broken, dead waiters dropped, old served/ entries pruned. */
 async function sweep(): Promise<void> {
+  sweepStraySlots(slotsDir());
   for (const c of readClaims()) {
     // By the name readdir gave (c.id), as a dead holder's claim is broken.
     if (c.junk) breakJunkSlot(slotsDir(), c);
