@@ -1000,3 +1000,20 @@ test('junk planted beside a live claim never hides it: the holder is still count
   release();
   await a.done;
 });
+
+test('a slot folder named by a non-canonical index (slots/00) is never read as slot 0: the live claim in slots/0 survives, and a second run waits', { skip: !POSIX && 'POSIX names' }, async () => {
+  // engineering-security review 4 (BLOCK on 4d91af7): scanSlots read slots/00 as slot 0, judged slots/00/<live id>
+  // (a folder) junk under the name 00, and broke it under the name 0, deleting the live holder's claim; the next
+  // waiter was then admitted beside the holder. Only files are planted: the test signals no pid.
+  const { dir, env, log } = lane();
+  const [held, release] = gate(dir);
+  const a = wrap(hold('A', held, log), env);
+  await until(() => markers(log).some((m) => m.name === 'A'), 10_000, 'A to start');
+  const liveId = fs.readdirSync(path.join(dir, 'slots', '0')).find((f) => !f.startsWith('.'));
+  fs.mkdirSync(path.join(dir, 'slots', '00', liveId), { recursive: true });
+  const r = await wrap(['--max-wait', '1s', ...hold('B', 10, log)], env).done;
+  const survived = fs.existsSync(path.join(dir, 'slots', '0', liveId));
+  release();
+  await a.done;
+  assert.deepEqual({ survived, code: r.code, bRan: markers(log).some((m) => m.name === 'B') }, { survived: true, code: 124, bRan: false }, 'the live claim survives and B waits behind A');
+});

@@ -491,8 +491,11 @@ export function scanSlots(dir: string): SlotEntry[] {
   }
   const out: SlotEntry[] = [];
   for (const e of entries) {
-    if (!/^\d+$/.test(e.name)) continue;
+    // Only the name a lane writes (String(i)): every path built from this entry is String(slot), so
+    // slots/00 read as slot 0 would be judged under one name and broken under another, slots/0,
+    // which deletes the live claim there (engineering-security review 4). Any other name is no slot.
     const slot = Number(e.name);
+    if (!/^\d+$/.test(e.name) || String(slot) !== e.name) continue;
     if (!e.isDirectory()) {
       out.push({ slot, junk: 'not-dir' });
       continue;

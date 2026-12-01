@@ -752,3 +752,21 @@ test('junk planted beside a live render claim never hides it: the holder is stil
   release();
   await holder.done;
 });
+
+test('a slot folder named by a non-canonical index (slots/00) is never read as slot 0: the live render claim survives, and a second render waits', { skip: !POSIX && 'POSIX names' }, async () => {
+  // engineering-security review 4 (BLOCK on 4d91af7): the render sweep broke slots/00/<live id> (a folder, junk)
+  // under the name slots/0, deleting the live holder's claim, and the next render took the slot beside it.
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '1000' });
+  const [held, release] = gate(l.dir);
+  const holder = server('h', held, l, { session: 'session-hold' });
+  await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
+  const slots = path.join(l.dir, 'render', 'slots');
+  const liveId = fs.readdirSync(path.join(slots, '0')).find((f) => !f.startsWith('.'));
+  fs.mkdirSync(path.join(slots, '00', liveId), { recursive: true });
+  await server('b', 10, l, { session: 'session-b' }).done;
+  const survived = fs.existsSync(path.join(slots, '0', liveId));
+  release();
+  await holder.done;
+  const b = marks(l.log).filter((m) => m.name === 'b0' && m.kind !== 'exit').map((m) => m.kind);
+  assert.deepEqual({ survived, b }, { survived: true, b: ['unslotted'] }, 'the live claim survives and the second render never took the slot');
+});
