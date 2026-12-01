@@ -450,6 +450,17 @@
               "file": "scripts/test-goldens.mjs"
             }
           ]
+        },
+        {
+          "id": "template.slot-runner",
+          "title": "Slot runner (tests/e2e-slot.mjs)",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-scaffold.mjs"
+            }
+          ]
         }
       ]
     },
