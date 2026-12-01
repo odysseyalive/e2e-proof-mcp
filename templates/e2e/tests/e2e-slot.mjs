@@ -36,9 +36,27 @@ function slotDir() {
   return path.join(state, 'playwright-mcp', 'e2e-slot');
 }
 
+/**
+ * A file's text only when it is a regular file, judged on the open descriptor: O_NOFOLLOW refuses a
+ * symlink and O_NONBLOCK keeps a FIFO's open from waiting for a writer (one planted as wrapper.json
+ * would hang every run). Where O_NOFOLLOW does not exist (Windows), lstat, then read.
+ */
+function regularText(p) {
+  const NOFOLLOW = fs.constants.O_NOFOLLOW;
+  if (NOFOLLOW === undefined) return fs.lstatSync(p).isFile() ? fs.readFileSync(p, 'utf8') : undefined;
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    return fs.fstatSync(fd).isFile() ? fs.readFileSync(fd, 'utf8') : undefined;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function wrapper() {
   try {
-    const p = JSON.parse(fs.readFileSync(path.join(slotDir(), 'wrapper.json'), 'utf8'));
+    const text = regularText(path.join(slotDir(), 'wrapper.json'));
+    if (text === undefined) return undefined;
+    const p = JSON.parse(text);
     if (typeof p.bin === 'string' && fs.existsSync(p.bin)) return p;
   } catch {
     /* no e2e-proof-mcp server has run here */

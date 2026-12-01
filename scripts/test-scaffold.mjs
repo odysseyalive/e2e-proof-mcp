@@ -6,6 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -190,5 +191,95 @@ test('the generated runner falls back to a direct run where there is no playwrig
     const runner = fs.readFileSync(path.join(out, 'tests', 'e2e-slot.mjs'), 'utf8');
     assert.match(runner, /process\.env\.CI \? undefined : wrapper\(\)/);
     assert.match(runner, /running without the slot/);
+  });
+});
+
+// The generated runner run for real, as test-e2e-slot.mjs runs the wrapper: a slot directory of its
+// own per case, and every child killed if the file ends early.
+const POSIX = process.platform !== 'win32';
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-scaffold-run-'));
+process.on('exit', () => fs.rmSync(work, { recursive: true, force: true }));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let dirN = 0;
+/** A fresh slot directory and the env that points the runner at it. */
+function lane() {
+  const dir = path.join(work, `lane-${++dirN}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return { dir, env: { ...process.env, PLAYWRIGHT_MCP_E2E_SLOT_DIR: dir } };
+}
+const children = new Set();
+process.on('exit', () => {
+  for (const c of children) {
+    try {
+      c.kill('SIGKILL');
+    } catch {
+      /* gone */
+    }
+  }
+});
+
+/**
+ * End a read a planted FIFO is blocking, with no signal: open it for writing (a blocked reader is
+ * there, so the open succeeds), unlink it so the next poll finds nothing, then close it, which hands
+ * the reader end-of-file. ENXIO on the open means no reader was waiting.
+ */
+function unblockFifo(p) {
+  let fd;
+  try {
+    fd = fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+  } catch {
+    /* no reader waiting, or gone */
+  }
+  fs.rmSync(p, { force: true });
+  if (fd !== undefined) fs.closeSync(fd);
+}
+
+/** Race a child's end against a deadline; on a hang, end the FIFO `unblock` names and wait for the child. */
+async function bounded(child, ms, unblock) {
+  let r = await Promise.race([child.done, sleep(ms).then(() => null)]);
+  const hung = r === null;
+  for (let i = 0; r === null && i < 40; i++) {
+    unblock();
+    r = await Promise.race([child.done, sleep(500).then(() => null)]);
+  }
+  if (r === null) child.kill('SIGKILL');
+  return { hung, r };
+}
+
+test('templates tests/e2e-slot.mjs: a wrapper.json that is a FIFO or a symlink is no wrapper: never waited on or followed', { skip: !POSIX && 'mkfifo, symlinks and a sh npx' }, async () => {
+  const bin = path.join(work, 'fake-bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'npx'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const marker = path.join(work, 'planted-wrapper-ran');
+  const plantedBin = path.join(work, 'planted-wrapper.mjs');
+  fs.writeFileSync(plantedBin, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(marker)}, 'ran');`);
+  const seen = {};
+  for (const tpl of ['templates/e2e/tests/e2e-slot.mjs', 'templates/suite/tests/e2e-slot.mjs']) {
+    for (const kind of ['fifo', 'symlink']) {
+      const { dir, env } = lane();
+      const pointer = path.join(dir, 'wrapper.json');
+      if (kind === 'fifo') execFileSync('mkfifo', [pointer]);
+      else {
+        const outside = path.join(dir, 'outside.json');
+        fs.writeFileSync(outside, JSON.stringify({ bin: plantedBin }));
+        fs.symlinkSync(outside, pointer);
+      }
+      fs.rmSync(marker, { force: true });
+      const runEnv = { ...env, PATH: `${bin}${path.delimiter}${env.PATH}` };
+      delete runEnv.CI;
+      const child = spawn(process.execPath, [path.join(REPO, tpl)], { env: runEnv, cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+      children.add(child);
+      let stderr = '';
+      child.stderr.on('data', (d) => (stderr += d));
+      child.done = new Promise((resolve) => child.on('close', (code) => (children.delete(child), resolve({ code }))));
+      const { hung, r } = await bounded(child, 8_000, () => unblockFifo(pointer));
+      seen[`${tpl} ${kind}`] = [hung ? 'hung' : `exit ${r?.code}`, ...(/running without the slot/.test(stderr) ? ['no slot'] : []), ...(fs.existsSync(marker) ? ['followed'] : [])].join(' ');
+    }
+  }
+  assert.deepEqual(seen, {
+    'templates/e2e/tests/e2e-slot.mjs fifo': 'exit 0 no slot',
+    'templates/e2e/tests/e2e-slot.mjs symlink': 'exit 0 no slot',
+    'templates/suite/tests/e2e-slot.mjs fifo': 'exit 0 no slot',
+    'templates/suite/tests/e2e-slot.mjs symlink': 'exit 0 no slot',
   });
 });
