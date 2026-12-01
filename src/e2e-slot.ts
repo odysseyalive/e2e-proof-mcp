@@ -199,15 +199,11 @@ function psiField(text: string | undefined, kind: 'some' | 'full', field: 'avg10
 export function readLoad(): LoadReading {
   const root = procRoot();
   if (!root) return { psi: false };
+  // A regular file only, judged on the descriptor that is read (readStateFile): a FIFO or a device here
+  // would block the read, and an lstat() before a read by path leaves a window to swap one in.
   const read = (rel: string) => {
-    const p = path.join(root, rel);
-    try {
-      // A regular file only, and a symlink is not followed: a FIFO or a device here would block the read.
-      if (!fs.lstatSync(p).isFile()) return undefined;
-      return fs.readFileSync(p, 'utf8');
-    } catch {
-      return undefined;
-    }
+    const r = readStateFile(path.join(root, rel));
+    return typeof r === 'object' ? r.text : undefined;
   };
   const cpu = read(path.join('pressure', 'cpu'));
   const memory = read(path.join('pressure', 'memory'));
@@ -437,8 +433,8 @@ const failedRead = (err: unknown): StateRead => (JUNK_CODES.has((err as NodeJS.E
 /**
  * Read a state file only if it is a regular file, judged on the open descriptor that is then read:
  * O_NOFOLLOW refuses a symlink, O_NONBLOCK keeps a FIFO's open from waiting for a writer, and fstat
- * on that same descriptor decides. An lstat() followed by a read by path (readLoad() above) leaves
- * a window in which the path can be swapped for a FIFO (CWE-367); a descriptor cannot be swapped.
+ * on that same descriptor decides. An lstat() followed by a read by path leaves a window in which
+ * the path can be swapped for a FIFO (CWE-367); a descriptor cannot be swapped.
  */
 export function readStateFile(file: string): StateRead {
   let fd: number;
@@ -454,6 +450,36 @@ export function readStateFile(file: string): StateRead {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+const APPEND_FLAGS =
+  fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+/**
+ * Open a log for append only if it is, or is created as, a regular file: the write side of
+ * readStateFile(). O_NOFOLLOW refuses a symlink (ELOOP), O_NONBLOCK makes a FIFO with no reader fail
+ * at once (ENXIO) instead of waiting for one, and fstat on the opened descriptor refuses a FIFO that
+ * has a reader, or a device. Throws; the caller decides what a refused log costs.
+ */
+export function openAppendFile(file: string, mode = 0o600): number {
+  const fd = fs.openSync(file, APPEND_FLAGS, mode);
+  let regular = false;
+  try {
+    regular = fs.fstatSync(fd).isFile();
+  } finally {
+    if (!regular) fs.closeSync(fd);
+  }
+  if (!regular) throw Object.assign(new Error(`${file} is not a regular file`), { code: 'ENOTREG' });
+  return fd;
+}
+
+/** Why openAppendFile() refused a path, in words, or the error's own message. */
+export function appendRefusal(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException).code ?? '';
+  if (code === 'ELOOP' || code === 'EMLINK') return 'it is a symlink';
+  if (code === 'ENXIO' || code === 'ENOTREG') return 'it is not a regular file (a FIFO or a device)';
+  if (code === 'EISDIR') return 'it is a directory';
+  return err instanceof Error ? err.message : String(err);
 }
 
 /**

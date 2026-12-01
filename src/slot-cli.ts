@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 import {
   SlotError,
   acquireSlot,
+  appendRefusal,
   capWorkers,
   formatSlotStatus,
   heldByAncestor,
@@ -37,8 +38,10 @@ import {
   logsDir,
   newTicketId,
   parseDuration,
+  openAppendFile,
   positionOf,
   pruneLogs,
+  readStateFile,
   slotStatus,
   ticketExists,
   whoOf,
@@ -275,7 +278,16 @@ async function launchDetached(o: Options): Promise<number> {
   pruneLogs();
   const id = newTicketId();
   const parent = await heldByAncestor();
-  const fd = fs.openSync(log, 'a', 0o600);
+  // A regular file only: a FIFO would block this open (and the runner's writes), a symlink would send
+  // the log, and the next run's appends, wherever it points. --log is the caller's, but the default
+  // sits in the shared state directory; both are refused the same way, and nothing is started.
+  let fd: number;
+  try {
+    fd = openAppendFile(log);
+  } catch (err) {
+    process.stderr.write(`e2e-proof-mcp-slot: cannot write the log ${log}: ${appendRefusal(err)}; nothing was started\n`);
+    return 1;
+  }
   const args = [SLOT_BIN, '--runner', '--ticket-id', id, '--log', log];
   if (o.maxWaitMs) args.push('--max-wait', `${o.maxWaitMs}ms`);
   if (o.maxHoldMs) args.push('--max-hold', `${o.maxHoldMs}ms`);
@@ -305,12 +317,9 @@ async function launchDetached(o: Options): Promise<number> {
   if (!ticketExists(id)) {
     // A ticket seen by the loop and gone by now was released: that runner is about to exit.
     while (!exited && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
-    let lines: string[] = [];
-    try {
-      lines = fs.readFileSync(log, 'utf8').trim().split('\n');
-    } catch {
-      /* nothing written */
-    }
+    // The path was a regular file at the open above; it is read the same way, so a swap since cannot block this.
+    const r = readStateFile(log);
+    const lines = typeof r === 'object' ? r.text.trim().split('\n') : [];
     // The log is opened for append, so a reused --log holds earlier runs: judge only
     // what this runner wrote, from its own `runner pid <pid> started` line on.
     let start = -1;

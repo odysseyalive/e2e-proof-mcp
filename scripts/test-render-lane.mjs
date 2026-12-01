@@ -770,3 +770,98 @@ test('a slot folder named by a non-canonical index (slots/00) is never read as s
   const b = marks(l.log).filter((m) => m.name === 'b0' && m.kind !== 'exit').map((m) => m.kind);
   assert.deepEqual({ survived, b }, { survived: true, b: ['unslotted'] }, 'the live claim survives and the second render never took the slot');
 });
+
+// ── served/ and the turn log: by-path reads and writes a planted FIFO or symlink could block or redirect ──
+// (gate-fifo-20261130.) A blocked read or open hangs the whole event loop, so every run is a child under a
+// deadline of the test's own, and a caught FIFO is ended by opening its other end, never by a signal.
+
+/** End an open-for-write a planted FIFO is blocking: open its read end (non-blocking), unlink it, close. */
+function unblockFifoWriter(p) {
+  let fd;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  } catch {
+    /* gone */
+  }
+  fs.rmSync(p, { force: true });
+  if (fd !== undefined) fs.closeSync(fd);
+}
+
+async function boundedAll(dones, ms, unblock) {
+  const all = Promise.all(dones);
+  let r = await Promise.race([all, sleep(ms).then(() => null)]);
+  const hung = r === null;
+  for (let i = 0; r === null && i < 40; i++) {
+    unblock();
+    r = await Promise.race([all, sleep(500).then(() => null)]);
+  }
+  return { hung, r };
+}
+
+function boundedStatusJson(env, ms = 8_000) {
+  const c = spawn(process.execPath, [SLOT_BIN, '--status', '--json'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  children.add(c);
+  let out = '';
+  c.stdout.on('data', (d) => (out += d));
+  return { done: new Promise((resolve) => c.on('close', (code) => (children.delete(c), resolve({ code, out })))) };
+}
+
+test('served/ and the turn log: a FIFO or symlink there is never waited on, followed or written through', { skip: !POSIX && 'mkfifo and symlinks' }, async () => {
+  const seen = {};
+  const fifo = (p) => (fs.mkdirSync(path.dirname(p), { recursive: true }), execFileSync('mkfifo', [p]));
+  const record = JSON.stringify({ ts: new Date().toISOString(), session: 'session planted', tool: 'x', waitedMs: 5, behind: [], unslotted: false });
+
+  // The turn log's open for append: a FIFO with no reader blocked it; a symlink sent the line elsewhere.
+  for (const kind of ['fifo', 'symlink']) {
+    const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1' });
+    const file = path.join(logDirOf(l.dir), 'turns.jsonl');
+    const outside = path.join(l.dir, 'outside.jsonl');
+    fs.writeFileSync(outside, '');
+    if (kind === 'fifo') fifo(file);
+    else (fs.mkdirSync(path.dirname(file), { recursive: true }), fs.symlinkSync(outside, file));
+    const s = server(`W${kind}`, 10, l);
+    const { hung } = await boundedAll([s.done], 8_000, () => unblockFifoWriter(file));
+    const ran = marks(l.log).some((m) => m.kind === 'exit');
+    seen[`log write ${kind}`] = [hung ? 'hung' : ran ? 'ran' : 'no run', ...(fs.readFileSync(outside, 'utf8') ? ['written through'] : [])].join(' ');
+  }
+
+  // served/<session>, read to order two sessions' waiters: a FIFO there blocked the read.
+  {
+    const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1' });
+    const [held, release] = gate(l.dir);
+    const h = server('H', held, l);
+    await until(() => marks(l.log).some((m) => m.name === 'H0'), 10_000, 'H to hold the slot');
+    for (const k of ['sa', 'sb']) fifo(path.join(l.dir, 'render', 'served', k));
+    const a = server('A', 10, l, { session: 'sa' });
+    const b = server('B', 10, l, { session: 'sb' });
+    await until(() => waiters(l.dir) >= 2, 10_000, 'both to queue');
+    release();
+    const { hung } = await boundedAll([a.done, b.done, h.done], 8_000, () => ['sa', 'sb'].forEach((k) => unblockFifo(path.join(l.dir, 'render', 'served', k))));
+    const entered = marks(l.log).filter((m) => m.kind === 'enter' && /^[AB]/.test(m.name)).length;
+    seen['served read fifo'] = hung ? 'hung' : `${entered} served`;
+  }
+
+  // The status's read of the log: a FIFO blocked it; a symlink read another file's lines as turns.
+  for (const kind of ['fifo', 'symlink']) {
+    const l = lane();
+    const file = path.join(logDirOf(l.dir), kind === 'fifo' ? 'turns.1.jsonl' : 'turns.jsonl');
+    if (kind === 'fifo') fifo(file);
+    else {
+      const outside = path.join(l.dir, 'outside.jsonl');
+      fs.writeFileSync(outside, `${record}\n`);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.symlinkSync(outside, file);
+    }
+    const st = boundedStatusJson(l.env);
+    const { hung, r } = await boundedAll([st.done], 8_000, () => unblockFifo(file));
+    seen[`status read ${kind}`] = hung ? 'hung' : `turns ${JSON.parse(r[0].out).render.log.turns}`;
+  }
+
+  assert.deepEqual(seen, {
+    'log write fifo': 'ran',
+    'log write symlink': 'ran',
+    'served read fifo': '2 served',
+    'status read fifo': 'turns 0',
+    'status read symlink': 'turns 0',
+  });
+});

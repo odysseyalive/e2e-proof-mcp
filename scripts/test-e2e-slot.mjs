@@ -1017,3 +1017,126 @@ test('a slot folder named by a non-canonical index (slots/00) is never read as s
   await a.done;
   assert.deepEqual({ survived, code: r.code, bRan: markers(log).some((m) => m.name === 'B') }, { survived: true, code: 124, bRan: false }, 'the live claim survives and B waits behind A');
 });
+
+// ── by-path reads and writes a planted FIFO or symlink could block or redirect (gate-fifo-20261130) ──
+// A read blocked on a FIFO blocks the whole event loop, which no in-process timer can end, so each run
+// below is a child under a deadline of the test's own; a caught FIFO is ended with an open of its other
+// end, never a signal to anything but a child the test spawned.
+
+/** End a write a planted FIFO is blocking: open its read end (non-blocking), unlink it, close. */
+function unblockFifoWriter(p) {
+  let fd;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  } catch {
+    /* gone */
+  }
+  fs.rmSync(p, { force: true });
+  if (fd !== undefined) fs.closeSync(fd);
+}
+
+/** Race a child's end against a deadline; on a hang, end the FIFO `unblock` names and wait for the child. */
+async function bounded(child, ms, unblock) {
+  let r = await Promise.race([child.done, sleep(ms).then(() => null)]);
+  const hung = r === null;
+  for (let i = 0; r === null && i < 40; i++) {
+    unblock();
+    r = await Promise.race([child.done, sleep(500).then(() => null)]);
+  }
+  if (r === null) child.kill('SIGKILL');
+  return { hung, r };
+}
+
+test('load gate: a /proc read swapped to a FIFO between check and read is never waited on (the read is judged on its descriptor)', { skip: !POSIX && 'mkfifo and hard links' }, async () => {
+  // readLoad() used to lstat() the path, then read it BY PATH: a writer swapping a FIFO in between hung the read.
+  const { env, procDir } = gatedLane(LOW);
+  const target = path.join(procDir, 'meminfo');
+  const reg = path.join(work, `meminfo-reg-${dirN}`);
+  const fifo = path.join(work, `meminfo-fifo-${dirN}`);
+  fs.copyFileSync(target, reg);
+  execFileSync('mkfifo', [fifo]);
+  const stop = path.join(work, `swap-stop-${dirN}`);
+  const swapper = spawn(process.execPath, ['-e', `
+const fs = require('node:fs');
+const [target, reg, fifo, stop] = process.argv.slice(1);
+for (let i = 0; ; i++) {
+  if (i % 500 === 0 && fs.existsSync(stop)) break;
+  fs.linkSync(reg, target + '.r'); fs.renameSync(target + '.r', target);
+  fs.linkSync(fifo, target + '.f'); fs.renameSync(target + '.f', target);
+}`, target, reg, fifo, stop], { stdio: 'ignore' });
+  children.add(swapper);
+  let hung = 0;
+  try {
+    for (let i = 0; i < 40; i++) if ((await boundedStatus(env, 3_000)).signal !== null) hung++;
+  } finally {
+    fs.writeFileSync(stop, '');
+    await new Promise((r) => (swapper.exitCode !== null ? r() : swapper.on('exit', r)));
+    children.delete(swapper);
+  }
+  assert.equal(hung, 0, `${hung} of 40 status reads hung on a FIFO swapped in after the check`);
+});
+
+test('load gate: readLoad still reads the REAL /proc (a regression here fails silently: psi false, 2nd slot shut)', { skip: (process.platform !== 'linux' || !fs.existsSync('/proc/pressure/cpu')) && 'Linux with PSI' }, async (t) => {
+  const { readLoad } = await import('../dist/e2e-slot.js');
+  const saved = {};
+  for (const k of ['E2E_PROOF_MCP_E2E_PROC_DIR', 'PLAYWRIGHT_MCP_E2E_PROC_DIR']) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  t.after(() => { for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v; });
+  const r = readLoad();
+  assert.equal(r.psi, true, 'the kernel pressure files read');
+  assert.equal(typeof r.cpuSomeAvg60, 'number');
+  assert.equal(typeof r.ioFullAvg60, 'number');
+  assert.equal(typeof r.memFullAvg10, 'number');
+  assert.ok(Number.isFinite(r.memAvailableKb) && r.memAvailableKb > 0, 'MemAvailable read from /proc/meminfo');
+});
+
+test('--detach --log: a FIFO, symlink or directory is refused with the reason and nothing is started; the log is never followed', { skip: !POSIX && 'mkfifo and symlinks' }, async () => {
+  const seen = {};
+  for (const kind of ['fifo', 'symlink', 'dir']) {
+    const { dir, env } = lane();
+    const log = path.join(dir, `run-${kind}.log`);
+    const outside = path.join(dir, 'outside.txt');
+    fs.writeFileSync(outside, '');
+    if (kind === 'fifo') execFileSync('mkfifo', [log]);
+    if (kind === 'symlink') fs.symlinkSync(outside, log);
+    if (kind === 'dir') fs.mkdirSync(log);
+    const child = wrap(['--detach', '--log', log, '--', process.execPath, '-e', '0'], env);
+    const { hung, r } = await bounded(child, 8_000, () => unblockFifoWriter(log));
+    await sleep(300); // a runner, had one started, writes its first line at once
+    seen[kind] = [
+      hung ? 'hung' : `exit ${r?.code}`,
+      ...(/cannot write the log .*nothing was started/.test(r?.stderr ?? '') ? ['refused'] : []),
+      ...(fs.readFileSync(outside, 'utf8') ? ['outside written'] : []),
+    ].join(' ');
+  }
+  assert.deepEqual(seen, { fifo: 'exit 1 refused', symlink: 'exit 1 refused', dir: 'exit 1 refused' });
+});
+
+test('--detach: the launcher\'s read of a runner\'s log that became a FIFO after the open never blocks', { skip: !POSIX && 'mkfifo' }, async () => {
+  // The runner is held (a preload, in the runner only) until the test has swapped the log for a FIFO, then it
+  // exits without a ticket, so the launcher reads the log to report why.
+  const { dir, env } = lane();
+  const log = path.join(dir, 'swapped.log');
+  const ready = path.join(dir, 'runner-ready');
+  const go = path.join(dir, 'runner-go');
+  const pre = path.join(dir, 'pre.mjs');
+  fs.writeFileSync(pre, `import fs from 'node:fs';
+if (process.argv.includes('--runner')) {
+  fs.writeFileSync(${JSON.stringify(ready)}, '');
+  const end = Date.now() + 30_000;
+  while (!fs.existsSync(${JSON.stringify(go)}) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  process.exit(3);
+}
+`);
+  const child = wrap(['--detach', '--log', log, '--', process.execPath, '-e', '0'], { ...env, NODE_OPTIONS: `--import=${new URL(`file://${pre}`).href}` });
+  await until(() => fs.existsSync(ready), 15_000, 'the runner to start');
+  const tmpFifo = path.join(dir, 'fifo.tmp');
+  execFileSync('mkfifo', [tmpFifo]);
+  fs.renameSync(tmpFifo, log);
+  fs.writeFileSync(go, '');
+  const { hung, r } = await bounded(child, 8_000, () => unblockFifo(log));
+  assert.deepEqual({ hung, code: r?.code }, { hung: false, code: 1 }, `the launcher blocked reading a FIFO log: ${r?.stdout}`);
+  assert.match(r.stdout, /the detached runner \(pid \d+\) exited within/);
+});

@@ -55,6 +55,7 @@ import {
   cpuCount,
   dropJunk,
   newTicketId,
+  openAppendFile,
   openIndexes,
   readStateFile,
   scanSlots,
@@ -287,12 +288,10 @@ async function sweep(): Promise<void> {
   }
 }
 
+/** A served/ entry that is not a regular file (a FIFO would block the read) is never served: 0. */
 function lastServed(key: string): number {
-  try {
-    return Number(fs.readFileSync(path.join(servedDir(), fileKey(key)), 'utf8')) || 0;
-  } catch {
-    return 0;
-  }
+  const r = readStateFile(path.join(servedDir(), fileKey(key)));
+  return typeof r === 'object' ? Number(r.text) || 0 : 0;
 }
 
 function markServed(key: string): void {
@@ -374,15 +373,15 @@ const short = (key: unknown) => {
  */
 const logTool = (tool: string) => (/^[\w.-]{1,64}$/.test(tool) ? tool : 'unknown');
 
+/** The turn log, opened only as a regular file (openAppendFile): a planted FIFO or symlink is refused, never waited on or followed. */
 function openLog(file: string): number {
-  const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT;
   try {
-    return fs.openSync(file, flags, 0o600);
+    return openAppendFile(file);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.chmodSync(path.dirname(file), 0o700); // not left to the umask
-    return fs.openSync(file, flags, 0o600);
+    return openAppendFile(file);
   }
 }
 
@@ -437,12 +436,10 @@ function rotateLog(file: string, ino: number): void {
 function readLog(): RenderLogRecord[] {
   const out: RenderLogRecord[] = [];
   for (const file of [rotatedLogFile(), logFile()]) {
-    let text: string;
-    try {
-      text = fs.readFileSync(file, 'utf8');
-    } catch {
-      continue;
-    }
+    // A regular file only (readStateFile): a FIFO here would block status, a symlink would read another file.
+    const r = readStateFile(file);
+    if (typeof r !== 'object') continue;
+    const text = r.text;
     for (const l of text.split('\n')) {
       if (!l) continue;
       try {
