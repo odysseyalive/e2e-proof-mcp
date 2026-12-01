@@ -585,3 +585,44 @@ test('many held render turns share ONE process exit listener, and exiting still 
   const left = fs.existsSync(slots) ? fs.readdirSync(slots).flatMap((d) => fs.readdirSync(path.join(slots, d))) : [];
   assert.deepEqual(left, [], 'the exit released every claim the child still held');
 });
+
+test('a ticket the lane cannot read as a waiter is swept like a dead one, by its own file name, so it never keeps the fast path shut', async (t) => {
+  // engineering-security review 2, R2: readWaiters() skipped such a ticket but waiterNames() still counted
+  // it, so the fast path (no waiters) was shut for good and the sweep never removed it.
+  const l = lane();
+  const tickets = path.join(l.dir, 'render', 'tickets');
+  fs.mkdirSync(tickets, { recursive: true });
+  const ticket = (id, over = {}) => JSON.stringify({ id, session: 'x', pid: process.pid, start: null, tool: 'browser_click', enqueuedAt: new Date().toISOString(), ...over });
+  const junk = {
+    '00000000000001-1-aaaaaa.json': '{"id": "00000000000001-1-aaaaaa", "pid":', // not JSON
+    '00000000000002-1-bbbbbb.json': ticket('00000000000002-1-other'), // an id that is not its file name
+    '00000000000003-1-cccccc.json': ticket('00000000000003-1-cccccc', { pid: 'not a pid' }),
+    '00000000000004-1-dddddd.json': 'null',
+  };
+  for (const [n, body] of Object.entries(junk)) fs.writeFileSync(path.join(tickets, n), body);
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '2', E2E_PROOF_MCP_RENDER_POLL_MS: '20' });
+  const { takeRender } = await import('../dist/render-lane.js');
+  const turn = await takeRender('browser_snapshot');
+  turn.release();
+  assert.equal(turn.unslotted, false, 'a free slot was taken');
+  assert.deepEqual(fs.readdirSync(tickets).filter((n) => n in junk), [], 'every unreadable ticket was swept');
+  assert.equal(waiters(l.dir), 0, 'nothing is left for waiterNames() to count, so the next call takes the fast path');
+});
+
+test('a claim whose file is not a holder is broken as stale, so it never keeps a render slot for good', async (t) => {
+  // The holder side of R2: readClaims() kept such a claim with no holder, sweep() skipped it, and
+  // freeSlots() still counted it, so it took one render slot until someone removed it by hand.
+  const l = lane();
+  const slots = path.join(l.dir, 'render', 'slots');
+  const junk = { 0: ['00000000000001-1-aaaaaa', 'not a holder {'], 1: ['00000000000002-1-bbbbbb', 'null'] };
+  for (const [i, [id, body]] of Object.entries(junk)) {
+    fs.mkdirSync(path.join(slots, i), { recursive: true });
+    fs.writeFileSync(path.join(slots, i, id), body);
+  }
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '2', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '1000', E2E_PROOF_MCP_RENDER_POLL_MS: '20' });
+  const { takeRender } = await import('../dist/render-lane.js');
+  const turn = await takeRender('browser_snapshot');
+  turn.release();
+  assert.equal(turn.unslotted, false, 'a slot was freed and taken, not run past the bound without one');
+  for (const [i, [id]] of Object.entries(junk)) assert.ok(!fs.existsSync(path.join(slots, i, id)), `the junk claim in slot ${i} was broken`);
+});

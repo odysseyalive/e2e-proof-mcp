@@ -359,7 +359,7 @@ test('proxy: a refused path or file: URL never reaches upstream, on any surface'
  * The real upstream behind a real stdio-tier outward server, on a fixture profile
  * root, cache and cwd. closeUpstream() takes its chrome down with it.
  */
-async function realServer(w) {
+async function realServer(w, { wrapUpstream } = {}) {
   process.env.PWMCP_PROFILES_DIR_FOR_TEST = path.join(w.top, 'profiles');
   process.env.XDG_CACHE_HOME = path.join(w.top, 'cache');
   process.env.CLAUDE_CODE_TMPDIR = w.tmp;
@@ -370,7 +370,8 @@ async function realServer(w) {
   // Every surface on the one upstream, as main() wires stdio and HTTP.
   const clients = [];
   const surface = async (options) => {
-    const server = createOutwardServer(up.getUpstream, tools, options);
+    // wrapUpstream: a test that must see what upstream answered wraps the client, still resolved per call.
+    const server = createOutwardServer(wrapUpstream ? () => wrapUpstream(up.getUpstream()) : up.getUpstream, tools, options);
     const [a, b] = InMemoryTransport.createLinkedPair();
     await server.connect(b);
     const client = new Client({ name: 'test', version: '0' });
@@ -609,8 +610,23 @@ test('real: a loopback server that starts listening ~1.5s after navigate is reac
     });
   });
   const late = http.createServer((_q, res) => res.end('<title>late server</title>'));
-  const timer = setTimeout(() => late.listen(port, '127.0.0.1'), 1500);
-  const s = await realServer(w);
+  // The port is bound ~1.5s after the navigate is first REFUSED, not 1.5s after a clock started
+  // before realServer(): on a loaded machine starting the server and Chrome took longer than that,
+  // the port was already up at the first try, and no wait happened to report.
+  let timer;
+  const armOnRefusal = (client) =>
+    new Proxy(client, {
+      get(target, key) {
+        const v = Reflect.get(target, key, target);
+        if (key !== 'callTool') return typeof v === 'function' ? v.bind(target) : v;
+        return async (...args) => {
+          const r = await v.apply(target, args);
+          if (timer === undefined && refusedConnection(r)) timer = setTimeout(() => late.listen(port, '127.0.0.1'), 1500);
+          return r;
+        };
+      },
+    });
+  const s = await realServer(w, { wrapUpstream: armOnRefusal });
   try {
     const r = await s.call('browser_navigate', { url: `http://127.0.0.1:${port}/` });
     assert.ok(!r.isError, text(r));
