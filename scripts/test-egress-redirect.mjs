@@ -4,6 +4,7 @@
 // sits behind PLAYWRIGHT_MCP_TEST_BROWSER=1, the same opt-in gate
 // test-browser-lifecycle.mjs uses. Run it with:
 //   PLAYWRIGHT_MCP_TEST_BROWSER=1 node --test scripts/test-egress-redirect.mjs
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

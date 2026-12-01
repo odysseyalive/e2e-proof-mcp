@@ -199,15 +199,11 @@ function psiField(text: string | undefined, kind: 'some' | 'full', field: 'avg10
 export function readLoad(): LoadReading {
   const root = procRoot();
   if (!root) return { psi: false };
+  // A regular file only, judged on the descriptor that is read (readStateFile): a FIFO or a device here
+  // would block the read, and an lstat() before a read by path leaves a window to swap one in.
   const read = (rel: string) => {
-    const p = path.join(root, rel);
-    try {
-      // A regular file only, and a symlink is not followed: a FIFO or a device here would block the read.
-      if (!fs.lstatSync(p).isFile()) return undefined;
-      return fs.readFileSync(p, 'utf8');
-    } catch {
-      return undefined;
-    }
+    const r = readStateFile(path.join(root, rel));
+    return typeof r === 'object' ? r.text : undefined;
   };
   const cpu = read(path.join('pressure', 'cpu'));
   const memory = read(path.join('pressure', 'memory'));
@@ -437,8 +433,8 @@ const failedRead = (err: unknown): StateRead => (JUNK_CODES.has((err as NodeJS.E
 /**
  * Read a state file only if it is a regular file, judged on the open descriptor that is then read:
  * O_NOFOLLOW refuses a symlink, O_NONBLOCK keeps a FIFO's open from waiting for a writer, and fstat
- * on that same descriptor decides. An lstat() followed by a read by path (readLoad() above) leaves
- * a window in which the path can be swapped for a FIFO (CWE-367); a descriptor cannot be swapped.
+ * on that same descriptor decides. An lstat() followed by a read by path leaves a window in which
+ * the path can be swapped for a FIFO (CWE-367); a descriptor cannot be swapped.
  */
 export function readStateFile(file: string): StateRead {
   let fd: number;
@@ -454,6 +450,36 @@ export function readStateFile(file: string): StateRead {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+const APPEND_FLAGS =
+  fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+/**
+ * Open a log for append only if it is, or is created as, a regular file: the write side of
+ * readStateFile(). O_NOFOLLOW refuses a symlink (ELOOP), O_NONBLOCK makes a FIFO with no reader fail
+ * at once (ENXIO) instead of waiting for one, and fstat on the opened descriptor refuses a FIFO that
+ * has a reader, or a device. Throws; the caller decides what a refused log costs.
+ */
+export function openAppendFile(file: string, mode = 0o600): number {
+  const fd = fs.openSync(file, APPEND_FLAGS, mode);
+  let regular = false;
+  try {
+    regular = fs.fstatSync(fd).isFile();
+  } finally {
+    if (!regular) fs.closeSync(fd);
+  }
+  if (!regular) throw Object.assign(new Error(`${file} is not a regular file`), { code: 'ENOTREG' });
+  return fd;
+}
+
+/** Why openAppendFile() refused a path, in words, or the error's own message. */
+export function appendRefusal(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException).code ?? '';
+  if (code === 'ELOOP' || code === 'EMLINK') return 'it is a symlink';
+  if (code === 'ENXIO' || code === 'ENOTREG') return 'it is not a regular file (a FIFO or a device)';
+  if (code === 'EISDIR') return 'it is a directory';
+  return err instanceof Error ? err.message : String(err);
 }
 
 /**
@@ -518,6 +544,23 @@ export function scanSlots(dir: string): SlotEntry[] {
 }
 
 /**
+ * Remove every slots/<n> whose all-digit name is not one a lane writes (slots/00, slots/007): no lane
+ * reads, counts or claims under such a name (scanSlots), so it holds no live claim, and nothing else
+ * would ever remove it. Each goes by the exact name readdir gave, never through String(Number(name)),
+ * which is how slots/00 once broke the live claim in slots/0. A claim being made (`.tmp-<id>`, renamed
+ * into place as String(i)) is not all digits and is never touched. Never throws.
+ */
+export function sweepStraySlots(dir: string): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const n of names) if (/^\d+$/.test(n) && String(Number(n)) !== n) dropJunk(path.join(dir, n));
+}
+
+/**
  * Break a junk slot entry, each step one that fails on the wrong kind of entry, so a stale view can
  * never remove a successor's claim: the junk file by its exact name then rmdir (which fails once a
  * successor is in), unlink for a non-directory (unlink never removes a directory), rmdir for an
@@ -569,6 +612,9 @@ function readTicket(id: string, junk?: string[]): Ticket | undefined {
     const t = JSON.parse(r.text) as Ticket;
     return t && t.id === id && Number.isInteger(t.pid) ? cleanTicket(t) : undefined;
   } catch {
+    // writeAtomic() renames only a whole ticket into place (a write in flight is a .tmp- name), so a
+    // ticket that does not parse never will: junk. One that parses to the wrong shape is left as before.
+    junk?.push(`${id}.json`);
     return undefined;
   }
 }
@@ -765,6 +811,7 @@ async function view(prune: boolean): Promise<View> {
     else if (prune) removeTicket(t.id);
   }
   if (prune) for (const n of junk) dropJunk(path.join(ticketsDir(), n));
+  if (prune) sweepStraySlots(slotsDir());
   const junkSlots: number[] = [];
   for (const e of scanSlots(slotsDir())) if (e.junk && !(prune && breakJunkSlot(slotsDir(), e))) junkSlots.push(e.slot);
   const byId = new Map(live.map((t) => [t.id, t]));

@@ -33,6 +33,7 @@
 //   - the `win32 branch` section below drives the SAME pool walk through the
 //     lockfile dialect. On Linux it fakes process.platform around each call; on
 //     Windows the fake is a no-op and it runs for real.
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

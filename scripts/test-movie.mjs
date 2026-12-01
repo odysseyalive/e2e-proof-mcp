@@ -7,6 +7,7 @@
 // `-encoders` text, which is fed in as a recorded string so the gate never depends
 // on what ffmpeg this host has. The one real-chromium recording is opt-in behind
 // PLAYWRIGHT_MCP_TEST_BROWSER=1, like test-browser-lifecycle.mjs.
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

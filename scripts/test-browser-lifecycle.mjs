@@ -8,6 +8,7 @@
 //
 // Browser-free by default, like the rest of the gate — the two tests that need a
 // real chrome run only with PLAYWRIGHT_MCP_TEST_BROWSER=1.
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

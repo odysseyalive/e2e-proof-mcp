@@ -4,6 +4,7 @@
 // Asserts: storageState written at mode 600, tokens never echoed, fresh / stale
 // / missing / unreachable, and that retired credKeys/envFile auto-login is refused
 // before anything starts. Run: node --test
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -2040,6 +2041,14 @@ async function launchReport(tool, args, mode = 'die') {
     delete process.env.PWMCP_FAKE_CHROME_REPORT;
   }
 }
+/**
+ * What Chrome was launched with. No report means Chrome never started: fail with the tool's own envelope,
+ * which carries the real start error, instead of a bare "not ok" or a TypeError on null further down.
+ */
+function launchedOr(env, launched) {
+  assert.ok(launched, `Chrome was never launched; the tool returned: ${JSON.stringify(env)}`);
+  return launched;
+}
 const uddOf = (launched) => (launched.argv.find((a) => a.startsWith('--user-data-dir=')) ?? '').slice('--user-data-dir='.length);
 
 test(
@@ -2055,6 +2064,7 @@ test(
 
     const left = await leftoverAttachDirs(async () => {
       const [env, launched] = await launchReport(sessionLoginTool, { name, loginUrl: FAKE_LOGIN_URL, attach: true });
+      launchedOr(env, launched);
       assert.equal(env.cancelled, true, 'it launched and waited for the human');
       assert.equal(uddOf(launched), dir, 'the dedicated profile, not a temp dir, and never the user\'s Chrome');
       assert.ok(launched.files.includes('Default/Cookies'), 'Chrome starts WITH what the last login earned');
@@ -2065,18 +2075,19 @@ test(
     if (!IS_WIN32) assert.equal(fs.statSync(dir).mode & 0o777, 0o700, 'owner-only');
 
     // A different name never shares it.
-    const [, other] = await launchReport(sessionLoginTool, { name: 'dedicated-other', loginUrl: FAKE_LOGIN_URL, attach: true });
-    assert.equal(uddOf(other), path.join(loginProfilesDir(), 'dedicated-other'));
+    const [otherEnv, other] = await launchReport(sessionLoginTool, { name: 'dedicated-other', loginUrl: FAKE_LOGIN_URL, attach: true });
+    assert.equal(uddOf(launchedOr(otherEnv, other)), path.join(loginProfilesDir(), 'dedicated-other'));
   },
 );
 
 test('attach challenge, no profile named: still a throwaway profile, deleted afterwards', { skip: skipOnWin32 }, async () => {
   const { loginProfilesDir } = await import('../dist/tools/session.js');
   let launched;
+  let env;
   const left = await leftoverAttachDirs(async () => {
-    [, launched] = await launchReport(sessionSolveChallengeTool, { name: 'dedicated-challenge', url: FAKE_LOGIN_URL });
+    [env, launched] = await launchReport(sessionSolveChallengeTool, { name: 'dedicated-challenge', url: FAKE_LOGIN_URL });
   });
-  assert.ok(launched, 'the challenge launched Chrome');
+  assert.ok(launched, `the challenge launched Chrome; the tool returned: ${JSON.stringify(env)}`);
   assert.match(path.basename(uddOf(launched)), /^pwmcp-attach-/);
   assert.deepEqual(left, [], 'and removed it');
   assert.equal(fs.existsSync(path.join(loginProfilesDir(), 'dedicated-challenge')), false);
@@ -2085,7 +2096,8 @@ test('attach challenge, no profile named: still a throwaway profile, deleted aft
 test('profile:"temp" on a login still opts back into a throwaway profile', { skip: skipOnWin32 }, async () => {
   let launched;
   const left = await leftoverAttachDirs(async () => {
-    [, launched] = await launchReport(sessionLoginTool, { name: 'temp-optout', loginUrl: FAKE_LOGIN_URL, attach: true, profile: 'temp' });
+    const [env, l] = await launchReport(sessionLoginTool, { name: 'temp-optout', loginUrl: FAKE_LOGIN_URL, attach: true, profile: 'temp' });
+    launched = launchedOr(env, l);
   });
   assert.match(path.basename(uddOf(launched)), /^pwmcp-attach-/);
   assert.deepEqual(left, []);
