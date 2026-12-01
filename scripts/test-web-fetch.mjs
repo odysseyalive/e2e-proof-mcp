@@ -13,6 +13,7 @@ import {
   extractCitation,
   detectCms,
   harvestLinks,
+  extractLinkIndex,
   extractPdfText,
   jarWorthKeeping,
   isBotManagerCookie,
@@ -343,6 +344,49 @@ test('fetchStatus: HTTP 4xx other than 403, 404 and 429 is never ok', () => {
   assert.equal(classifyHealth(page, 0, text), 'ok');
 });
 
+// i3, 2026-12-01: stackoverflow.blog came back fetchStatus "blocked" with the error
+// ") is expected". OneTrust's banner CSS ships an uncompiled SCSS variable,
+// `calc(100% - 2 * $facelift-left-right-margin)`, and jsdom's calc() resolver throws
+// on it while it builds the tree, from a <style> block and a style= attribute alike.
+test('extract: CSS jsdom cannot parse, in a <style> block or a style= attribute, never throws', () => {
+  const url = 'https://stackoverflow.blog/2021/05/13/building-the-software-that-helps-build-spacex/';
+  const fx = html('css-calc-throws.html');
+  const article = '<main><article><h1>Ground software</h1><p>' + 'The ground software team writes the tools. '.repeat(20) + '</p>' +
+    '<a href="https://www.spacex.com/vehicles/">vehicles</a></article></main>';
+  const pages = {
+    fixture: fx,
+    style: `<html><head><title>T</title><style>#x{width:calc(100% - 2 * $v)}</style></head><body>${article}</body></html>`,
+    attribute: `<html><head><title>T</title></head><body><div style="width:calc(100% - 2 * $v)">x</div>${article}</body></html>`,
+  };
+  for (const [name, h] of Object.entries(pages)) {
+    const r = extractReadable(h, url);
+    assert.match(r.text, /ground software team/i, `${name}: the article text survives`);
+    assert.equal(classifyHealth(h, 200, r.text), 'ok', name);
+    assert.ok(extractCitation(h, url).title, `${name}: citation`);
+    assert.ok(harvestLinks(h, url).links.includes('https://www.spacex.com/vehicles/'), `${name}: outbound link`);
+    assert.equal(typeof extractLinkIndex(h, url), 'string', `${name}: link index`);
+  }
+  const c = extractCitation(fx, url);
+  assert.equal(c.title, 'Building the software that helps build SpaceX - Stack Overflow');
+  assert.equal(c['container-title'], 'Stack Overflow Blog');
+  assert.deepEqual(c.issued, { 'date-parts': [[2021, 5, 13]] });
+  // A style= on a later tag, after a quoted '>' in an earlier one, is still found.
+  const quoted = `<html><body><a title="a > b" href="/x">x</a><p style="width:calc(1px - 2 * $v)">y</p>${article}</body></html>`;
+  assert.match(extractReadable(quoted, url).text, /ground software team/i);
+  // A broken page and a broken URL still come back, never throw.
+  assert.doesNotThrow(() => extractReadable('<div style="width:calc(1px - $v)">', 'not a url'));
+});
+
+test('extract: the CSS fallback is one linear pass, even over unclosed tags', () => {
+  // Only reached once the first parse throws, so every case opens with the trigger.
+  for (const unit of ['<style>', '<style ', '<!--x', '<div style="', '<a title="', '<script>']) {
+    const h = `<div style="width:calc(1px - 2 * $v)">t</div>${unit.repeat(400_000 / unit.length)}`;
+    const t0 = Date.now();
+    extractReadable(h, 'https://x.test/');
+    assert.ok(Date.now() - t0 < 4000, `${JSON.stringify(unit)} took ${Date.now() - t0} ms`);
+  }
+});
+
 test('citation: JSON-LD yields author + dateConfidence high', () => {
   const c = extractCitation(html('article-jsonld.html'), 'https://coastalreview.test/tides');
   assert.ok(c.author.length >= 1, 'has an author');
@@ -415,7 +459,7 @@ test('robustness: extractors never throw on garbage input', () => {
 // eBay, 2026-11-23: a walled session read saved the cookies the wall had just
 // rewritten over the human's capture. Only a read that came back as content writes.
 test('jarWorthKeeping: a wall or a sign-in redirect never writes the session jar back', () => {
-  for (const s of ['blocked', 'awaiting-human', 'login-wall', 'unreachable']) assert.equal(jarWorthKeeping(s), false, s);
+  for (const s of ['blocked', 'awaiting-human', 'login-wall', 'unreachable', 'internal-error']) assert.equal(jarWorthKeeping(s), false, s);
   for (const s of ['ok', '404', 'paywall', 'parked', 'consent-wall', 'error-page']) assert.equal(jarWorthKeeping(s), true, s);
 });
 

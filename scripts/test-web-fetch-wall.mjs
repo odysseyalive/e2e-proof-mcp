@@ -30,6 +30,7 @@ const { renderStatus } = await import('../dist/render-lane.js');
 const {
   fetchUrl,
   isUnreachable,
+  thrownStatus,
   wallSessionName,
   awaitWallSolve,
   notifyWallWindow,
@@ -275,6 +276,37 @@ test('isUnreachable: a network, DNS or connection failure is not a refusal', () 
   }
 });
 
+// i3, 2026-12-01: stackoverflow.blog came back 'blocked' with ") is expected", a
+// SyntaxError our own extraction threw on the page's CSS. Every throw was a wall.
+test('thrownStatus: our own failure is never a wall; a refusal stays blocked', () => {
+  assert.equal(typeof thrownStatus, 'function', 'thrownStatus is exported');
+  // Once the page is in hand, a throw is ours: the site already answered.
+  const css = new SyntaxError('")" is expected');
+  assert.equal(thrownStatus(css, 'extracting'), 'internal-error');
+  assert.equal(thrownStatus(new Error('anything at all'), 'extracting'), 'internal-error');
+  // A JavaScript exception from this process is ours wherever it was thrown.
+  for (const stage of ['navigating', 'rendering', 'extracting']) {
+    assert.equal(thrownStatus(css, stage), 'internal-error', stage);
+    assert.equal(thrownStatus(new TypeError("Cannot read properties of undefined (reading 'x')"), stage), 'internal-error', stage);
+  }
+  // A refusal by the browser's policy (route.abort('accessdenied') is the guard's
+  // code), a refusal by name, or a host that answered and then refused at TLS or
+  // HTTP/2: still 'blocked', before and after the navigation committed.
+  for (const code of [
+    'ERR_ACCESS_DENIED', 'ERR_BLOCKED_BY_CLIENT', 'ERR_BLOCKED_BY_RESPONSE', 'ERR_BLOCKED_BY_ADMINISTRATOR',
+    'ERR_HTTP2_PROTOCOL_ERROR', 'ERR_SSL_PROTOCOL_ERROR', 'ERR_EMPTY_RESPONSE',
+  ]) {
+    const err = new Error(`page.goto: net::${code} at https://x.test/`);
+    assert.equal(thrownStatus(err, 'navigating'), 'blocked', code);
+    assert.equal(thrownStatus(err, 'rendering'), 'blocked', code);
+  }
+  // Unreachable only before any site answered, as before.
+  const refused = new Error('page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:1/');
+  assert.equal(thrownStatus(refused, 'navigating'), 'unreachable');
+  assert.equal(thrownStatus(refused, 'rendering'), 'blocked');
+  assert.equal(thrownStatus(new Error('Target page, context or browser has been closed'), 'rendering'), 'blocked');
+});
+
 test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
   const server = http.createServer((req, res) => {
     if (req.url === '/private') {
@@ -506,5 +538,48 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
   await t.test('no ctx is an unknown surface: no reuse', async () => {
     const r = await fetchUrl({ url: `${base}/d` });
     assert.equal(r.fetchStatus, 'blocked');
+  });
+});
+
+// i3, 2026-12-01, end to end: a page whose CSS jsdom cannot parse is read, not
+// called a wall; a page with no text, or an HTTP 4xx, is an error page, not ok.
+test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-page', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const css = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'web-fetch', 'css-calc-throws.html'));
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    if (req.url === '/css') return void res.end(css);
+    if (req.url === '/empty') return void res.end('<html><head><title>Shop</title></head><body><div id="app"></div></body></html>');
+    if (req.url === '/gone') return void res.writeHead(410).end('<html><body><p>This listing has been removed for good.</p></body></html>');
+    if (req.url === '/bad') return void res.writeHead(400).end('<html><body><p>The request could not be understood by the server.</p></body></html>');
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.close();
+    await closeBrowser();
+  });
+
+  await t.test('the OneTrust calc($var) page is read: ok, with its text', async () => {
+    const r = await fetchUrl({ url: `${base}/css`, links: true });
+    assert.equal(r.fetchStatus, 'ok', r.error);
+    assert.match(r.text, /ground software team/);
+    assert.equal(r.error, undefined);
+    assert.ok(r.links.includes('https://www.spacex.com/vehicles/'));
+  });
+
+  await t.test('an empty 200 page is an error-page, with a server-authored error', async () => {
+    const r = await fetchUrl({ url: `${base}/empty` });
+    assert.equal(r.fetchStatus, 'error-page');
+    assert.match(r.error, /next to no readable text/);
+    assert.doesNotMatch(r.error, /Shop/, 'the page title never reaches the envelope');
+  });
+
+  await t.test('HTTP 410 is a 404, HTTP 400 an error-page that keeps its text', async () => {
+    assert.equal((await fetchUrl({ url: `${base}/gone` })).fetchStatus, '404');
+    const r = await fetchUrl({ url: `${base}/bad` });
+    assert.equal(r.fetchStatus, 'error-page');
+    assert.match(r.error, /HTTP 400/);
+    assert.match(r.text, /could not be understood/);
   });
 });
