@@ -176,17 +176,32 @@ function waiterNames(): string[] {
   }
 }
 
-function readWaiters(): RenderWaiter[] {
+/**
+ * The waiters in name order. A file that reads but is not a ticket (not JSON, an id
+ * that is not its own name, no integer pid) is no waiter, and its name goes into
+ * `junk` when the caller wants it: sweep() removes it as it removes a dead one, or
+ * waiterNames() would count it for good and keep the fast path shut. Status passes
+ * no `junk` and stays read-only.
+ */
+function readWaiters(junk?: string[]): RenderWaiter[] {
   const out: RenderWaiter[] = [];
   for (const n of waiterNames().sort()) {
+    let raw: string;
     try {
-      const w = JSON.parse(fs.readFileSync(path.join(ticketsDir(), n), 'utf8')) as RenderWaiter;
-      // As e2e-slot's readTicket: the id inside must be the file's own, since sweep() removes the
-      // ticket by it, and an id another process wrote ("../../x") would name a file outside tickets/.
-      if (w && w.id === n.slice(0, -'.json'.length) && Number.isInteger(w.pid)) out.push(w);
+      raw = fs.readFileSync(path.join(ticketsDir(), n), 'utf8');
     } catch {
-      /* left the queue between the reads */
+      continue; // left the queue between the reads, or not a file
     }
+    let w: RenderWaiter | undefined;
+    try {
+      w = JSON.parse(raw) as RenderWaiter;
+    } catch {
+      w = undefined;
+    }
+    // As e2e-slot's readTicket: the id inside must be the file's own, since sweep() removes the
+    // ticket by it, and an id another process wrote ("../../x") would name a file outside tickets/.
+    if (w && w.id === n.slice(0, -'.json'.length) && Number.isInteger(w.pid)) out.push(w);
+    else junk?.push(n);
   }
   return out;
 }
@@ -244,9 +259,13 @@ async function sweep(): Promise<void> {
     if (!c.holder) continue;
     if (!(await alive(c.holder))) breakClaim(c.slot, c.id);
   }
-  for (const w of readWaiters()) {
+  const junk: string[] = [];
+  for (const w of readWaiters(junk)) {
     if (!(await alive(w))) fs.rmSync(path.join(ticketsDir(), `${w.id}.json`), { force: true });
   }
+  // By the name readdir gave, never by anything read from inside: a ticket writeAtomic() wrote is
+  // whole, so one that does not parse never will.
+  for (const n of junk) fs.rmSync(path.join(ticketsDir(), n), { force: true });
   // A dead suite holder would pin this lane at its during-suite limit until the
   // suite lane's own participants noticed; a render waiter clears it too.
   if (Date.now() - lastSuiteSweep > SUITE_SWEEP_EVERY_MS) {
