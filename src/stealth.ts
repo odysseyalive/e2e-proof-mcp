@@ -430,9 +430,14 @@ export const STEALTH_LAUNCH = {
  * used to replace those with fixed values, and the plugin list it put there was a
  * plain Array of {name:'Plugin 1'…}, a tell the real browser never shows. So the
  * plugins are filled in only where there are none, and languages are left alone.
+ *
+ * navigator.webdriver is left to the launch arg (STEALTH_ARGS'
+ * --disable-blink-features=AutomationControlled), which alone reports false with
+ * no own property on real Chrome and the bundled headless shell. MEASURED
+ * 2026-12-01 (issue i1): redefining it here created an own `webdriver` property
+ * and a non-native `() => false` getter, two tells real Chrome never shows.
  */
 export const STEALTH_INIT = `
-  Object.defineProperty(navigator, 'webdriver', { get: () => false });
   if (!navigator.plugins || navigator.plugins.length === 0) {
     Object.defineProperty(navigator, 'plugins', {
       get: () => [1, 2, 3, 4, 5].map((i) => ({ name: 'Plugin ' + i })),

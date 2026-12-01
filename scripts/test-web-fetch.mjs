@@ -382,3 +382,12 @@ test('stealth: the context leaves locale, zone and Accept-Language to the browse
   assert.doesNotMatch(STEALTH_INIT, /languages/);
   assert.match(STEALTH_INIT, /plugins\.length === 0/, 'plugins are filled in only where the browser has none');
 });
+
+// Issue i1, measured 2026-12-01 on real Chrome 158 and the bundled headless shell:
+// the launch arg alone makes navigator.webdriver false with no own property. The
+// init script's defineProperty added an own `webdriver` and a `() => false` getter,
+// two tells real Chrome never shows. Pins: the arg carries it, the script does not.
+test('stealth: the webdriver tell is left to the launch arg, never redefined by the init script', () => {
+  assert.ok(STEALTH_ARGS.includes('--disable-blink-features=AutomationControlled'));
+  assert.doesNotMatch(STEALTH_INIT, /webdriver/);
+});
