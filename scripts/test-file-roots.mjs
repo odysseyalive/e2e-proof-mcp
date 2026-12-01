@@ -23,6 +23,7 @@
 // chrome claims sit at the bottom behind PLAYWRIGHT_MCP_TEST_BROWSER=1, on a
 // fixture profile root and cwd: this checkout's profile hash belongs to live
 // sessions.
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

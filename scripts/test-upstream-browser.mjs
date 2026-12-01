@@ -28,6 +28,7 @@
 // own dir, whose pid is provably dead. Upstream's profile root is redirected with
 // its own test seam, PWMCP_PROFILES_DIR_FOR_TEST, so no real
 // ms-playwright/mcp-chrome-* profile is ever touched.
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import { createHash } from 'node:crypto';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';

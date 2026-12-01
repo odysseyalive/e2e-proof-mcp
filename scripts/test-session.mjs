@@ -4,6 +4,7 @@
 // Asserts: storageState written at mode 600, tokens never echoed, fresh / stale
 // / missing / unreachable, and that retired credKeys/envFile auto-login is refused
 // before anything starts. Run: node --test
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

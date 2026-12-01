@@ -1,7 +1,8 @@
 // The browser tests' TMPDIR must leave room for Chrome's singleton socket (scripts/fixtures/socket-path.mjs).
 // With PLAYWRIGHT_MCP_TEST_BROWSER=1 a TMPDIR too long for it fails HERE, by name and with the cause, as
 // soon as the gate starts; before this, every Chrome launch aborted with a FATAL deep in another file's
-// failure text, and the run then stalled (the release gate now also bounds each test: package.json).
+// failure text, and the run then stalled. Every browser test file also imports fixtures/browser-tmpdir-guard.mjs
+// first, so it fails at once instead of launching (the release gate also bounds each test: package.json).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -28,13 +29,14 @@ test('this run\'s TMPDIR leaves room for Chrome\'s singleton socket', { skip: !B
   assert.equal(socketPathProblem(), null, socketPathProblem() ?? '');
 });
 
-test('the release gate bounds every test and exits once they are done, so a hung test is a named failure', () => {
+test('the release gate bounds every test, so a hung test is a named failure, and never force-exits a file', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(fileURLToPath(new URL('..', import.meta.url)), 'package.json'), 'utf8'));
   const run = pkg.scripts.test;
   const m = /--test-timeout=(\d+)/.exec(run);
   assert.ok(m && Number(m[1]) > 0, `npm test sets a per-test timeout: ${run}`);
   // Sized from the slowest legitimate unit measured with the browser on (34.5 s, web_fetch PDFs and slow pages).
   assert.ok(Number(m[1]) >= 120_000, 'room for the slowest browser test under load');
-  // --test-timeout alone ends the test, not the file: a Chrome or timer it leaves behind keeps the run open.
-  assert.match(run, /--test-force-exit/);
+  // --test-force-exit MEASURED to end a file early with rc 0 and its later tests never reported (test-exfil.mjs:
+  // 19 of 64 in one of four runs, 2026-11-30, Node v26.12.0), so a gate with it can pass on tests that never ran.
+  assert.doesNotMatch(run, /--test-force-exit/);
 });

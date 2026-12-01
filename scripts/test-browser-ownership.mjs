@@ -21,6 +21,7 @@
 // so its registry and profiles are its own. Its reaper still scans the machine,
 // and by planReap's rule it only ever kills an orphan or a dead owner's browser.
 // Nothing here kills a process it did not start.
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';

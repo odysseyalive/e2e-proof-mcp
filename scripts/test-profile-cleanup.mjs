@@ -18,6 +18,7 @@
 // DETERMINISM: liveness is this process's own pid (alive) or 2147483646 (above any
 // pid_max); age is set with utimes after the tree is built. The one real-Chrome
 // case runs only with PLAYWRIGHT_MCP_TEST_BROWSER=1.
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
