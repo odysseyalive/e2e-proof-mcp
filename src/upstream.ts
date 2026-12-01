@@ -287,9 +287,18 @@ function openBrowser(storageState?: string): Promise<BrowserContext> {
  * a file.
  *
  * Judged by whose TURN it is (pageFileAllowed).
+ *
+ * Installed once is not trusted to still be there: the route lives on the
+ * context, and a call can remove it (browser_run_code_unsafe running
+ * page.context().unrouteAll(), reproduced 2026-11-30). So once armed it is put
+ * back before EVERY browser_* call (rearmFileGuard), not only one that names a
+ * file: URL, since a link or a sub-resource the page itself loads names none.
  */
 let fileGuardArmed = false;
-const fileGuarded = new WeakSet<BrowserContext>();
+/** The guard handler each context holds now, so the next install can replace it. */
+const fileGuards = new WeakMap<BrowserContext, (route: Route) => Promise<void>>();
+/** One matcher for every install: Playwright's unroute finds a route by this identity. */
+const isFileUrl = (url: URL): boolean => url.protocol === 'file:';
 
 /** The URL of the page a request came from, or undefined when it cannot be told (a worker). */
 function requestingPage(route: Route): string | undefined {
@@ -300,23 +309,34 @@ function requestingPage(route: Route): string | undefined {
   }
 }
 
+/**
+ * Install the guard, or install it again. The new handler goes on BEFORE the
+ * previous one comes off, so there is no moment without one, and only the
+ * previous one comes off, so repeated installs never pile up. Playwright runs
+ * the newest route first, which also puts the guard back in front of any route
+ * added since.
+ */
 async function installFileGuard(context: BrowserContext): Promise<void> {
-  if (fileGuarded.has(context)) return;
-  await context.route(
-    (url) => url.protocol === 'file:',
-    (route) => {
-      if (!pageFileAllowed(route.request().url(), browserQueue.turnTrust(), requestingPage(route)))
-        return route.abort('accessdenied');
-      return route.fallback();
-    },
-  );
-  fileGuarded.add(context);
+  const previous = fileGuards.get(context);
+  const guard = (route: Route) => {
+    if (!pageFileAllowed(route.request().url(), browserQueue.turnTrust(), requestingPage(route)))
+      return route.abort('accessdenied');
+    return route.fallback();
+  };
+  await context.route(isFileUrl, guard);
+  fileGuards.set(context, guard);
+  if (previous) await context.unroute(isFileUrl, previous);
 }
 
 /** A file: URL is about to be opened: guard every file: request from here on. */
 export async function armFileGuard(): Promise<void> {
   fileGuardArmed = true;
   await current?.guardFiles();
+}
+
+/** Before any other browser_* call: put the guard back if it is armed; never arm it. */
+export async function rearmFileGuard(): Promise<void> {
+  if (fileGuardArmed) await current?.guardFiles();
 }
 
 /** The pool dir each persistent browser_* context was launched on, for the registry (src/lifetime.ts). */
