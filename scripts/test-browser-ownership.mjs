@@ -597,6 +597,36 @@ async function launchBoth(s, w) {
   return dirs;
 }
 
+/**
+ * launchBoth for a short idle time. web_fetch's browser closes once it has been idle that long,
+ * and on a loaded machine browser_navigate can still be launching its Chrome by then, so the two
+ * are never listed at once. Watch the registry while both calls run instead, and keep each
+ * browser the moment it is listed with a Chrome running on it.
+ */
+async function launchEach(s, w) {
+  const seen = new Set();
+  let watching = true;
+  const watcher = (async () => {
+    while (watching) {
+      for (const b of entriesOf(w, s.child.pid)) if (b.userDataDir && processesOn(b.userDataDir).length > 0) seen.add(b.userDataDir);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  })();
+  try {
+    const url = await fixtureUrl('/article');
+    const fetched = await s.call('web_fetch', { url });
+    assert.ok(!fetched.isError && /fixture text/.test(fetched.text), `web_fetch read the fixture: ${fetched.text.slice(0, 300)}`);
+    const nav = await s.call('browser_navigate', { url });
+    assert.ok(!nav.isError, `browser_navigate: ${nav.text.slice(0, 300)}`);
+    await waitFor(() => seen.size >= 2, 5_000, 'both browsers listed in the registry, each with a Chrome running on it');
+  } finally {
+    watching = false;
+    await watcher;
+  }
+  assert.equal(seen.size, 2, `two browsers, one per kind: ${[...seen].join(', ')}`);
+  return [...seen];
+}
+
 async function assertAllGone(dirs, ms = 10_000) {
   await waitFor(() => dirs.every((d) => processesOn(d).length === 0), ms, `no process left on ${dirs.join(', ')}`);
 }
@@ -684,7 +714,7 @@ test('idle: both browsers close after the idle time and relaunch on the next cal
   const s = startServer(w, { E2E_PROOF_MCP_BROWSER_IDLE_MS: '1500' });
   try {
     await s.init();
-    const dirs = await launchBoth(s, w);
+    const dirs = await launchEach(s, w);
     await assertAllGone(dirs, 8_000);
     // Chrome is gone a few ms before the server knows it: context.close() resolves
     // after the process exits, and only then does done() drop the entry (src/upstream.ts).
