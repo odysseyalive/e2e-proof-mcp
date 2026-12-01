@@ -51,8 +51,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  breakJunkSlot,
   cpuCount,
+  dropJunk,
   newTicketId,
+  openIndexes,
+  readStateFile,
+  scanSlots,
+  type SlotEntry,
   ownStart,
   sleep,
   slotDir,
@@ -140,52 +146,38 @@ export function renderLimit(): number {
   return suiteHeldFast() ? renderSlotsDuringSuite() : renderSlots();
 }
 
+type ClaimRead = { slot: number; holder?: RenderHolder; id?: string; junk?: SlotEntry['junk'] };
+
 /**
- * The claims on disk. `junk` marks one whose file reads but is not a holder (not JSON,
- * or not an object): tryClaim() renames a whole file into place, so it never will be.
- * sweep() breaks it as it breaks a dead holder's, or freeSlots() would count it for good.
+ * The claims on disk. `junk` marks a slots/<n> that holds no claim (scanSlots: not a
+ * directory, not listable, or its entry not a regular file), and one whose file reads but
+ * is not a holder (not JSON, or not an object): tryClaim() renames a whole file into place,
+ * so it never will be. sweep() breaks junk as it breaks a dead holder's claim, and
+ * freeSlots() never counts it. A claim file read as 'gone' was released between the reads.
  */
-function readClaims(): { slot: number; holder?: RenderHolder; id: string; junk?: true }[] {
-  let names: string[];
-  try {
-    names = fs.readdirSync(slotsDir());
-  } catch {
-    return [];
-  }
-  const out: { slot: number; holder?: RenderHolder; id: string; junk?: true }[] = [];
-  for (const n of names) {
-    if (!/^\d+$/.test(n)) continue;
-    const dir = path.join(slotsDir(), n);
+function readClaims(): ClaimRead[] {
+  return scanSlots(slotsDir()).map((e): ClaimRead => {
+    if (e.junk || e.id === undefined) return e;
+    const r = readStateFile(path.join(slotsDir(), String(e.slot), e.id));
+    if (r === 'gone') return { slot: e.slot, id: e.id };
+    if (r === 'junk') return { slot: e.slot, id: e.id, junk: 'entry' };
+    let holder: RenderHolder | undefined;
     try {
-      const id = fs.readdirSync(dir).find((f) => !f.startsWith('.'));
-      if (!id) continue;
-      let raw: string | undefined;
-      try {
-        raw = fs.readFileSync(path.join(dir, id), 'utf8');
-      } catch {
-        /* released between the reads */
-      }
-      let holder: RenderHolder | undefined;
-      try {
-        holder = raw === undefined ? undefined : (JSON.parse(raw) as RenderHolder);
-      } catch {
-        holder = undefined;
-      }
-      if (raw !== undefined && (holder === null || typeof holder !== 'object')) {
-        out.push({ slot: Number(n), id, junk: true });
-        continue;
-      }
-      out.push({ slot: Number(n), holder, id });
+      holder = JSON.parse(r.text) as RenderHolder;
     } catch {
-      /* released between the reads */
+      holder = undefined;
     }
-  }
-  return out;
+    return holder !== null && typeof holder === 'object' ? { slot: e.slot, holder, id: e.id } : { slot: e.slot, id: e.id, junk: 'entry' };
+  });
 }
 
-function waiterNames(): string[] {
+/**
+ * The tickets/ entries, any kind. Only a regular file can be a waiter (readWaiters); any entry at
+ * all sends a call down the slow path, whose sweep removes the ones that are not.
+ */
+function waiterEntries(): fs.Dirent[] {
   try {
-    return fs.readdirSync(ticketsDir()).filter((n) => n.endsWith('.json') && !n.startsWith('.'));
+    return fs.readdirSync(ticketsDir(), { withFileTypes: true }).filter((d) => d.name.endsWith('.json') && !d.name.startsWith('.'));
   } catch {
     return [];
   }
@@ -194,22 +186,23 @@ function waiterNames(): string[] {
 /**
  * The waiters in name order. A file that reads but is not a ticket (not JSON, an id
  * that is not its own name, no integer pid) is no waiter, and its name goes into
- * `junk` when the caller wants it: sweep() removes it as it removes a dead one, or
- * waiterNames() would count it for good and keep the fast path shut. Status passes
- * no `junk` and stays read-only.
+ * `junk` when the caller wants it, as does a directory, symlink, FIFO or unreadable file:
+ * sweep() removes it as it removes a dead one, or it would keep the fast path shut for
+ * good. Status passes no `junk` and stays read-only.
  */
 function readWaiters(junk?: string[]): RenderWaiter[] {
   const out: RenderWaiter[] = [];
-  for (const n of waiterNames().sort()) {
-    let raw: string;
-    try {
-      raw = fs.readFileSync(path.join(ticketsDir(), n), 'utf8');
-    } catch {
-      continue; // left the queue between the reads, or not a file
+  for (const d of waiterEntries().sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const n = d.name;
+    const r = d.isFile() ? readStateFile(path.join(ticketsDir(), n)) : 'junk';
+    if (r === 'gone') continue; // left the queue between the reads
+    if (r === 'junk') {
+      junk?.push(n); // a directory, symlink, FIFO, or a file this process cannot read
+      continue;
     }
     let w: RenderWaiter | undefined;
     try {
-      w = JSON.parse(raw) as RenderWaiter;
+      w = JSON.parse(r.text) as RenderWaiter;
     } catch {
       w = undefined;
     }
@@ -250,10 +243,13 @@ function breakClaim(slot: number, id: string): void {
   }
 }
 
-/** Free indices under the limit, when the lane's holders are under it at all. */
-function freeSlots(claims: { slot: number }[], limit: number): number[] {
-  if (claims.length >= limit) return [];
-  return [...Array(limit).keys()].filter((i) => !claims.some((c) => c.slot === i));
+/**
+ * Free indices for the holders still under the limit. Junk is never counted as a holder; an index
+ * junk still sits on is skipped, and the next one offered (openIndexes).
+ */
+function freeSlots(claims: { slot: number; junk?: unknown }[], limit: number): number[] {
+  const held = claims.filter((c) => !c.junk).length;
+  return held >= limit ? [] : openIndexes(claims.map((c) => c.slot), limit - held);
 }
 
 const aliveCache = new Map<string, { at: number; alive: boolean }>();
@@ -272,8 +268,8 @@ let lastSuiteSweep = 0;
 async function sweep(): Promise<void> {
   for (const c of readClaims()) {
     // By the name readdir gave (c.id), as a dead holder's claim is broken.
-    if (c.junk) breakClaim(c.slot, c.id);
-    if (!c.holder) continue;
+    if (c.junk) breakJunkSlot(slotsDir(), c);
+    if (!c.holder || c.id === undefined) continue;
     if (!(await alive(c.holder))) breakClaim(c.slot, c.id);
   }
   const junk: string[] = [];
@@ -282,7 +278,7 @@ async function sweep(): Promise<void> {
   }
   // By the name readdir gave, never by anything read from inside: a ticket writeAtomic() wrote is
   // whole, so one that does not parse never will.
-  for (const n of junk) fs.rmSync(path.join(ticketsDir(), n), { force: true });
+  for (const n of junk) dropJunk(path.join(ticketsDir(), n));
   // A dead suite holder would pin this lane at its during-suite limit until the
   // suite lane's own participants noticed; a render waiter clears it too.
   if (Date.now() - lastSuiteSweep > SUITE_SWEEP_EVERY_MS) {
@@ -534,9 +530,11 @@ async function queueForRender(tool: string, opts: RenderOptions): Promise<Render
     return false;
   };
 
-  // Fast path: nobody waiting and a slot free under the limit.
+  // Fast path: nobody waiting, no junk, and a slot free under the limit. Junk is never counted,
+  // but any entry in tickets/ and any junk claim sends the call down the slow path, whose sweep removes it.
   fs.mkdirSync(slotsDir(), { recursive: true, mode: 0o700 });
-  if (waiterNames().length === 0 && claimAny(freeSlots(readClaims(), renderLimit()))) {
+  const seen = readClaims();
+  if (waiterEntries().length === 0 && !seen.some((c) => c.junk) && claimAny(freeSlots(seen, renderLimit()))) {
     markServed(key);
     return granted(false, new Set());
   }
