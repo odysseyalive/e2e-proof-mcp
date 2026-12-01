@@ -216,6 +216,61 @@ test('fetchStatus: an Italian article that mentions cookies only past its openin
   assert.equal(classifyHealth(`<html><body><p>${article}</p></body></html>`, 200, article), 'ok');
 });
 
+// i1, 2026-12-01: an amazon.se product page came back as its cookie notice with
+// fetchStatus "ok", because the consent tell knew no Swedish. Synthetic banners
+// only: amazon.se walls automated reads, so it is never fetched from a test.
+test('fetchStatus: Swedish banners returned as the body are consent-walls', () => {
+  for (const banner of [
+    // Amazon-shaped: a heading the tell does not know, then the banner's opening line.
+    'Välj cookie-inställningar Vi använder cookies och liknande verktyg som är nödvändiga för att du ska kunna ' +
+      'göra inköp och för att förbättra din köpupplevelse. Acceptera Avvisa Anpassa cookies',
+    'Den här webbplatsen använder kakor för att webbplatsen ska fungera och för att mäta trafiken. ' +
+      'Godkänn alla Endast nödvändiga Inställningar',
+    'Vi använder oss av cookies för att anpassa innehåll och annonser. Acceptera alla Avböj alla Anpassa',
+    'DENNA WEBBPLATS ANVÄNDER COOKIES. Läs mer i vår integritetspolicy. Tillåt alla Neka',
+  ]) {
+    assert.equal(classifyHealth(`<html><body><p>${banner}</p></body></html>`, 200, banner), 'consent-wall', banner);
+  }
+});
+
+test('fetchStatus: Swedish articles that mention cookies stay ok', () => {
+  // Substantial: an article ABOUT cookie banners that quotes one in its opening.
+  const longRead =
+    '"Den här webbplatsen använder cookies" står det i rutan som möter besökaren på nästan varje svensk sajt. ' +
+    'Integritetsskyddsmyndigheten granskade under hösten hur ett urval av de största webbplatserna utformar sina ' +
+    'samtyckesrutor, och resultatet var blandat. Många rutor gjorde det enkelt att godkänna allt men krävde flera ' +
+    'klick för att neka, något som myndigheten menar strider mot kravet på att samtycke ska vara frivilligt. ' +
+    'Granskningen omfattade nyhetssajter, e-handel och myndigheters egna webbplatser. ' +
+    'I rapporten beskrivs hur besökaren i flera fall fick välja mellan att godkänna alla kakor eller att lämna sidan, ' +
+    'ett upplägg som enligt myndigheten inte ger ett verkligt val. Andra sajter dolde knappen för att avböja bakom ' +
+    'en länk till inställningar, eller förvalde alla kategorier så att besökaren själv fick bocka ur dem en efter en. ' +
+    'Myndigheten påpekar också att informationen i rutan ofta är svår att förstå: den beskriver ändamål i allmänna ' +
+    'ordalag och anger sällan hur länge uppgifterna sparas eller vilka tredje parter som tar del av dem. ' +
+    'Flera av de granskade företagen har efter granskningen ändrat sina rutor så att det går lika snabbt att neka ' +
+    'som att godkänna. Myndigheten följer upp granskningen under våren och kan då besluta om sanktionsavgifter för ' +
+    'de aktörer som inte har rättat sig. Branschorganisationerna välkomnar tydligare riktlinjer men varnar för att ' +
+    'regelverket tolkas olika i olika EU-länder, vilket gör det svårt för företag som säljer över gränserna. ' +
+    'Konsumentorganisationer efterlyser samtidigt en gemensam knapp som fungerar likadant överallt.';
+  assert.ok(longRead.length >= 1500, `the article is ${longRead.length} chars`);
+  assert.equal(classifyHealth(`<html><body><p>${longRead}</p></body></html>`, 200, longRead), 'ok');
+
+  // Short, with the phrase past the 300-char window, so the size guard does not save it.
+  const shop =
+    'Vävstugan i Dalarna har vävt trasmattor sedan femtiotalet, i ett gammalt skolhus där vävstolarna står i rad ' +
+    'under de höga fönstren. I den här texten berättar vi hur en matta blir till, från klippta trasor till färdig ' +
+    'fåll, och varför det tar några veckor innan en beställning skickas. En teknisk notis för den som undrar: vi ' +
+    'använder cookies bara för varukorgen och säljer inga uppgifter vidare. Nu tillbaka till vävstolen.';
+  assert.ok(shop.indexOf('använder cookies') > 300, 'the phrase sits past the 300-char window');
+  assert.ok(shop.length < 1500, 'short enough that the size guard does not save it');
+  assert.equal(classifyHealth(`<html><body><p>${shop}</p></body></html>`, 200, shop), 'ok');
+
+  // "Kakor" is also the Swedish word for biscuits: a short baking page opening with it is no banner.
+  const baking =
+    'Sju sorters kakor till kaffet. Vi bakar kakor efter mormors recept: drömmar, hallongrottor och ' +
+    'kolasnittar. Till hallongrottorna använder vi smör, socker och hallonsylt.';
+  assert.equal(classifyHealth(`<html><body><p>${baking}</p></body></html>`, 200, baking), 'ok');
+});
+
 test('fetchStatus: unclosed tags cannot make the wall check quadratic', () => {
   // A lazy `<script[\s\S]*?</script>` rescanned to the end for every unclosed
   // opener; 2 MB of bare `<script` and `<` took minutes. A linear pass is instant.
