@@ -41,6 +41,7 @@ import {
   extractLinkIndex,
   extractPdfText,
   jarWorthKeeping,
+  nearEmpty,
   wallVendor,
   type Citation,
   type FetchStatus,
@@ -581,7 +582,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
   let keepJar = false;
   // Whether the navigation got an answer. A throw before that never reached the
   // site, so it may be 'unreachable'; a throw after it reached one.
-  let navigated = false;
+  let stage: RenderStage = 'navigating';
   try {
     if (opts.session) {
       const file = sessionFilePath(opts.session);
@@ -664,7 +665,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
     // already arrived in full. Same 20s budget; past it, extract what rendered.
     const deadline = Date.now() + FETCH_TIMEOUT_MS;
     const resp = await page.goto(url, { waitUntil: 'commit', timeout: FETCH_TIMEOUT_MS });
-    navigated = true;
+    stage = 'rendering';
     const loaded = await page
       .waitForLoadState('domcontentloaded', { timeout: Math.max(1, deadline - Date.now()) })
       .then(() => true, () => false);
@@ -679,6 +680,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
     // "blocked" with no reason.
     if (ctHeader.includes('application/pdf') || (/\.pdf($|\?)/i.test(url) && !ctHeader.includes('text/html'))) {
       const got = resp ? await pdfBytes(page, resp) : 'there was no response to read';
+      stage = 'extracting';
       const bytes = typeof got === 'string' ? undefined : got;
       const pdf = bytes ? await extractPdfText(bytes) : { title: '', text: '' };
       result = {
@@ -712,6 +714,8 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
       // this costs one click per domain, ever.
       await dismissConsent(page);
       const html = await page.content();
+      // The page is in hand: from here on everything is pure code over a string.
+      stage = 'extracting';
       let readable = extractReadable(html, finalUrl);
       let fetchStatus = classifyHealth(html, status, readable.text);
       // Sent somewhere that reads as a sign-in step: the page needs a login, or the
@@ -744,6 +748,9 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
           note = 'index page: body is a "label | url" list of on-site links, not prose';
         }
       }
+      // A body that really is empty: classifyHealth reads an empty text as "not
+      // extracted", and the rescue above finds no links in a page with no text.
+      if (fetchStatus === 'ok' && nearEmpty(readable.text)) fetchStatus = 'error-page';
 
       result = {
         url: finalUrl,
@@ -765,6 +772,15 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
         result.error =
           'a cookie-consent notice was returned instead of page content and could not be dismissed; ' +
           'the real content may still be in the DOM. Retry, or add an accept selector to ACCEPT_SELECTORS in src/consent.ts';
+      }
+      // Server-authored only: the status code, never the page's title or text, which
+      // stay in the quarantined body. Setting `error` also keeps it out of the cache.
+      if (fetchStatus === 'error-page') {
+        result.error =
+          status >= 400 && status < 500
+            ? `the site answered HTTP ${status}: an error page, not the page asked for; its text is the body`
+            : 'next to no readable text came back: a site error page, or a page that never filled in. ' +
+              'Not a bot wall; retry later, or treat the source as unavailable';
       }
       if (serverError) {
         result.error = `the site answered HTTP ${status} (unavailable or rate-limited); retry shortly`;
@@ -795,23 +811,27 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
     if (!walled.has(result) && !result.error && loaded) cache.set(cacheKey, result);
     return result;
   } catch (err) {
-    // A refused redirect hop reaches here as a bare chromium error code, so the
-    // guard's own reason wins when it has one. Two branches, and they differ in
-    // PROVENANCE, not only in wording: the guard's reason is server-authored and
-    // belongs in the envelope; anything else is a caught error from a navigation
-    // the page steered, so it is quarantined instead.
-    //
-    // A navigation that never reached a site is 'unreachable', not 'blocked'. It used
-    // to be 'blocked' like every other throw, and a caller reads 'blocked' as a bot
-    // wall: 2026-11-24 an eBay scan's machine lost its network
-    // (net::ERR_INTERNET_DISCONNECTED), web_fetch said 'blocked', and the scan backed
-    // off for hours from a site that had refused nothing.
-    if (!navigated && isUnreachable(err)) {
+    // Two provenances, two arguments: `error` is the server's own sentence, and the
+    // caught text, which a page may have steered, is quarantined as `errorDetail`.
+    // The status says whose failure it was (thrownStatus). The outbound guard's own
+    // refusal never reaches here: it returns 'blocked' before the render starts.
+    const status = thrownStatus(err, stage);
+    if (status === 'unreachable') {
       return errorResult(
         url,
         'unreachable',
         'the page could not be reached: the network or DNS failed, or the host did not answer. This is not ' +
           'a bot wall and the site refused nothing; retry later. The browser error is quarantined below as `errorDetail`',
+        opts.links,
+        briefly(err),
+      );
+    }
+    if (status === 'internal-error') {
+      return errorResult(
+        url,
+        'internal-error',
+        'web_fetch failed while reading a page the site served: a fault in this server, not a bot wall, and the ' +
+          'site refused nothing. Retrying will not help; report it. The error is quarantined below as `errorDetail`',
         opts.links,
         briefly(err),
       );
@@ -897,6 +917,32 @@ export function isUnreachable(err: unknown): boolean {
   return code ? UNREACHABLE_NET_ERRORS.has(code) : /^(page\.goto: )?Timeout \d+ms exceeded/.test(msg);
 }
 
+/** How far a render got when it threw: before the navigation committed, after it, or with the page in hand. */
+export type RenderStage = 'navigating' | 'rendering' | 'extracting';
+
+/**
+ * The status a thrown render failure leaves with. stackoverflow.blog, 2026-12-01:
+ * our own extraction threw a SyntaxError on the page's CSS, and the catch called
+ * every throw 'blocked', which a caller reads as a bot wall.
+ *
+ * Ours, 'internal-error': any throw once the page is in hand (pure code over a
+ * string the site already sent), and a JavaScript exception of this process
+ * wherever it was thrown. Decided by where and by type, never by the message: a
+ * browser or network failure reaches here as a Playwright Error, never as these.
+ * Before the navigation committed, a network failure is 'unreachable'
+ * (isUnreachable). Everything else stays 'blocked', as before: a refusal by the
+ * browser's policy (ERR_ACCESS_DENIED), by name (ERR_BLOCKED_BY_*), or at TLS or
+ * HTTP/2 by a host that answered.
+ */
+export function thrownStatus(err: unknown, stage: RenderStage): FetchStatus {
+  if (stage === 'extracting') return 'internal-error';
+  if (err instanceof SyntaxError || err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) {
+    return 'internal-error';
+  }
+  if (stage === 'navigating' && isUnreachable(err)) return 'unreachable';
+  return 'blocked';
+}
+
 /** Playwright errors carry a whole browser log; keep the head of it, not all of it. */
 function briefly(err: unknown, max = 400): string {
   const msg = err instanceof Error ? err.message : String(err);
@@ -954,7 +1000,10 @@ const definition: Tool = {
     'reused by later fetches there. While the window still waits for the human, fetchStatus is ' +
     '"awaiting-human": do NOT drop that source; report the URL to your parent agent or the user and retry ' +
     'later, which reads with the clearance. fetchStatus:"blocked" is a wall no window can open for, or a refusal. ' +
-    'fetchStatus:"unreachable" means the network, DNS or host failed before any site answered: not a wall, retry later.',
+    'fetchStatus:"unreachable" means the network, DNS or host failed before any site answered: not a wall, retry later. ' +
+    'fetchStatus:"error-page" means the site answered with an error (HTTP 4xx) or next to no readable text: not a wall; ' +
+    'do not cite it as the page. fetchStatus:"internal-error" means web_fetch itself failed on a page the site ' +
+    'served: not a wall, the site refused nothing; report it.',
   inputSchema: {
     type: 'object',
     properties: {

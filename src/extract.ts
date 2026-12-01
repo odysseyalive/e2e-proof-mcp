@@ -26,7 +26,14 @@ export type FetchStatus =
   | 'consent-wall'
   // The network or the host could not be reached: no site answered, so nothing
   // refused us. Never a wall (see isUnreachable in tools/web-fetch.ts).
-  | 'unreachable';
+  | 'unreachable'
+  // The site answered, but with an error page: an HTTP 4xx other than the ones
+  // named above, or a page with next to no readable text (see nearEmpty). Not a
+  // wall, and the text that came back is kept.
+  | 'error-page'
+  // web_fetch itself failed on a page the site served: a fault in this server.
+  // Never a wall, and the site refused nothing (see thrownStatus in tools/web-fetch.ts).
+  | 'internal-error';
 export type ContentType = 'html' | 'pdf';
 
 export interface CslAuthor {
@@ -230,7 +237,26 @@ export function classifyHealth(html: string, httpStatus = 200, bodyText?: string
   // opens the body and no substantial article came through with it; an article
   // about cookie law stays 'ok'.
   if (!substantial && CONSENT_TELL.test(body.slice(0, 300))) return 'consent-wall';
+  // The site said the request failed. Checked after every named failure, so a wall
+  // or a sign-in page served with an odd 4xx keeps its name. 410 Gone is a
+  // not-found that stays so. Bounded below too: status 0 means no response at all.
+  if (httpStatus >= 400 && httpStatus < 500) return httpStatus === 410 ? '404' : 'error-page';
+  // An empty `bodyText` means "not extracted" here, as it does for `short` above;
+  // web_fetch applies nearEmpty itself to a body that really is empty.
+  if (body.length > 0 && nearEmpty(body)) return 'error-page';
   return 'ok';
+}
+
+/**
+ * Whether readable text carries next to nothing: fewer than ten letters or digits.
+ * amazon.se, 2026-12-01: Amazon's "an unexpected error has occurred" page came back
+ * 200 with '.se' as the whole text and was reported 'ok'. The amount of text decides,
+ * never the wording of a title, which is in whatever language the site speaks.
+ * Ten is the lowest bar that catches that page while a short page that still says
+ * something ('Contact Send', a form with its button) stays content.
+ */
+export function nearEmpty(text: string): boolean {
+  return (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 10;
 }
 
 /**
@@ -245,7 +271,15 @@ export function classifyHealth(html: string, httpStatus = 200, bodyText?: string
 export function jarWorthKeeping(status: FetchStatus): boolean {
   // 'unreachable' too: no site answered, so the jar holds nothing the site said.
   // 'awaiting-human' is a wall like 'blocked', with a window open for the human.
-  return status !== 'blocked' && status !== 'awaiting-human' && status !== 'login-wall' && status !== 'unreachable';
+  // 'error-page' writes back: the site answered as itself, as it does with a 404.
+  // 'internal-error' too: the page was never classified, so it may have been a wall.
+  return (
+    status !== 'blocked' &&
+    status !== 'awaiting-human' &&
+    status !== 'login-wall' &&
+    status !== 'unreachable' &&
+    status !== 'internal-error'
+  );
 }
 
 /**
@@ -311,6 +345,83 @@ export function keepSavedBotCookies(saved: Jar, refreshed: Jar): Jar {
 
 // ── Readable content ─────────────────────────────────────────────────────────
 
+/**
+ * Parse rendered HTML into a document, never throwing. jsdom parses every <style>
+ * block and style= attribute as it builds the tree, and its calc() resolver throws
+ * on CSS it cannot read: stackoverflow.blog, 2026-12-01, ships OneTrust's banner
+ * CSS with an uncompiled SCSS variable, `calc(100% - 2 * $facelift-left-right-margin)`,
+ * and every extractor threw ") is expected". Nothing here reads CSS, so the page is
+ * parsed again without it; a page that still will not parse is an empty document.
+ */
+function parseHtml(html: string, url: string): Document {
+  try {
+    return new JSDOM(html, { url }).window.document;
+  } catch {
+    /* CSS jsdom rejects, or a URL it rejects; try again without the CSS */
+  }
+  try {
+    return new JSDOM(withoutCss(html), { url }).window.document;
+  } catch {
+    /* no URL either: an empty document, which cannot throw */
+  }
+  return new JSDOM('').window.document;
+}
+
+/**
+ * The HTML with every <style> element and style= attribute taken out. One forward
+ * pass with indexOf, as visibleText does, never a lazy regex over the document; the
+ * one regex runs on a single tag. Script bodies are copied through untouched, and
+ * a tag's end is found outside its quoted values, so `title="a > b"` cannot hide a
+ * style= after it. An opener with no closer ends the scan.
+ */
+function withoutCss(html: string): string {
+  const lower = html.toLowerCase();
+  const out: string[] = [];
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) {
+      out.push(html.slice(i));
+      break;
+    }
+    out.push(html.slice(i, lt));
+    const opens = (name: string) =>
+      lower.startsWith(`<${name}`, lt) && !/[a-z0-9_-]/.test(lower.charAt(lt + name.length + 1));
+    if (lower.startsWith('<!--', lt)) {
+      const end = lower.indexOf('-->', lt + 4);
+      if (end < 0) break;
+      out.push(html.slice(lt, end + 3));
+      i = end + 3;
+      continue;
+    }
+    if (opens('style') || opens('script')) {
+      const name = opens('style') ? 'style' : 'script';
+      const close = lower.indexOf(`</${name}`, lt + name.length + 1);
+      const end = close < 0 ? -1 : lower.indexOf('>', close);
+      if (end < 0) break;
+      if (name === 'script') out.push(html.slice(lt, end + 1));
+      i = end + 1;
+      continue;
+    }
+    let end = lt + 1;
+    let quote = '';
+    for (; end < html.length; end++) {
+      const ch = html.charAt(end);
+      if (quote) {
+        if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+    }
+    if (end >= html.length) break;
+    out.push(html.slice(lt, end + 1).replace(/\sstyle\s*=\s*("[^"]*"|'[^']*'|[^\s>]*)/gi, ''));
+    i = end + 1;
+  }
+  return out.join('');
+}
+
 export interface Readable {
   title: string;
   text: string;
@@ -320,8 +431,7 @@ export interface Readable {
 
 /** Run Mozilla Readability over the rendered DOM; fall back to body text. */
 export function extractReadable(html: string, url: string): Readable {
-  const dom = new JSDOM(html, { url });
-  const doc = dom.window.document;
+  const doc = parseHtml(html, url);
   const title = doc.title || '';
   try {
     const article = new Readability(doc.cloneNode(true) as Document).parse();
@@ -470,7 +580,7 @@ function fromJsonLd(doc: Document): Partial<Citation> | undefined {
  * a scraped byline, never from structured metadata.
  */
 export function extractCitation(html: string, url: string): Citation {
-  const doc = new JSDOM(html, { url }).window.document;
+  const doc = parseHtml(html, url);
   const title = doc.title || meta(doc, 'meta[property="og:title"]') || '';
   const image = leadImage(doc, url);
   // Every branch below spreads `base`, so the image rides along whichever one wins.
@@ -587,7 +697,7 @@ export type LinkScope = 'outbound' | 'same-origin' | 'all';
  * usually sits outside <main>/<article>.
  */
 export function harvestLinks(html: string, url: string, scope: LinkScope = 'outbound'): Leads {
-  const doc = new JSDOM(html, { url }).window.document;
+  const doc = parseHtml(html, url);
   let origin = '';
   try {
     origin = new URL(url).hostname;
@@ -644,7 +754,7 @@ export function harvestLinks(html: string, url: string, scope: LinkScope = 'outb
  * archive or table of contents stops being a dead end.
  */
 export function extractLinkIndex(html: string, url: string, max = 300): string {
-  const doc = new JSDOM(html, { url }).window.document;
+  const doc = parseHtml(html, url);
   let origin = '';
   try {
     origin = new URL(url).hostname;

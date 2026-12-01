@@ -13,6 +13,7 @@ import {
   extractCitation,
   detectCms,
   harvestLinks,
+  extractLinkIndex,
   extractPdfText,
   jarWorthKeeping,
   isBotManagerCookie,
@@ -311,6 +312,81 @@ test('fetchStatus: 403 is a hard block whatever the page says', () => {
   assert.equal(classifyHealth('<html><head><title>News</title></head><body>An ordinary page.</body></html>', 403), 'blocked');
 });
 
+// i3, 2026-12-01: an amazon.se product page came back as Amazon's own error page
+// ("Ett oväntat fel har inträffat", an unexpected error has occurred), served 200,
+// with fetchStatus "ok" and '.se' as the whole text. Judged on how little text came
+// through, never on the words of the title.
+test('fetchStatus: a 200 page with next to no readable text is an error-page, not ok', async () => {
+  const errorPage =
+    '<html><head><title>Amazon.se Ett oväntat fel har inträffat.</title></head>' +
+    '<body><a href="/ref=cs_503_logo"><img alt="Amazon.se" src="/logo.png"></a><b>.se</b></body></html>';
+  assert.equal(classifyHealth(errorPage, 200, '.se'), 'error-page');
+  // The same page under a title that says nothing: the text decides, not the title.
+  assert.equal(classifyHealth(errorPage.replace(/<title>[^<]*/, '<title>Amazon.se'), 200, '.se'), 'error-page');
+  // A wall that is short is still a wall, not an error page.
+  assert.equal(classifyHealth(html('blocked.html'), 200, 'x'), 'blocked');
+  const { nearEmpty } = await import('../dist/extract.js');
+  assert.equal(typeof nearEmpty, 'function', 'nearEmpty is exported');
+  for (const t of ['', '   ', '.se', 'ok', '{}', '— · —']) assert.equal(nearEmpty(t), true, JSON.stringify(t));
+  // The shortest page a test above pins as ok ('Contact Send', the Turnstile form) stays content.
+  for (const t of ['Contact Send', 'Hello, world.', '予期しないエラーが発生しました']) assert.equal(nearEmpty(t), false, t);
+});
+
+test('fetchStatus: HTTP 4xx other than 403, 404 and 429 is never ok', () => {
+  const page = '<html><head><title>Request</title></head><body><p>The request could not be served.</p></body></html>';
+  const text = 'The request could not be served.';
+  for (const code of [400, 401, 402, 405, 409, 422, 451]) assert.equal(classifyHealth(page, code, text), 'error-page', code);
+  // Gone is not-found that will not come back.
+  assert.equal(classifyHealth(page, 410, text), '404');
+  // A bot wall served with an odd 4xx is still a wall.
+  assert.equal(classifyHealth(html('blocked.html'), 405), 'blocked');
+  // No response at all (status 0) is not a 4xx.
+  assert.equal(classifyHealth(page, 0, text), 'ok');
+});
+
+// i3, 2026-12-01: stackoverflow.blog came back fetchStatus "blocked" with the error
+// ") is expected". OneTrust's banner CSS ships an uncompiled SCSS variable,
+// `calc(100% - 2 * $facelift-left-right-margin)`, and jsdom's calc() resolver throws
+// on it while it builds the tree, from a <style> block and a style= attribute alike.
+test('extract: CSS jsdom cannot parse, in a <style> block or a style= attribute, never throws', () => {
+  const url = 'https://stackoverflow.blog/2021/05/13/building-the-software-that-helps-build-spacex/';
+  const fx = html('css-calc-throws.html');
+  const article = '<main><article><h1>Ground software</h1><p>' + 'The ground software team writes the tools. '.repeat(20) + '</p>' +
+    '<a href="https://www.spacex.com/vehicles/">vehicles</a></article></main>';
+  const pages = {
+    fixture: fx,
+    style: `<html><head><title>T</title><style>#x{width:calc(100% - 2 * $v)}</style></head><body>${article}</body></html>`,
+    attribute: `<html><head><title>T</title></head><body><div style="width:calc(100% - 2 * $v)">x</div>${article}</body></html>`,
+  };
+  for (const [name, h] of Object.entries(pages)) {
+    const r = extractReadable(h, url);
+    assert.match(r.text, /ground software team/i, `${name}: the article text survives`);
+    assert.equal(classifyHealth(h, 200, r.text), 'ok', name);
+    assert.ok(extractCitation(h, url).title, `${name}: citation`);
+    assert.ok(harvestLinks(h, url).links.includes('https://www.spacex.com/vehicles/'), `${name}: outbound link`);
+    assert.equal(typeof extractLinkIndex(h, url), 'string', `${name}: link index`);
+  }
+  const c = extractCitation(fx, url);
+  assert.equal(c.title, 'Building the software that helps build SpaceX - Stack Overflow');
+  assert.equal(c['container-title'], 'Stack Overflow Blog');
+  assert.deepEqual(c.issued, { 'date-parts': [[2021, 5, 13]] });
+  // A style= on a later tag, after a quoted '>' in an earlier one, is still found.
+  const quoted = `<html><body><a title="a > b" href="/x">x</a><p style="width:calc(1px - 2 * $v)">y</p>${article}</body></html>`;
+  assert.match(extractReadable(quoted, url).text, /ground software team/i);
+  // A broken page and a broken URL still come back, never throw.
+  assert.doesNotThrow(() => extractReadable('<div style="width:calc(1px - $v)">', 'not a url'));
+});
+
+test('extract: the CSS fallback is one linear pass, even over unclosed tags', () => {
+  // Only reached once the first parse throws, so every case opens with the trigger.
+  for (const unit of ['<style>', '<style ', '<!--x', '<div style="', '<a title="', '<script>']) {
+    const h = `<div style="width:calc(1px - 2 * $v)">t</div>${unit.repeat(400_000 / unit.length)}`;
+    const t0 = Date.now();
+    extractReadable(h, 'https://x.test/');
+    assert.ok(Date.now() - t0 < 4000, `${JSON.stringify(unit)} took ${Date.now() - t0} ms`);
+  }
+});
+
 test('citation: JSON-LD yields author + dateConfidence high', () => {
   const c = extractCitation(html('article-jsonld.html'), 'https://coastalreview.test/tides');
   assert.ok(c.author.length >= 1, 'has an author');
@@ -383,8 +459,8 @@ test('robustness: extractors never throw on garbage input', () => {
 // eBay, 2026-11-23: a walled session read saved the cookies the wall had just
 // rewritten over the human's capture. Only a read that came back as content writes.
 test('jarWorthKeeping: a wall or a sign-in redirect never writes the session jar back', () => {
-  for (const s of ['blocked', 'awaiting-human', 'login-wall', 'unreachable']) assert.equal(jarWorthKeeping(s), false, s);
-  for (const s of ['ok', '404', 'paywall', 'parked', 'consent-wall']) assert.equal(jarWorthKeeping(s), true, s);
+  for (const s of ['blocked', 'awaiting-human', 'login-wall', 'unreachable', 'internal-error']) assert.equal(jarWorthKeeping(s), false, s);
+  for (const s of ['ok', '404', 'paywall', 'parked', 'consent-wall', 'error-page']) assert.equal(jarWorthKeeping(s), true, s);
 });
 
 // eBay, 2026-11-23: the names its Akamai and Radware defences set on a real read,
