@@ -71,14 +71,16 @@ export const ACCEPT_SELECTORS = [
   '.cmplz-accept', // Complianz (WordPress)
   '.iubenda-cs-accept-btn', // iubenda
   '.cky-btn-accept', // CookieYes
+  '#sp-cc-accept', // Amazon (duckduckgo/autoconsent's amazon rule); its decline is #sp-cc-rejectall-link
   'button.lnc-accept', // jw.org / wol.jw.org
   '.lnc-button--primary', // jw.org fallback (Accept is the primary control)
 ];
 
 /**
  * Button text that means "accept", for the framework-agnostic fallback. The
- * whole label must match, so "Rifiuta", "Alle ablehnen" and "Continua senza
- * consenso" never do: the fallback always accepts, never declines.
+ * whole label must match, so "Rifiuta", "Alle ablehnen", "Continua senza
+ * consenso" and "Godkänn endast nödvändiga" never do: the fallback always
+ * accepts, never declines.
  */
 export const ACCEPT_TEXT = new RegExp(
   '^\\s*(' +
@@ -90,6 +92,9 @@ export const ACCEPT_TEXT = new RegExp(
       'aceptar|aceptar todo|aceptar todas|aceptar todas las cookies|acepto',
       'accepteren|alles accepteren|alle cookies accepteren',
       'aceitar|aceitar todos|aceitar tudo|aceito',
+      'godkänn|godkänn alla|godkänn alla cookies|godkänn alla kakor|godkänn cookies|godkänn kakor|jag godkänner',
+      'acceptera|acceptera alla|acceptera alla cookies|acceptera alla kakor|acceptera cookies|acceptera kakor',
+      'tillåt alla|tillåt alla cookies|tillåt alla kakor',
     ].join('|') +
     ')\\s*$',
   'i',
@@ -102,6 +107,8 @@ export const ACCEPT_TEXT = new RegExp(
 export const CONSENT_MARKUP = new RegExp(
   'privacy settings|cookie[- ](consent|banner|notice|policy)|onetrust|cybotcookiebot|truste|didomi|usercentrics|' +
     'lnc-accept|real-cookie-banner|consent-skip-blocker|cmplz|complianz|iubenda|cky-(btn|consent)|cookieyes|' +
+    // Amazon: its accept control is the tell, whatever language the storefront's banner is in.
+    'sp-cc-accept|' +
     CONSENT_PROSE.source,
   'i',
 );

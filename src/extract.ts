@@ -158,8 +158,10 @@ const PARKED_TELL = /domain (is )?for sale|buy this domain|parked (free|domain)|
 /**
  * The opening line of a consent banner, in the languages consent law most often
  * puts it in front of a reader: English, Italian, German, French, Spanish,
- * Dutch, Portuguese. Phrase-shaped on purpose ("we use cookies", not "cookie"),
- * so prose that merely mentions cookies does not match. Shared with consent.ts,
+ * Dutch, Portuguese, Swedish. Phrase-shaped on purpose ("we use cookies", not
+ * "cookie"), so prose that merely mentions cookies does not match. Swedish says
+ * "kakor" as often as "cookies", and "kakor" is also biscuits, so it too is only
+ * ever matched inside a phrase. Shared with consent.ts,
  * which uses it to recognise a banner it has never seen the vendor of.
  */
 export const CONSENT_PROSE = new RegExp(
@@ -170,6 +172,7 @@ export const CONSENT_PROSE = new RegExp(
     'nous utilisons des cookies|ce site( web)? utilise des cookies',
     'utilizamos cookies|usamos cookies|este sitio( web)? (utiliza|usa) cookies|este site (utiliza|usa) cookies',
     'wij gebruiken cookies|we gebruiken cookies|deze (website|site) gebruikt cookies',
+    'vi använder (oss av )?(cookies|kakor)|(den här|denna) (webbplats(en)?|webbsida(n)?|sajt(en)?) använder (sig av )?(cookies|kakor)',
   ].join('|'),
   'i',
 );
