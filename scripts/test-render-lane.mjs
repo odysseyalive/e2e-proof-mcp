@@ -8,7 +8,7 @@
 // and hold it for a while. No browser. Every test has its own slot directory.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -673,4 +673,82 @@ test('a claim or ticket planted with pid 0, pid -1, or pid 1 and no start time i
     });
     assert.deepEqual(out.holders.map((h) => [h.session, h.pid]), [['planted-init', 1]], 'pid 1 with its own start time is still a holder');
   }
+});
+
+/** End a read a planted FIFO is blocking, with no signal (as test-e2e-slot.mjs's unblockFifo). */
+function unblockFifo(p) {
+  let fd;
+  try {
+    fd = fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+  } catch {
+    /* no reader waiting, or gone */
+  }
+  fs.rmSync(p, { force: true });
+  if (fd !== undefined) fs.closeSync(fd);
+}
+
+test('a ticket, claim or slots/<n> that is a directory, FIFO, symlink or unreadable is junk: never followed, never blocking, never counted, and swept like a dead one', { skip: !POSIX && 'mkfifo, symlinks and file modes' }, async (t) => {
+  // engineering-security review 3, E2: such an entry was never broken yet still counted (freeSlots, the fast
+  // path's waiter count), a symlinked slots/<n> was followed and the file it pointed into deleted, and a FIFO
+  // blocked readFileSync, which hangs the event loop. So every render here is a fake server, a child, under a
+  // deadline of the test's own; a FIFO that caught one is ended with unblockFifo(), never a signal.
+  const ID = '00000000000001-1-e2junk';
+  const now = new Date().toISOString();
+  const liveHolder = JSON.stringify({ id: ID, session: 'planted', pid: process.pid, start: null, tool: 'browser_click', since: now });
+  const liveWaiter = JSON.stringify({ id: ID, session: 'planted', pid: process.pid, start: null, tool: 'browser_click', enqueuedAt: now });
+  const fifo = (p) => execFileSync('mkfifo', [p]);
+  const sub = (dir, ...p) => (fs.mkdirSync(path.join(dir, 'render', ...p.slice(0, -1)), { recursive: true }), path.join(dir, 'render', ...p));
+  /** Each cell plants one entry and returns [the planted path, a file outside the lane it must never touch]. */
+  const cells = {
+    'ticket dir': (d) => { const p = sub(d, 'tickets', `${ID}.json`); fs.mkdirSync(path.join(p, 'inner'), { recursive: true }); return [p]; },
+    'ticket fifo': (d) => { const p = sub(d, 'tickets', `${ID}.json`); fifo(p); return [p]; },
+    'ticket symlink': (d) => { const v = path.join(d, 'outside.json'); fs.writeFileSync(v, liveWaiter); const p = sub(d, 'tickets', `${ID}.json`); fs.symlinkSync(v, p); return [p, v]; },
+    'ticket mode-000': (d) => { const p = sub(d, 'tickets', `${ID}.json`); fs.writeFileSync(p, liveWaiter); fs.chmodSync(p, 0); return [p]; },
+    'claim dir': (d) => { const p = sub(d, 'slots', '0', ID); fs.mkdirSync(path.join(p, 'inner'), { recursive: true }); return [p]; },
+    'claim fifo': (d) => { const p = sub(d, 'slots', '0', ID); fifo(p); return [p]; },
+    'claim symlink': (d) => { const v = path.join(d, 'outside'); fs.writeFileSync(v, liveHolder); const p = sub(d, 'slots', '0', ID); fs.symlinkSync(v, p); return [p, v]; },
+    'claim mode-000': (d) => { const p = sub(d, 'slots', '0', ID); fs.writeFileSync(p, liveHolder); fs.chmodSync(p, 0); return [p]; },
+    'slot fifo': (d) => { const p = sub(d, 'slots', '0'); fifo(p); return [p]; },
+    'slot symlink': (d) => { const o = path.join(d, 'outside'); fs.mkdirSync(o); const v = path.join(o, ID); fs.writeFileSync(v, 'not the lane\'s'); const p = sub(d, 'slots', '0'); fs.symlinkSync(o, p); return [p, v]; },
+    'slot mode-000': (d) => { const p = sub(d, 'slots', '0', ID); fs.writeFileSync(p, liveHolder); fs.chmodSync(path.dirname(p), 0); t.after(() => fs.chmodSync(path.dirname(p), 0o700)); return [path.dirname(p)]; },
+  };
+  const seen = {};
+  for (const [k, [cell, plant]] of Object.entries(cells).entries()) {
+    const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '1000' });
+    const [planted, victim] = plant(l.dir);
+    const child = server(`J${k}`, 10, l);
+    const turned = () => marks(l.log).find((m) => m.name === `J${k}0` && m.kind !== 'exit');
+    let r = await Promise.race([child.done, sleep(8_000).then(() => null)]);
+    const hung = r === null && !turned();
+    for (let i = 0; r === null && i < 40; i++) {
+      unblockFifo(planted);
+      r = await Promise.race([child.done, sleep(500).then(() => null)]);
+    }
+    const m = turned();
+    seen[cell] = [
+      hung ? 'hung' : m?.kind === 'enter' ? 'ran' : m ? m.kind : `exit ${r?.code}`,
+      ...(fs.lstatSync(planted, { throwIfNoEntry: false }) ? ['left'] : []),
+      ...(victim && !fs.existsSync(victim) ? ['outside file deleted'] : []),
+    ].join(' ');
+  }
+  // A non-empty directory this process cannot list cannot be removed without changing its mode, so it is
+  // left; it is never counted, and the render takes the next slot index instead.
+  const expected = Object.fromEntries(Object.keys(cells).map((c) => [c, c === 'slot mode-000' ? 'ran left' : 'ran']));
+  assert.deepEqual(seen, expected);
+});
+
+test('junk planted beside a live render claim never hides it: the holder is still counted, and a second render waits', { skip: !POSIX && 'file modes' }, async (t) => {
+  const l = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '1000' });
+  const [held, release] = gate(l.dir);
+  const holder = server('h', held, l, { session: 'session-hold' });
+  await until(() => marks(l.log).some((m) => m.name === 'h0'), 10_000, 'the holder');
+  const slot = path.join(l.dir, 'render', 'slots', fs.readdirSync(path.join(l.dir, 'render', 'slots')).find((n) => /^\d+$/.test(n)));
+  const junk = path.join(slot, '00000000000000-0-aaaaaa');
+  fs.mkdirSync(path.join(junk, 'inner'), { recursive: true });
+  fs.chmodSync(junk, 0);
+  t.after(() => fs.chmodSync(junk, 0o700));
+  await server('b', 10, l, { session: 'session-b' }).done;
+  assert.deepEqual(marks(l.log).filter((m) => m.name === 'b0' && m.kind !== 'exit').map((m) => m.kind), ['unslotted'], 'the second render never took a slot beside the holder');
+  release();
+  await holder.done;
 });

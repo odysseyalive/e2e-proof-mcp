@@ -919,3 +919,84 @@ test('a ticket planted with pid 0, pid -1, or pid 1 and no start time is dead: r
     assert.deepEqual(s.holders.map((h) => [h.id, h.pid]), [['00000000000001-1-e3h1st', 1]], 'pid 1 with its own start time is still the holder');
   }
 });
+
+/**
+ * End a read a planted FIFO is blocking, with no signal: open it for writing (a blocked reader is
+ * there, so the open succeeds), unlink it so the next poll finds nothing, then close it, which hands
+ * the reader end-of-file. ENXIO on the open means no reader was waiting.
+ */
+function unblockFifo(p) {
+  let fd;
+  try {
+    fd = fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+  } catch {
+    /* no reader waiting, or gone */
+  }
+  fs.rmSync(p, { force: true });
+  if (fd !== undefined) fs.closeSync(fd);
+}
+
+test('a ticket, claim or slots/<n> that is a directory, FIFO, symlink or unreadable is junk: never followed, never blocking, never counted, and swept like a dead one', { skip: !POSIX && 'mkfifo, symlinks and file modes' }, async (t) => {
+  // engineering-security review 3, E2: such an entry was never removed and still took the slot (a symlinked
+  // slots/<n> was even followed, and the file it pointed into deleted), and a FIFO blocked readFileSync, which
+  // hangs the event loop. So every run here is the wrapper, a child, under a deadline of the test's own; a FIFO
+  // that caught one is ended with unblockFifo(), never a signal. Each cell has a lane of its own.
+  const ID = '00000000000001-1-e2junk';
+  const ahead = (id) => JSON.stringify({ id, pid: process.pid, start: null, cwd: work, command: 'planted', via: 'cli', enqueuedAt: new Date().toISOString(), maxHoldMs: 3_600_000 });
+  const fifo = (p) => execFileSync('mkfifo', [p]);
+  const sub = (dir, ...p) => (fs.mkdirSync(path.join(dir, ...p.slice(0, -1)), { recursive: true }), path.join(dir, ...p));
+  /** Each cell plants one entry and returns [the planted path, a file outside the slot it must never touch]. */
+  const cells = {
+    'ticket dir': (d) => { const p = sub(d, 'tickets', `${ID}.json`); fs.mkdirSync(path.join(p, 'inner'), { recursive: true }); return [p]; },
+    'ticket fifo': (d) => { const p = sub(d, 'tickets', `${ID}.json`); fifo(p); return [p]; },
+    'ticket symlink': (d) => { const v = path.join(d, 'outside.json'); fs.writeFileSync(v, ahead(ID)); const p = sub(d, 'tickets', `${ID}.json`); fs.symlinkSync(v, p); return [p, v]; },
+    'ticket mode-000': (d) => { const p = sub(d, 'tickets', `${ID}.json`); fs.writeFileSync(p, ahead(ID)); fs.chmodSync(p, 0); return [p]; },
+    'claim dir': (d) => { const p = sub(d, 'slots', '0', ID); fs.mkdirSync(path.join(p, 'inner'), { recursive: true }); return [p]; },
+    'claim fifo': (d) => { const p = sub(d, 'slots', '0', ID); fifo(p); return [p]; },
+    'claim symlink': (d) => { const v = path.join(d, 'outside'); fs.writeFileSync(v, 'not the slot\'s'); const p = sub(d, 'slots', '0', ID); fs.symlinkSync(v, p); return [p, v]; },
+    'claim mode-000': (d) => { const p = sub(d, 'slots', '0', ID); fs.writeFileSync(p, ''); fs.chmodSync(p, 0); return [p]; },
+    'slot fifo': (d) => { const p = sub(d, 'slots', '0'); fifo(p); return [p]; },
+    'slot symlink': (d) => { const o = path.join(d, 'outside'); fs.mkdirSync(o); const v = path.join(o, ID); fs.writeFileSync(v, 'not the slot\'s'); const p = sub(d, 'slots', '0'); fs.symlinkSync(o, p); return [p, v]; },
+    'slot mode-000': (d) => { const p = sub(d, 'slots', '0', ID); fs.writeFileSync(p, ''); fs.chmodSync(path.dirname(p), 0); t.after(() => fs.chmodSync(path.dirname(p), 0o700)); return [path.dirname(p)]; },
+  };
+  const seen = {};
+  for (const [k, [cell, plant]] of Object.entries(cells).entries()) {
+    const { dir, env, log } = lane();
+    const [planted, victim] = plant(dir);
+    const child = wrap(['--max-wait', '2s', ...hold(`J${k}`, 10, log)], env);
+    let r = await Promise.race([child.done, sleep(8_000).then(() => null)]);
+    const hung = r === null;
+    for (let i = 0; r === null && i < 40; i++) {
+      unblockFifo(planted);
+      r = await Promise.race([child.done, sleep(500).then(() => null)]);
+    }
+    const ran = r?.code === 0 && markers(log).some((m) => m.kind === 'exit' && m.name === `J${k}`);
+    seen[cell] = [
+      hung ? 'hung' : ran ? 'ran' : `exit ${r?.code}`,
+      ...(fs.lstatSync(planted, { throwIfNoEntry: false }) ? ['left'] : []),
+      ...(victim && !fs.existsSync(victim) ? ['outside file deleted'] : []),
+    ].join(' ');
+  }
+  // A non-empty directory this process cannot list cannot be removed without changing its mode, so it is
+  // left; it is never counted, and the run takes the next slot index instead.
+  const expected = Object.fromEntries(Object.keys(cells).map((c) => [c, c === 'slot mode-000' ? 'ran left' : 'ran']));
+  assert.deepEqual(seen, expected);
+});
+
+test('junk planted beside a live claim never hides it: the holder is still counted, and a second run waits', { skip: !POSIX && 'file modes' }, async (t) => {
+  // A junk entry that cannot be removed (a non-empty directory with mode 000) beside the holder's claim file:
+  // were it taken for the claim, the holder would vanish from the count and a second suite would start beside it.
+  const { dir, env, log } = lane();
+  const [held, release] = gate(dir);
+  const a = wrap(hold('A', held, log), env);
+  await until(() => markers(log).some((m) => m.name === 'A'), 10_000, 'A to start');
+  const junk = path.join(dir, 'slots', '0', '00000000000000-0-aaaaaa');
+  fs.mkdirSync(path.join(junk, 'inner'), { recursive: true });
+  fs.chmodSync(junk, 0);
+  t.after(() => fs.chmodSync(junk, 0o700));
+  const r = await wrap(['--max-wait', '1s', ...hold('B', 10, log)], env).done;
+  assert.equal(r.code, 124, `a second run started beside the holder: ${r.stderr}`);
+  assert.ok(!markers(log).some((m) => m.name === 'B'), 'B never ran');
+  release();
+  await a.done;
+});

@@ -411,6 +411,139 @@ export function writeAtomic(file: string, body: string): void {
   }
 }
 
+// ── reading another process's state file ────────────────────────────────────
+//
+// Tickets and claims sit in a shared directory any process of this user can write. An
+// entry there may be a directory, a symlink, a FIFO or a file this process cannot read
+// (engineering-security, 2026-11-30, finding E2). Such an entry is junk: no reader counts
+// it, none follows or blocks on it, and the slow path removes it as it removes a dead one.
+
+/**
+ * One state file's read: its text, 'junk', or 'gone': removed since the readdir (a release), or
+ * not readable this moment for a reason that is not the entry's own (EMFILE, EIO). 'gone' is never
+ * removed, since a live ticket that hit a full descriptor table is not junk.
+ */
+export type StateRead = { text: string } | 'gone' | 'junk';
+
+const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+/**
+ * Errors that are the entry's own kind or mode: a symlink (ELOOP; EMLINK on FreeBSD), a directory,
+ * a FIFO or device, and on POSIX no access. Windows answers EPERM/EACCES for a file another process
+ * holds this moment (writeAtomic retries on them), so there they are "cannot tell", never junk.
+ */
+const JUNK_CODES = new Set(['ELOOP', 'EMLINK', 'EISDIR', 'ENOTDIR', 'ENXIO', ...(process.platform === 'win32' ? [] : ['EACCES', 'EPERM'])]);
+const failedRead = (err: unknown): StateRead => (JUNK_CODES.has((err as NodeJS.ErrnoException).code ?? '') ? 'junk' : 'gone');
+
+/**
+ * Read a state file only if it is a regular file, judged on the open descriptor that is then read:
+ * O_NOFOLLOW refuses a symlink, O_NONBLOCK keeps a FIFO's open from waiting for a writer, and fstat
+ * on that same descriptor decides. An lstat() followed by a read by path (readLoad() above) leaves
+ * a window in which the path can be swapped for a FIFO (CWE-367); a descriptor cannot be swapped.
+ */
+export function readStateFile(file: string): StateRead {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, READ_FLAGS);
+  } catch (err) {
+    return failedRead(err);
+  }
+  try {
+    return fs.fstatSync(fd).isFile() ? { text: fs.readFileSync(fd, 'utf8') } : 'junk';
+  } catch (err) {
+    return failedRead(err);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Remove a junk entry by the exact name readdir gave. A ticket or claim name is one process's own
+ * (ids are unique), so removing that name can never take a successor's file. A planted directory
+ * goes with what is in it; rmSync never follows a symlink inside one. Never throws.
+ */
+export function dropJunk(p: string): void {
+  try {
+    fs.rmSync(p, { recursive: true, force: true });
+  } catch {
+    /* left as it is: no reader counts it */
+  }
+}
+
+/**
+ * One slots/<n> entry as both lanes lay them out (a directory holding one file named by its claim's
+ * id). `junk` says why it holds no claim: 'entry' (the file in it is not a regular file, or a lane
+ * cannot use it), 'not-dir' (slots/<n> is a symlink, a FIFO or a file: readdir would follow a
+ * symlink), or 'unreadable' (a directory this process cannot list).
+ */
+export interface SlotEntry {
+  slot: number;
+  id?: string;
+  junk?: 'entry' | 'not-dir' | 'unreadable';
+}
+
+/** Every slots/<n> in `dir`, claim or junk, in slot order. Lists names only: nothing is opened or followed. */
+export function scanSlots(dir: string): SlotEntry[] {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: SlotEntry[] = [];
+  for (const e of entries) {
+    if (!/^\d+$/.test(e.name)) continue;
+    const slot = Number(e.name);
+    if (!e.isDirectory()) {
+      out.push({ slot, junk: 'not-dir' });
+      continue;
+    }
+    let inner: fs.Dirent[];
+    try {
+      inner = fs.readdirSync(path.join(dir, e.name), { withFileTypes: true });
+    } catch (err) {
+      // Not listable for its own mode or kind is junk; anything else (ENOENT: released between the
+      // reads, EMFILE, EIO) is "cannot tell", and is skipped as before, never junk.
+      if (JUNK_CODES.has((err as NodeJS.ErrnoException).code ?? '')) out.push({ slot, junk: 'unreadable' });
+      continue;
+    }
+    // A regular file is the claim whenever there is one, so junk planted beside a live claim never hides it.
+    const names = inner.filter((f) => !f.name.startsWith('.'));
+    const c = names.find((f) => f.isFile()) ?? names[0];
+    if (c) out.push(c.isFile() ? { slot, id: c.name } : { slot, id: c.name, junk: 'entry' });
+  }
+  return out.sort((a, b) => a.slot - b.slot);
+}
+
+/**
+ * Break a junk slot entry, each step one that fails on the wrong kind of entry, so a stale view can
+ * never remove a successor's claim: the junk file by its exact name then rmdir (which fails once a
+ * successor is in), unlink for a non-directory (unlink never removes a directory), rmdir for an
+ * unreadable one (which works only while it is empty). A non-empty directory this process cannot
+ * list stays; it is never counted, and a lane skips its index. True when slots/<n> is gone.
+ */
+export function breakJunkSlot(dir: string, e: SlotEntry): boolean {
+  const p = path.join(dir, String(e.slot));
+  try {
+    if (e.junk === 'entry' && e.id !== undefined) dropJunk(path.join(p, e.id));
+    if (e.junk === 'not-dir') fs.unlinkSync(p);
+    else fs.rmdirSync(p);
+  } catch {
+    /* a successor's claim, gone already, or not removable */
+  }
+  return fs.lstatSync(p, { throwIfNoEntry: false }) === undefined;
+}
+
+/**
+ * The first `n` slot indexes not in `taken`, lowest first. Junk a lane could not remove keeps its
+ * index out of use but never counts as a holder: the lane uses the next index instead.
+ */
+export function openIndexes(taken: Iterable<number>, n: number): number[] {
+  const t = new Set(taken);
+  const out: number[] = [];
+  for (let i = 0; out.length < n; i++) if (!t.has(i)) out.push(i);
+  return out;
+}
+
 /**
  * A ticket id as newTicketId() writes it. A file name may hold a newline or a path
  * part, and the id reaches status rows; heldByAncestor() applies the same rule.
@@ -424,29 +557,40 @@ const validId = (id: string) => /^[\w-]+$/.test(id);
  * view() treats it as stale and breaks it on prune; it is not hidden, which would
  * leave its slot directory occupied for good.
  */
-function readTicket(id: string): Ticket | undefined {
+function readTicket(id: string, junk?: string[]): Ticket | undefined {
   if (!validId(id)) return undefined;
+  const r = readStateFile(ticketPath(id));
+  if (r === 'junk') junk?.push(`${id}.json`);
+  if (typeof r !== 'object') return undefined;
   try {
-    const t = JSON.parse(fs.readFileSync(ticketPath(id), 'utf8')) as Ticket;
+    const t = JSON.parse(r.text) as Ticket;
     return t && t.id === id && Number.isInteger(t.pid) ? cleanTicket(t) : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** Every ticket on disk, in queue order. */
-function readTickets(): Ticket[] {
-  let names: string[];
+/**
+ * Every ticket on disk, in queue order. A name that is not a regular file, or one that cannot be
+ * read (readStateFile), goes into `junk` by its readdir name when the caller wants it removed.
+ */
+function readTickets(junk?: string[]): Ticket[] {
+  let entries: fs.Dirent[];
   try {
-    names = fs.readdirSync(ticketsDir());
+    entries = fs.readdirSync(ticketsDir(), { withFileTypes: true });
   } catch {
     return [];
   }
-  return names
-    .filter((n) => n.endsWith('.json') && !n.startsWith('.'))
-    .sort()
-    .map((n) => readTicket(n.slice(0, -'.json'.length)))
-    .filter((t): t is Ticket => t !== undefined);
+  const out: Ticket[] = [];
+  for (const e of entries.filter((d) => d.name.endsWith('.json') && !d.name.startsWith('.')).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    if (!e.isFile()) {
+      junk?.push(e.name);
+      continue;
+    }
+    const t = readTicket(e.name.slice(0, -'.json'.length), junk);
+    if (t) out.push(t);
+  }
+  return out;
 }
 
 export interface Claim {
@@ -454,24 +598,9 @@ export interface Claim {
   id: string;
 }
 
+/** The claims on disk: a regular file in a real slots/<n> directory. Junk is never a claim (scanSlots). */
 function readClaims(): Claim[] {
-  let names: string[];
-  try {
-    names = fs.readdirSync(slotsDir());
-  } catch {
-    return [];
-  }
-  const claims: Claim[] = [];
-  for (const n of names) {
-    if (!/^\d+$/.test(n)) continue;
-    try {
-      const id = fs.readdirSync(path.join(slotsDir(), n)).find((f) => !f.startsWith('.'));
-      if (id) claims.push({ slot: Number(n), id });
-    } catch {
-      /* released between the two reads */
-    }
-  }
-  return claims.sort((a, b) => a.slot - b.slot);
+  return scanSlots(slotsDir()).flatMap((e) => (e.junk || e.id === undefined ? [] : [{ slot: e.slot, id: e.id }]));
 }
 
 /** Remove one claim, only if it is still this id's: see the header on why rmdir and not rm -r. */
@@ -615,6 +744,8 @@ interface View {
   tickets: Ticket[];
   /** Live claims, each with its holder's ticket. */
   holders: { slot: number; ticket: Ticket }[];
+  /** Slot indexes junk still sits on (scanSlots): no holder, but not free to claim either. */
+  junkSlots: number[];
 }
 
 /**
@@ -625,10 +756,14 @@ interface View {
 async function view(prune: boolean): Promise<View> {
   if (prune) sweepTmp();
   const live: Ticket[] = [];
-  for (const t of readTickets()) {
+  const junk: string[] = [];
+  for (const t of readTickets(junk)) {
     if (await holderAlive(t)) live.push(t);
     else if (prune) removeTicket(t.id);
   }
+  if (prune) for (const n of junk) dropJunk(path.join(ticketsDir(), n));
+  const junkSlots: number[] = [];
+  for (const e of scanSlots(slotsDir())) if (e.junk && !(prune && breakJunkSlot(slotsDir(), e))) junkSlots.push(e.slot);
   const byId = new Map(live.map((t) => [t.id, t]));
   const holders: View['holders'] = [];
   for (const c of readClaims()) {
@@ -647,7 +782,7 @@ async function view(prune: boolean): Promise<View> {
     else if (prune) breakClaim(c);
   }
   live.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { tickets: live, holders };
+  return { tickets: live, holders, junkSlots };
 }
 
 // ── describing who is where ─────────────────────────────────────────────────
@@ -781,7 +916,8 @@ export async function acquireSlot(opts: AcquireOptions): Promise<SlotHandle> {
       // Only the first `open` free indexes are tried, so two waiters whose views
       // are a poll apart still meet on the same index, where rename() picks one.
       const open = Math.max(0, cap.open - v.holders.length);
-      const free = [...Array(cap.configured).keys()].filter((i) => !v.holders.some((h) => h.slot === i)).slice(0, open);
+      // Junk that could not be removed keeps its index, never a holder's count: the next index is tried.
+      const free = openIndexes([...v.holders.map((h) => h.slot), ...v.junkSlots], open);
       const waiters = v.tickets.filter((t) => !held.has(t.id));
       const idx = Math.max(0, waiters.findIndex((t) => t.id === id));
       if (idx < free.length) {
