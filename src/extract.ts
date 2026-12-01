@@ -26,7 +26,11 @@ export type FetchStatus =
   | 'consent-wall'
   // The network or the host could not be reached: no site answered, so nothing
   // refused us. Never a wall (see isUnreachable in tools/web-fetch.ts).
-  | 'unreachable';
+  | 'unreachable'
+  // The site answered, but with an error page: an HTTP 4xx other than the ones
+  // named above, or a page with next to no readable text (see nearEmpty). Not a
+  // wall, and the text that came back is kept.
+  | 'error-page';
 export type ContentType = 'html' | 'pdf';
 
 export interface CslAuthor {
@@ -230,7 +234,26 @@ export function classifyHealth(html: string, httpStatus = 200, bodyText?: string
   // opens the body and no substantial article came through with it; an article
   // about cookie law stays 'ok'.
   if (!substantial && CONSENT_TELL.test(body.slice(0, 300))) return 'consent-wall';
+  // The site said the request failed. Checked after every named failure, so a wall
+  // or a sign-in page served with an odd 4xx keeps its name. 410 Gone is a
+  // not-found that stays so. Bounded below too: status 0 means no response at all.
+  if (httpStatus >= 400 && httpStatus < 500) return httpStatus === 410 ? '404' : 'error-page';
+  // An empty `bodyText` means "not extracted" here, as it does for `short` above;
+  // web_fetch applies nearEmpty itself to a body that really is empty.
+  if (body.length > 0 && nearEmpty(body)) return 'error-page';
   return 'ok';
+}
+
+/**
+ * Whether readable text carries next to nothing: fewer than ten letters or digits.
+ * amazon.se, 2026-12-01: Amazon's "an unexpected error has occurred" page came back
+ * 200 with '.se' as the whole text and was reported 'ok'. The amount of text decides,
+ * never the wording of a title, which is in whatever language the site speaks.
+ * Ten is the lowest bar that catches that page while a short page that still says
+ * something ('Contact Send', a form with its button) stays content.
+ */
+export function nearEmpty(text: string): boolean {
+  return (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 10;
 }
 
 /**
@@ -245,6 +268,7 @@ export function classifyHealth(html: string, httpStatus = 200, bodyText?: string
 export function jarWorthKeeping(status: FetchStatus): boolean {
   // 'unreachable' too: no site answered, so the jar holds nothing the site said.
   // 'awaiting-human' is a wall like 'blocked', with a window open for the human.
+  // 'error-page' writes back: the site answered as itself, as it does with a 404.
   return status !== 'blocked' && status !== 'awaiting-human' && status !== 'login-wall' && status !== 'unreachable';
 }
 

@@ -41,6 +41,7 @@ import {
   extractLinkIndex,
   extractPdfText,
   jarWorthKeeping,
+  nearEmpty,
   wallVendor,
   type Citation,
   type FetchStatus,
@@ -744,6 +745,9 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
           note = 'index page: body is a "label | url" list of on-site links, not prose';
         }
       }
+      // A body that really is empty: classifyHealth reads an empty text as "not
+      // extracted", and the rescue above finds no links in a page with no text.
+      if (fetchStatus === 'ok' && nearEmpty(readable.text)) fetchStatus = 'error-page';
 
       result = {
         url: finalUrl,
@@ -765,6 +769,15 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
         result.error =
           'a cookie-consent notice was returned instead of page content and could not be dismissed; ' +
           'the real content may still be in the DOM. Retry, or add an accept selector to ACCEPT_SELECTORS in src/consent.ts';
+      }
+      // Server-authored only: the status code, never the page's title or text, which
+      // stay in the quarantined body. Setting `error` also keeps it out of the cache.
+      if (fetchStatus === 'error-page') {
+        result.error =
+          status >= 400 && status < 500
+            ? `the site answered HTTP ${status}: an error page, not the page asked for; its text is the body`
+            : 'next to no readable text came back: a site error page, or a page that never filled in. ' +
+              'Not a bot wall; retry later, or treat the source as unavailable';
       }
       if (serverError) {
         result.error = `the site answered HTTP ${status} (unavailable or rate-limited); retry shortly`;
@@ -954,7 +967,9 @@ const definition: Tool = {
     'reused by later fetches there. While the window still waits for the human, fetchStatus is ' +
     '"awaiting-human": do NOT drop that source; report the URL to your parent agent or the user and retry ' +
     'later, which reads with the clearance. fetchStatus:"blocked" is a wall no window can open for, or a refusal. ' +
-    'fetchStatus:"unreachable" means the network, DNS or host failed before any site answered: not a wall, retry later.',
+    'fetchStatus:"unreachable" means the network, DNS or host failed before any site answered: not a wall, retry later. ' +
+    'fetchStatus:"error-page" means the site answered with an error (HTTP 4xx) or next to no readable text: not a wall; ' +
+    'do not cite it as the page.',
   inputSchema: {
     type: 'object',
     properties: {
