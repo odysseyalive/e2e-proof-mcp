@@ -411,7 +411,21 @@ export function writeAtomic(file: string, body: string): void {
   }
 }
 
+/**
+ * A ticket id as newTicketId() writes it. A file name may hold a newline or a path
+ * part, and the id reaches status rows; heldByAncestor() applies the same rule.
+ */
+const validId = (id: string) => /^[\w-]+$/.test(id);
+
+/**
+ * The one place a ticket is read, so every id that reaches a status row passes
+ * validId(): a ticket listed in tickets/, and the ticket a claim in slots/<n>/
+ * names (view() reads it here). A claim whose name fails it has no ticket, so
+ * view() treats it as stale and breaks it on prune; it is not hidden, which would
+ * leave its slot directory occupied for good.
+ */
 function readTicket(id: string): Ticket | undefined {
+  if (!validId(id)) return undefined;
   try {
     const t = JSON.parse(fs.readFileSync(ticketPath(id), 'utf8')) as Ticket;
     return t && t.id === id && Number.isInteger(t.pid) ? cleanTicket(t) : undefined;
@@ -714,6 +728,8 @@ function holdersText(v: View, now: number): string {
  * abort, having left the queue either way.
  */
 export async function acquireSlot(opts: AcquireOptions): Promise<SlotHandle> {
+  // A chosen id (--ticket-id) that readTicket() would not read back could never see its own ticket.
+  if (opts.id !== undefined && !validId(opts.id)) throw new Error('e2e slot: a ticket id is letters, digits, _ and - only');
   ensureDirs();
   const started = Date.now();
   const id = opts.id ?? newTicketId(started);
@@ -803,7 +819,7 @@ export async function acquireSlot(opts: AcquireOptions): Promise<SlotHandle> {
  */
 export async function heldByAncestor(env: NodeJS.ProcessEnv = process.env): Promise<Ticket | undefined> {
   const id = env[HELD_ENV] !== undefined ? env[HELD_ENV] : env['PLAYWRIGHT_MCP_E2E_SLOT_HELD'];
-  if (!id || !/^[\w-]+$/.test(id)) return undefined;
+  if (!id || !validId(id)) return undefined;
   const t = readTicket(id);
   if (!t || !(await holderAlive(t))) return undefined;
   return readClaims().some((c) => c.id === id) ? t : undefined;
