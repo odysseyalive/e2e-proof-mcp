@@ -199,3 +199,33 @@ test('stealth context: wire headers, zone and plugins match the browser\'s own',
     server.close();
   }
 });
+
+// Issue i1, 2026-12-01: STEALTH_INIT redefined navigator.webdriver, which put an own
+// `webdriver` property on navigator and a getter whose source reads `() => false`.
+// Real Chrome has neither; the launch arg alone already reports false. Pins that a
+// stealth page reads webdriver false from the prototype, as the real browser does.
+test('stealth context: navigator.webdriver is false with no own property', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async () => {
+  const { chromium } = await import('playwright');
+  const { STEALTH_LAUNCH, stealthContextOptions } = await import('../dist/stealth.js');
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    res.end('<title>t</title>');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH });
+  try {
+    const ctx = await browser.newContext(stealthContextOptions);
+    await ctx.addInitScript(STEALTH_INIT);
+    const page = await ctx.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    const seen = await page.evaluate(() => ({
+      webdriver: navigator.webdriver,
+      own: Object.prototype.hasOwnProperty.call(navigator, 'webdriver'),
+    }));
+    await ctx.close();
+    assert.deepEqual(seen, { webdriver: false, own: false });
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
