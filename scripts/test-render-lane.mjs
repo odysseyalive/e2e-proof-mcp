@@ -626,3 +626,51 @@ test('a claim whose file is not a holder is broken as stale, so it never keeps a
   assert.equal(turn.unslotted, false, 'a slot was freed and taken, not run past the bound without one');
   for (const [i, [id]] of Object.entries(junk)) assert.ok(!fs.existsSync(path.join(slots, i, id)), `the junk claim in slot ${i} was broken`);
 });
+
+test('a claim or ticket planted with pid 0, pid -1, or pid 1 and no start time is dead: swept, and its slot taken; pid 1 with its start time stays a holder', { skip: !POSIX && 'POSIX pids' }, async (t) => {
+  // engineering-security review 3, E3: kill(0, 0) and kill(-1, 0) succeed (0 is the caller's own process group,
+  // -1 every process it may signal) and pid 1 always exists, so such a holder read alive for good and kept its
+  // render slot. Only files are planted here: the test signals no pid. Each entry has an id of its own, since
+  // alive() caches its answer by id. Each pid gets a lane of its own (one slot, held by the planted claim, a
+  // planted waiter ahead), and all three are judged before one assertion, so a failure names every pid that pinned.
+  const now = new Date().toISOString();
+  const seen = {};
+  // Set once, so its after() puts the env back; each lane below only moves the slot directory.
+  withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR, E2E_PROOF_MCP_RENDER_SLOTS: '1', E2E_PROOF_MCP_RENDER_MAX_WAIT_MS: '1000', E2E_PROOF_MCP_RENDER_POLL_MS: '20' });
+  const { takeRender } = await import('../dist/render-lane.js');
+  for (const [i, pid] of [0, -1, 1].entries()) {
+    const l = lane();
+    const slots = path.join(l.dir, 'render', 'slots');
+    const tickets = path.join(l.dir, 'render', 'tickets');
+    fs.mkdirSync(path.join(slots, '0'), { recursive: true });
+    fs.mkdirSync(tickets, { recursive: true });
+    const claimId = `00000000000100-1-e3c00${i}`;
+    const waitId = `00000000000101-1-e3w00${i}`;
+    const planted = [path.join(slots, '0', claimId), path.join(tickets, `${waitId}.json`)];
+    fs.writeFileSync(planted[0], JSON.stringify({ id: claimId, session: `planted-${i}`, pid, start: null, tool: 'browser_click', since: now }));
+    fs.writeFileSync(planted[1], JSON.stringify({ id: waitId, session: `planted-${i}`, pid, start: null, tool: 'browser_click', enqueuedAt: now }));
+    process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR = l.dir;
+    const turn = await takeRender('browser_snapshot');
+    turn.release();
+    seen[pid] = { unslotted: turn.unslotted, left: planted.filter((p) => fs.existsSync(p)).length };
+  }
+  const freed = { unslotted: false, left: 0 };
+  assert.deepEqual(seen, { 0: freed, '-1': freed, 1: freed }, 'a planted pid 0, -1 or 1 with no start time is dead: its claim and ticket swept, a slot taken, not run past the bound without one');
+  // A real pid-1 holder (a container's first process) wrote its start time: it is compared, and it is live.
+  if (process.platform === 'linux') {
+    const { ownStart } = await import('../dist/e2e-slot.js');
+    const start = await ownStart(1);
+    assert.notEqual(start, null, '/proc/1/stat gives pid 1 a start time');
+    const k = lane({ E2E_PROOF_MCP_RENDER_SLOTS: '1' });
+    const id = '00000000000100-1-e3c1st';
+    fs.mkdirSync(path.join(k.dir, 'render', 'slots', '0'), { recursive: true });
+    fs.writeFileSync(path.join(k.dir, 'render', 'slots', '0', id), JSON.stringify({ id, session: 'planted-init', pid: 1, start, tool: 'browser_click', since: now }));
+    const out = await new Promise((resolve) => {
+      const c = spawn(process.execPath, [SLOT_BIN, '--status', '--json'], { env: k.env });
+      let s = '';
+      c.stdout.on('data', (d) => (s += d));
+      c.on('close', () => resolve(JSON.parse(s).render));
+    });
+    assert.deepEqual(out.holders.map((h) => [h.session, h.pid]), [['planted-init', 1]], 'pid 1 with its own start time is still a holder');
+  }
+});

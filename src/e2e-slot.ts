@@ -542,7 +542,15 @@ function sweepTmp(): void {
 
 // ── liveness ────────────────────────────────────────────────────────────────
 
+/**
+ * Does one process run under this pid? kill(pid, 0) only asks, but its pid is not
+ * always one process: 0 is the caller's own process group and -1 every process it
+ * may signal, so both "exist" for good. A ticket is another process's file, so a
+ * pid that is not a safe integer above 0 is no process, decided before kill() is
+ * reached (engineering-security, 2026-11-30, finding E3).
+ */
 function pidExists(pid: number): boolean {
+  if (!(Number.isSafeInteger(pid) && pid > 0)) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -580,7 +588,9 @@ export async function ownStart(pid = process.pid): Promise<number | null> {
  */
 export async function ticketAlive(t: Pick<Ticket, 'pid' | 'start'>): Promise<boolean> {
   if (!pidExists(t.pid)) return false;
-  if (t.start === null || t.start === undefined) return true;
+  // pid 1 always exists (init answers EPERM), so with no start time to compare it would read
+  // alive for good. A real pid-1 holder (a container's first process) writes its start time.
+  if (t.start === null || t.start === undefined) return t.pid !== 1;
   if (PLATFORM === 'linux') {
     const info = readProc(t.pid);
     return info === undefined || info.start === t.start; // unreadable is "cannot tell"

@@ -874,3 +874,48 @@ test('a ticket or claim whose file name is not a plain id (a newline in it) neve
   const { acquireSlot } = await import('../dist/e2e-slot.js');
   await assert.rejects(acquireSlot({ command: 'x', via: 'cli', id: 'a\nb' }), /ticket id is letters, digits, _ and - only/);
 });
+
+test('a ticket planted with pid 0, pid -1, or pid 1 and no start time is dead: removed, its claim broken, the slot taken; pid 1 with its start time stays the holder', { skip: !POSIX && 'POSIX pids' }, async () => {
+  // engineering-security review 3, E3: kill(0, 0) and kill(-1, 0) succeed (0 is the caller's own process group,
+  // -1 every process it may signal) and pid 1 always exists, so such a ticket read alive for good and pinned the
+  // slot. Only files are planted here: the test signals no pid, planted or otherwise.
+  const plant = (dir, id, pid, start, held) => {
+    fs.mkdirSync(path.join(dir, 'tickets'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'tickets', `${id}.json`), JSON.stringify({
+      id, pid, start, cwd: work, command: `planted pid ${pid}`, via: 'cli', enqueuedAt: new Date().toISOString(), maxHoldMs: 3_600_000,
+      ...(held ? { acquiredAt: new Date().toISOString() } : {}),
+    }));
+    if (held) {
+      fs.mkdirSync(path.join(dir, 'slots', '0'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'slots', '0', id), '');
+    }
+  };
+  // Each pid in a lane of its own, all three judged before one assertion, so a failure names every pid that pinned it.
+  const seen = {};
+  for (const [i, pid] of [0, -1, 1].entries()) {
+    const { dir, env, log } = lane();
+    const heldId = `00000000000001-1-e3h00${i}`;
+    const waitId = `00000000000002-1-e3w00${i}`;
+    plant(dir, heldId, pid, null, true);
+    plant(dir, waitId, pid, null, false);
+    const r = await wrap(['--max-wait', '2s', ...hold(`P${i}`, 10, log)], env).done;
+    seen[pid] = {
+      code: r.code,
+      ran: markers(log).some((m) => m.kind === 'exit' && m.name === `P${i}`),
+      ticketsLeft: tickets(dir).length,
+      claimLeft: fs.existsSync(path.join(dir, 'slots', '0', heldId)),
+    };
+  }
+  const freed = { code: 0, ran: true, ticketsLeft: 0, claimLeft: false };
+  assert.deepEqual(seen, { 0: freed, '-1': freed, 1: freed }, 'a planted pid 0, -1 or 1 with no start time is dead: its tickets removed, its claim broken, the run behind it ran');
+  // A real pid-1 holder (a container's first process) wrote its start time: it is compared, and it is live.
+  if (process.platform === 'linux') {
+    const { ownStart } = await import('../dist/e2e-slot.js');
+    const start = await ownStart(1);
+    assert.notEqual(start, null, '/proc/1/stat gives pid 1 a start time');
+    const { dir, env } = lane();
+    plant(dir, '00000000000001-1-e3h1st', 1, start, true);
+    const s = await status(env);
+    assert.deepEqual(s.holders.map((h) => [h.id, h.pid]), [['00000000000001-1-e3h1st', 1]], 'pid 1 with its own start time is still the holder');
+  }
+});
