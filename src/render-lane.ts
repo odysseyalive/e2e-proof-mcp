@@ -140,25 +140,40 @@ export function renderLimit(): number {
   return suiteHeldFast() ? renderSlotsDuringSuite() : renderSlots();
 }
 
-function readClaims(): { slot: number; holder?: RenderHolder; id: string }[] {
+/**
+ * The claims on disk. `junk` marks one whose file reads but is not a holder (not JSON,
+ * or not an object): tryClaim() renames a whole file into place, so it never will be.
+ * sweep() breaks it as it breaks a dead holder's, or freeSlots() would count it for good.
+ */
+function readClaims(): { slot: number; holder?: RenderHolder; id: string; junk?: true }[] {
   let names: string[];
   try {
     names = fs.readdirSync(slotsDir());
   } catch {
     return [];
   }
-  const out: { slot: number; holder?: RenderHolder; id: string }[] = [];
+  const out: { slot: number; holder?: RenderHolder; id: string; junk?: true }[] = [];
   for (const n of names) {
     if (!/^\d+$/.test(n)) continue;
     const dir = path.join(slotsDir(), n);
     try {
       const id = fs.readdirSync(dir).find((f) => !f.startsWith('.'));
       if (!id) continue;
-      let holder: RenderHolder | undefined;
+      let raw: string | undefined;
       try {
-        holder = JSON.parse(fs.readFileSync(path.join(dir, id), 'utf8')) as RenderHolder;
+        raw = fs.readFileSync(path.join(dir, id), 'utf8');
       } catch {
         /* released between the reads */
+      }
+      let holder: RenderHolder | undefined;
+      try {
+        holder = raw === undefined ? undefined : (JSON.parse(raw) as RenderHolder);
+      } catch {
+        holder = undefined;
+      }
+      if (raw !== undefined && (holder === null || typeof holder !== 'object')) {
+        out.push({ slot: Number(n), id, junk: true });
+        continue;
       }
       out.push({ slot: Number(n), holder, id });
     } catch {
@@ -256,6 +271,8 @@ let lastSuiteSweep = 0;
 /** The slow path's sweep: dead holders' claims broken, dead waiters dropped, old served/ entries pruned. */
 async function sweep(): Promise<void> {
   for (const c of readClaims()) {
+    // By the name readdir gave (c.id), as a dead holder's claim is broken.
+    if (c.junk) breakClaim(c.slot, c.id);
     if (!c.holder) continue;
     if (!(await alive(c.holder))) breakClaim(c.slot, c.id);
   }
