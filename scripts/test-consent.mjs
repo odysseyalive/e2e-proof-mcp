@@ -185,3 +185,86 @@ test('dismissConsent: clicks accept, never decline, on Swedish and Amazon banner
   const declineOnly = swedishDialog('Vi använder cookies.', 'Neka').replace('id="accept"', 'id="deny"');
   assert.deepEqual(await clickedOn(declineOnly), { dismissed: false, clicked: null }, 'decline only');
 });
+
+// R1 (engineering-security, i1 review): a selector hit was clicked on its id or class
+// alone. dismissConsent runs on every HTML fetch, with a captured session too, so page
+// content carrying a vendor's id or class on another control got clicked. A hit is now
+// clicked only when its label is an accept label, or a near ancestor's own text is a
+// consent notice.
+test('ACCEPT_TEXT: the vendor-default accept labels the selector pass relies on match', () => {
+  // OneTrust, Didomi and TrustArc word their accept control this way, around notice
+  // text CONSENT_PROSE may not know. Recalled shapes, not checked against live banners.
+  for (const label of ['Accept All Cookies', 'Accept Cookies', 'Allow all cookies', 'I Accept', 'Agree and close', 'Agree & Close', 'Accept & Close', 'Agree and Proceed']) {
+    assert.match(label, ACCEPT_TEXT, label);
+  }
+  for (const label of ['Reject All Cookies', 'Cookie Settings', 'Disagree and close', 'Continue without agreeing', 'Accept selected cookies']) {
+    assert.doesNotMatch(label, ACCEPT_TEXT, label);
+  }
+});
+
+const NEWS = (extra) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Forum</title></head><body>
+<main><article><h1>Thread</h1><p>A member's post, with markup the site's sanitizer kept.</p>${extra}</article></main>
+<footer><p>We use cookies to keep you signed in. <a href="/privacy">Privacy</a></p></footer></body></html>`;
+
+test('dismissConsent: a vendor id or class on a non-accept control in page content is not clicked', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const clickedOn = async (html) => {
+    const page = await browser.newPage();
+    try {
+      await page.setContent(html);
+      const dismissed = await dismissConsent(page);
+      return { dismissed, clicked: await page.evaluate(() => document.body.dataset.clicked ?? null) };
+    } finally {
+      await page.close();
+    }
+  };
+
+  // Each look-alike sits in the article; the page's only consent prose is a footer line,
+  // which is no near ancestor of it.
+  for (const control of [
+    `<button id="sp-cc-accept" onclick="${MARK}">Delete my account</button>`,
+    `<p><span><button class="cmplz-accept" id="send" onclick="${MARK}">Send message</button></span></p>`,
+    `<input type="submit" id="onetrust-accept-btn-handler" value="Transfer funds" onclick="${MARK}">`,
+  ]) {
+    assert.deepEqual(await clickedOn(NEWS(control)), { dismissed: false, clicked: null }, control);
+  }
+
+  // A look-alike first in the DOM does not hide the real banner after it. The banner's
+  // classes are hashed and it is no dialog, so only the selector pass can reach it.
+  const lookAlikeFirst = NEWS(`<button class="cmplz-accept" id="remove" onclick="${MARK}">Remove friend</button>`).replace(
+    '</footer>',
+    `</footer><div class="h3k9"><p>We use cookies for statistics.</p><button class="cmplz-accept" id="accept" onclick="${MARK}">Accept</button></div>`,
+  );
+  assert.deepEqual(await clickedOn(lookAlikeFirst), { dismissed: true, clicked: 'accept' }, 'look-alike first');
+
+  // A real banner whose label is no accept label is still clicked when its own container
+  // reads as a consent notice (here inside an open shadow root, as Usercentrics renders).
+  const shadow = (label) => `<!doctype html><html><head><meta charset="utf-8"><title>Shop</title></head><body>
+<main><h1>Shop</h1></main><div id="usercentrics-root"></div>
+<script>
+  const root = document.getElementById('usercentrics-root').attachShadow({ mode: 'open' });
+  root.innerHTML = '<div class="sc-1"><div class="sc-2"><p>This website uses cookies to improve your experience.</p>' +
+    '<button data-testid="uc-deny-all-button" id="deny">Deny</button>' +
+    '<button data-testid="uc-accept-all-button" id="uc-accept">${label}</button></div></div>';
+  for (const b of root.querySelectorAll('button')) b.onclick = () => { document.body.dataset.clicked = b.id; };
+</script></body></html>`;
+  assert.deepEqual(await clickedOn(shadow('Accept All')), { dismissed: true, clicked: 'uc-accept' }, 'Usercentrics, accept label');
+  assert.deepEqual(await clickedOn(shadow('Sounds good')), { dismissed: true, clicked: 'uc-accept' }, 'Usercentrics, consent container');
+
+  // Vendor-default shapes whose notice text CONSENT_PROSE does not know: the label carries them.
+  const vendor = (wrapperId, text, controlId, label) => `<!doctype html><html><head><meta charset="utf-8"><title>Site</title></head><body>
+<main><h1>Site</h1></main><div id="${wrapperId}"><p>${text}</p>
+<button id="${controlId}" onclick="${MARK}">${label}</button></div></body></html>`;
+  assert.deepEqual(
+    await clickedOn(vendor('onetrust-banner-sdk', 'By clicking “Accept All Cookies”, you agree to the storing of cookies on your device.', 'onetrust-accept-btn-handler', 'Accept All Cookies')),
+    { dismissed: true, clicked: 'onetrust-accept-btn-handler' },
+    'OneTrust default',
+  );
+  assert.deepEqual(
+    await clickedOn(vendor('didomi-notice', 'We and our partners store and/or access information on a device, such as cookies.', 'didomi-notice-agree-button', 'Agree and close')),
+    { dismissed: true, clicked: 'didomi-notice-agree-button' },
+    'Didomi default',
+  );
+});

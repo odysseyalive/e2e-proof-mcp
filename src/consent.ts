@@ -86,6 +86,10 @@ export const ACCEPT_TEXT = new RegExp(
   '^\\s*(' +
     [
       'accept|accept all|agree|i agree|allow all|allow cookies|got it|ok',
+      // Vendor defaults the selector pass's label check must still pass (R1): OneTrust,
+      // Didomi and TrustArc word their accept control this way, around notice text
+      // CONSENT_PROSE may not know ("By clicking ...", "We and our partners ...").
+      'accept all cookies|accept cookies|allow all cookies|i accept|accept and close|accept & close|agree and close|agree & close|agree and proceed',
       'accetta|accetta tutti|accetta tutto|accetto|accetta tutti i cookie',
       'akzeptieren|alle akzeptieren|alle cookies akzeptieren|alle zulassen|zustimmen|einverstanden',
       "accepter|tout accepter|accepter tout|j[’']accepte|accepter et fermer",
@@ -113,10 +117,18 @@ export const CONSENT_MARKUP = new RegExp(
   'i',
 );
 
+/** How many hits of one selector are looked at: a look-alike first in the DOM must not hide the real banner. */
+const MAX_SELECTOR_HITS = 5;
+
 /**
  * Dismiss a cookie-consent banner if one is present. Returns true when a control
  * was clicked. Safe to call on every fetch: it no-ops fast when the page has no
  * consent markup, and it never throws.
+ *
+ * A selector hit is clicked only when it reads as a consent accept: its own label
+ * passes ACCEPT_TEXT, or a near ancestor's own text is a consent notice. Page
+ * content can carry a vendor's id or class on any control (a forum post keeping
+ * id="sp-cc-accept"), and this runs on every fetch, with a captured session too.
  *
  * The text fallback only considers controls sitting inside a consent-ish
  * container, so an ordinary "OK" button elsewhere on the page is never clicked.
@@ -131,8 +143,16 @@ export async function dismissConsent(page: Page): Promise<boolean> {
 
     for (const selector of ACCEPT_SELECTORS) {
       try {
-        const el = page.locator(selector).first();
-        if (await el.isVisible({ timeout: 400 })) {
+        // page.locator pierces open shadow roots (Usercentrics renders in one).
+        const hits = page.locator(selector);
+        const count = Math.min(await hits.count(), MAX_SELECTOR_HITS);
+        for (let i = 0; i < count; i++) {
+          const el = hits.nth(i);
+          if (!(await el.isVisible())) continue;
+          if (!(await el.evaluate(readsAsConsentAccept, [ACCEPT_TEXT.source, CONSENT_PROSE.source] as [string, string]))) {
+            log(`skipped ${selector} on ${hostOf(page)}: neither its label nor its container reads as consent`);
+            continue;
+          }
           await el.click({ timeout: 1_500, noWaitAfter: true });
           await settle(page);
           log(`dismissed via ${selector} on ${hostOf(page)}`);
@@ -181,6 +201,31 @@ export async function dismissConsent(page: Page): Promise<boolean> {
     log('dismiss skipped:', err instanceof Error ? err.message : err);
     return false;
   }
+}
+
+/**
+ * Runs in the page, on one selector hit. True when its label is an accept label,
+ * or when one of its nearest ancestors (crossing shadow roots, never up to <body>,
+ * whose text is the whole page) has text that reads as a consent notice. Bounded,
+ * so a cookie line in the footer does not vouch for a control in the article.
+ * Self-contained: Playwright serialises it into the page.
+ */
+function readsAsConsentAccept(el: Element, [pattern, prosePattern]: [string, string]): boolean {
+  const label = (el as HTMLElement).innerText || (el as HTMLInputElement).value || '';
+  if (new RegExp(pattern, 'i').test(label)) return true;
+  const prose = new RegExp(prosePattern, 'i');
+  const up = (n: Element): Element | null => {
+    if (n.parentElement) return n.parentElement;
+    const root = n.getRootNode();
+    return root instanceof ShadowRoot ? root.host : null;
+  };
+  let node = up(el);
+  for (let depth = 0; node && depth < 6; depth++) {
+    if (node === document.body || node === document.documentElement) return false;
+    if (prose.test(node.textContent || '')) return true;
+    node = up(node);
+  }
+  return false;
 }
 
 /** Let the banner tear down and any deferred content render. */
