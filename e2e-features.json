@@ -620,6 +620,17 @@
               "file": "scripts/test-file-roots.mjs"
             }
           ]
+        },
+        {
+          "id": "core.stdio-only",
+          "title": "Server is stdio-only",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-stdio-only.mjs"
+            }
+          ]
         }
       ]
     }
