@@ -7,7 +7,7 @@ import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDI
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ACCEPT_TEXT, ACCEPT_SELECTORS, CONSENT_MARKUP, SCOPED_ACCEPT_TEXT, dismissConsent } from '../dist/consent.js';
+import { ACCEPT_TEXT, ACCEPT_SELECTORS, CONSENT_MARKUP, FALLBACK_ACCEPT_TEXT, SCOPED_ACCEPT_TEXT, dismissConsent } from '../dist/consent.js';
 
 const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 
@@ -317,4 +317,133 @@ test('dismissConsent: a bare accept label in a dialog admitted by its prose alon
   const byId = `<!doctype html><html><head><meta charset="utf-8"><title>Site</title></head><body><main><h1>Site</h1></main>
 <div id="cookie-notice"><p>Cookies help us run this site.</p><button id="accept" onclick="${MARK}">Accept</button></div></body></html>`;
   assert.deepEqual(await clickedOn(byId), { dismissed: true, clicked: 'accept' }, 'id-admitted container');
+});
+
+// F1 (engineering-security, consent-stdio review): the container branch read each
+// ancestor's whole subtree, up to <body>. A site wrapper (#app, #root, #__next) holds the
+// article and the footer's cookie line both, so it vouched for any vendor id or class in
+// the article. The walk now stops at an ancestor that is or holds page content (main,
+// article, footer, nav) or whose text is longer than a banner's.
+test('dismissConsent: a site wrapper holding the article and a cookie footer does not vouch for an article control', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const clickedOn = async (html) => {
+    const page = await browser.newPage();
+    try {
+      await page.setContent(html);
+      const dismissed = await dismissConsent(page);
+      return { dismissed, clicked: await page.evaluate(() => document.body.dataset.clicked ?? null) };
+    } finally {
+      await page.close();
+    }
+  };
+  const doc = (body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Forum</title></head><body>${body}</body></html>`;
+  const DELETE = `<button class="cky-btn-accept" id="del" onclick="${MARK}">Delete my account</button>`;
+  const NOT_CLICKED = { dismissed: false, clicked: null };
+
+  // Every case is run before the one assertion, so a failure names each case that clicked.
+  const cases = {
+    // Security's probe P1, as it ran.
+    P1: doc(`<div id="app"><main><article><p>${DELETE}</p></article></main><footer><p>We use cookies to keep you signed in.</p></footer></div>`),
+    // The cookie line in a plain div, no <footer> tag: the article still bounds the walk.
+    'div footer': doc(`<div id="root"><article><p>A member's post.</p>${DELETE}</article><div class="site-footer"><p>We use cookies to keep you signed in.</p></div></div>`),
+    // An article whose own text names cookies is page content, not a notice.
+    'article about cookies': doc(`<main><article><p>This website uses cookies, as the privacy page explains.</p>${DELETE}</article></main>`),
+    // No landmarks at all: the wrapper's text is longer than any banner's, so it does not vouch.
+    'long landmark-free wrapper': doc(`<div id="root"><div class="post"><p>${'A member writes at length about the release, the changelog, and what broke. '.repeat(20)}</p>${DELETE}</div>` +
+      `<div class="legal"><p>We use cookies to keep you signed in.</p></div></div>`),
+  };
+  // The SPA wrappers, with the article a few levels down.
+  for (const id of ['app', 'root', '__next']) {
+    cases[`#${id}`] = doc(`<div id="${id}"><div class="layout"><main><article><h1>Thread</h1><p>A member's post.</p><p>${DELETE}</p></article></main>` +
+      `<footer><p>We use cookies to keep you signed in. <a href="/privacy">Privacy</a></p></footer></div></div>`);
+  }
+  const got = {};
+  for (const [name, html] of Object.entries(cases)) got[name] = await clickedOn(html);
+  assert.deepEqual(got, Object.fromEntries(Object.keys(cases).map((name) => [name, NOT_CLICKED])));
+});
+
+test('dismissConsent: the bounded walk still admits a banner whose notice sits near its control', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const clickedOn = async (html) => {
+    const page = await browser.newPage();
+    try {
+      await page.setContent(html);
+      const dismissed = await dismissConsent(page);
+      return { dismissed, clicked: await page.evaluate(() => document.body.dataset.clicked ?? null) };
+    } finally {
+      await page.close();
+    }
+  };
+  const doc = (body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Site</title></head><body>${body}</body></html>`;
+
+  // A hashed-class banner inside the same #__next wrapper, with a label no list knows.
+  assert.deepEqual(
+    await clickedOn(doc(`<div id="__next"><main><article><p>Story.</p></article></main><footer><p>Footer.</p></footer>` +
+      `<div class="h3k9"><p>We use cookies for statistics.</p><button class="cky-btn-accept" id="accept" onclick="${MARK}">Sounds good</button></div></div>`)),
+    { dismissed: true, clicked: 'accept' },
+    'banner inside a wrapper',
+  );
+  // A long notice, still under the cap.
+  const notice = 'We use cookies and similar technologies to run this site, measure traffic and show you relevant offers. ' +
+    'You can change your choice at any time in the privacy settings linked at the foot of every page. '.repeat(4);
+  assert.deepEqual(
+    await clickedOn(doc(`<main><h1>Shop</h1></main><div class="q8"><div class="q9"><p>${notice}</p></div>` +
+      `<div class="q10"><button class="cky-btn-accept" id="accept" onclick="${MARK}">Sounds good</button></div></div>`)),
+    { dismissed: true, clicked: 'accept' },
+    'long notice under the cap',
+  );
+  // Real Cookie Banner's shape as the atergolupi test records it: Italian notice, "Accetta
+  // tutti" on a.rcb-btn-accept-all. Synthetic markup; its href is not evidence of the live one.
+  assert.deepEqual(
+    await clickedOn(`<!doctype html><html lang="it"><head><meta charset="utf-8"><title>Blog</title></head><body>` +
+      `<div id="__next"><main><h1>Blog</h1></main><div class="a7d1" role="dialog" aria-modal="true">` +
+      `<p>Utilizziamo cookie e tecnologie simili sul nostro sito web.</p>` +
+      `<a class="rcb-btn-accept-all" id="rcb-accept" href="#" onclick="${MARK}; return false">Accetta tutti</a>` +
+      `<a id="rcb-continue" href="#" onclick="${MARK}; return false">Continua senza consenso</a></div></div></body></html>`),
+    { dismissed: true, clicked: 'rcb-accept' },
+    'Real Cookie Banner',
+  );
+});
+
+// E3 (engineering-security, consent-stdio review): R1 added the vendors' accept labels
+// to ACCEPT_TEXT for the selector pass, and that widened the text fallback too: an
+// "Agree and proceed" in a terms banner was clicked. The fallback no longer reads them.
+test('FALLBACK_ACCEPT_TEXT: the vendor defaults stay with the selector pass', () => {
+  for (const label of ['I accept', 'Accept and close', 'Accept & Close', 'Agree and close', 'Agree & close', 'Agree and proceed']) {
+    assert.doesNotMatch(label, FALLBACK_ACCEPT_TEXT, label);
+    assert.match(label, ACCEPT_TEXT, `${label} is still in ACCEPT_TEXT`);
+  }
+  // The labels naming cookies, and every label the fallback read before R1, are kept.
+  for (const label of ['Accept all cookies', 'Accept cookies', 'Allow all cookies', 'Accept', 'Accept all', 'I agree', 'OK', 'Got it', 'Accetta tutti', 'Godkänn alla', 'Acceptera']) {
+    assert.match(label, FALLBACK_ACCEPT_TEXT, label);
+  }
+});
+
+test('dismissConsent: a vendor-only accept label in a non-vendor banner is not clicked by the text fallback', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const clickedOn = async (html) => {
+    const page = await browser.newPage();
+    try {
+      await page.setContent(html);
+      const dismissed = await dismissConsent(page);
+      return { dismissed, clicked: await page.evaluate(() => document.body.dataset.clicked ?? null) };
+    } finally {
+      await page.close();
+    }
+  };
+  // Security's probe P4, then the other vendor labels in the same container.
+  const labels = ['Agree and proceed', 'I accept', 'Accept and close', 'Agree & close'];
+  const got = {};
+  for (const label of labels) {
+    got[label] = await clickedOn(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>T</title></head><body>` +
+      `<main><h1>Account</h1></main><div class="terms-banner"><p>Our terms of service have changed.</p>` +
+      `<button id="agree" onclick="${MARK}">${label}</button></div><p>cookie-consent</p></body></html>`);
+  }
+  assert.deepEqual(got, Object.fromEntries(labels.map((label) => [label, { dismissed: false, clicked: null }])));
 });

@@ -96,11 +96,7 @@ const SCOPED_ACCEPT_LABELS = [
 
 /** Accept labels that say yes without saying to what. */
 const GENERIC_ACCEPT_LABELS = [
-  'accept|agree|i agree|i accept|got it|ok',
-  // Vendor defaults the selector pass's label check must still pass (R1): OneTrust,
-  // Didomi and TrustArc word their accept control this way, around notice text
-  // CONSENT_PROSE may not know ("By clicking ...", "We and our partners ...").
-  'accept and close|accept & close|agree and close|agree & close|agree and proceed',
+  'accept|agree|i agree|got it|ok',
   'accetta|accetto',
   'akzeptieren|zustimmen|einverstanden',
   "accepter|j[’']accepte|accepter et fermer",
@@ -110,15 +106,27 @@ const GENERIC_ACCEPT_LABELS = [
   'godkänn|jag godkänner|acceptera',
 ];
 
+/**
+ * Vendor defaults the selector pass's label check must still pass (R1): OneTrust,
+ * Didomi and TrustArc word their accept control this way, around notice text
+ * CONSENT_PROSE may not know ("By clicking ...", "We and our partners ...").
+ * Their banners are reached by vendor id, so the text fallback does not read
+ * these (E3): there an "Agree and proceed" could answer a terms banner.
+ */
+const VENDOR_ACCEPT_LABELS = ['i accept|accept and close|accept & close|agree and close|agree & close|agree and proceed'];
+
 const wholeLabel = (alternatives: string[]) => new RegExp(`^\\s*(${alternatives.join('|')})\\s*$`, 'i');
 
 /**
- * Button text that means "accept", for the framework-agnostic fallback. The
+ * Button text that means "accept", for the selector pass's label check. The
  * whole label must match, so "Rifiuta", "Alle ablehnen", "Continua senza
- * consenso" and "Godkänn endast nödvändiga" never do: the fallback always
- * accepts, never declines.
+ * consenso" and "Godkänn endast nödvändiga" never do: a click always accepts,
+ * never declines.
  */
-export const ACCEPT_TEXT = wholeLabel([...SCOPED_ACCEPT_LABELS, ...GENERIC_ACCEPT_LABELS]);
+export const ACCEPT_TEXT = wholeLabel([...SCOPED_ACCEPT_LABELS, ...GENERIC_ACCEPT_LABELS, ...VENDOR_ACCEPT_LABELS]);
+
+/** ACCEPT_TEXT without the vendor defaults: what the framework-agnostic fallback reads (E3). */
+export const FALLBACK_ACCEPT_TEXT = wholeLabel([...SCOPED_ACCEPT_LABELS, ...GENERIC_ACCEPT_LABELS]);
 
 /** The scoped half of ACCEPT_TEXT: what a prose-admitted dialog needs (R2). */
 export const SCOPED_ACCEPT_TEXT = wholeLabel(SCOPED_ACCEPT_LABELS);
@@ -138,6 +146,16 @@ export const CONSENT_MARKUP = new RegExp(
 
 /** How many hits of one selector are looked at: a look-alike first in the DOM must not hide the real banner. */
 const MAX_SELECTOR_HITS = 5;
+
+/**
+ * Longest text an ancestor may hold and still vouch for a selector hit: a banner's
+ * notice and buttons, a few hundred characters, fit well under it; a page wrapper
+ * with no landmark elements does not (F1).
+ */
+const MAX_NOTICE_CHARS = 1_000;
+
+/** Page content, never a consent banner: an ancestor that is or holds one ends the walk (F1). */
+const PAGE_LANDMARKS = 'main, article, footer, nav, [role="main"], [role="article"], [role="contentinfo"], [role="navigation"]';
 
 /**
  * Dismiss a cookie-consent banner if one is present. Returns true when a control
@@ -169,7 +187,8 @@ export async function dismissConsent(page: Page): Promise<boolean> {
         for (let i = 0; i < count; i++) {
           const el = hits.nth(i);
           if (!(await el.isVisible())) continue;
-          if (!(await el.evaluate(readsAsConsentAccept, [ACCEPT_TEXT.source, CONSENT_PROSE.source] as [string, string]))) {
+          const args: [string, string, string, number] = [ACCEPT_TEXT.source, CONSENT_PROSE.source, PAGE_LANDMARKS, MAX_NOTICE_CHARS];
+          if (!(await el.evaluate(readsAsConsentAccept, args))) {
             log(`skipped ${selector} on ${hostOf(page)}: neither its label nor its container reads as consent`);
             continue;
           }
@@ -215,7 +234,7 @@ export async function dismissConsent(page: Page): Promise<boolean> {
           return true;
         }
         return false;
-      }, [ACCEPT_TEXT.source, SCOPED_ACCEPT_TEXT.source, CONSENT_PROSE.source] as [string, string, string])
+      }, [FALLBACK_ACCEPT_TEXT.source, SCOPED_ACCEPT_TEXT.source, CONSENT_PROSE.source] as [string, string, string])
       .catch(() => false);
 
     if (clicked) {
@@ -231,12 +250,17 @@ export async function dismissConsent(page: Page): Promise<boolean> {
 
 /**
  * Runs in the page, on one selector hit. True when its label is an accept label,
- * or when one of its nearest ancestors (crossing shadow roots, never up to <body>,
- * whose text is the whole page) has text that reads as a consent notice. Bounded,
- * so a cookie line in the footer does not vouch for a control in the article.
+ * or when one of its nearest ancestors (crossing shadow roots) has text that reads
+ * as a consent notice. The walk ends at <body>, at an ancestor that is or holds
+ * page content (main, article, footer, nav), and at one whose text is longer than
+ * a notice: a site wrapper (#app, #root, #__next) holds the article and the
+ * footer's cookie line both, and must not vouch for a control in the article (F1).
  * Self-contained: Playwright serialises it into the page.
  */
-function readsAsConsentAccept(el: Element, [pattern, prosePattern]: [string, string]): boolean {
+function readsAsConsentAccept(
+  el: Element,
+  [pattern, prosePattern, landmarks, maxNoticeChars]: [string, string, string, number],
+): boolean {
   const label = (el as HTMLElement).innerText || (el as HTMLInputElement).value || '';
   if (new RegExp(pattern, 'i').test(label)) return true;
   const prose = new RegExp(prosePattern, 'i');
@@ -248,7 +272,10 @@ function readsAsConsentAccept(el: Element, [pattern, prosePattern]: [string, str
   let node = up(el);
   for (let depth = 0; node && depth < 6; depth++) {
     if (node === document.body || node === document.documentElement) return false;
-    if (prose.test(node.textContent || '')) return true;
+    if (node.matches(landmarks) || node.querySelector(landmarks)) return false;
+    const text = (node.textContent || '').replace(/\s+/g, ' ');
+    if (text.length > maxNoticeChars) return false;
+    if (prose.test(text)) return true;
     node = up(node);
   }
   return false;
