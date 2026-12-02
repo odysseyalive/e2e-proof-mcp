@@ -7,7 +7,7 @@ import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDI
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ACCEPT_TEXT, ACCEPT_SELECTORS, CONSENT_MARKUP, dismissConsent } from '../dist/consent.js';
+import { ACCEPT_TEXT, ACCEPT_SELECTORS, CONSENT_MARKUP, SCOPED_ACCEPT_TEXT, dismissConsent } from '../dist/consent.js';
 
 const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 
@@ -267,4 +267,54 @@ test('dismissConsent: a vendor id or class on a non-accept control in page conte
     { dismissed: true, clicked: 'didomi-notice-agree-button' },
     'Didomi default',
   );
+});
+
+// R2 (engineering-security, i1 review): a dialog was a consent container on its prose
+// alone, so a bare "Godkänn", "Acceptera", "Accept" or "OK" in any dialog that mentions
+// cookies got clicked. There, the label must now name what it accepts.
+test('SCOPED_ACCEPT_TEXT: labels naming all or the cookies, never a bare yes', () => {
+  const scoped = ['Godkänn alla', 'Acceptera alla kakor', 'Tillåt alla', 'Accept all', 'Accept All Cookies', 'Allow cookies', 'Accetta tutti', 'Alle akzeptieren', 'Tout accepter', 'Aceptar todas', 'Alles accepteren', 'Aceitar todos'];
+  for (const label of scoped) {
+    assert.match(label, SCOPED_ACCEPT_TEXT, label);
+    assert.match(label, ACCEPT_TEXT, `${label} is in ACCEPT_TEXT too`);
+  }
+  const bare = ['Godkänn', 'Acceptera', 'Jag godkänner', 'Accept', 'OK', 'Got it', 'I agree', 'Agree and close', 'Accetta', 'Akzeptieren', "J'accepte", 'Aceptar', 'Accepteren', 'Aceitar'];
+  for (const label of bare) {
+    assert.doesNotMatch(label, SCOPED_ACCEPT_TEXT, label);
+    assert.match(label, ACCEPT_TEXT, `${label} is still an accept label`);
+  }
+});
+
+test('dismissConsent: a bare accept label in a dialog admitted by its prose alone is not clicked', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const clickedOn = async (html) => {
+    const page = await browser.newPage();
+    try {
+      await page.setContent(html);
+      const dismissed = await dismissConsent(page);
+      return { dismissed, clicked: await page.evaluate(() => document.body.dataset.clicked ?? null) };
+    } finally {
+      await page.close();
+    }
+  };
+
+  for (const bare of ['Godkänn', 'Acceptera']) {
+    assert.deepEqual(await clickedOn(swedishDialog('Vi använder cookies för statistik.', bare)), { dismissed: false, clicked: null }, bare);
+  }
+  // The English shape: a hashed-class dialog that mentions cookies and asks something else.
+  const english = (label) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Account</title></head>
+<body><main><h1>Account</h1></main>
+<div class="m9x" role="dialog" aria-modal="true"><p>We use cookies to remember this device. Transfer ownership of this workspace?</p>
+<button id="cancel" onclick="${MARK}">Cancel</button><button id="accept" onclick="${MARK}">${label}</button></div></body></html>`;
+  for (const bare of ['Accept', 'OK']) {
+    assert.deepEqual(await clickedOn(english(bare)), { dismissed: false, clicked: null }, bare);
+  }
+  // A scoped label in the same dialog is still clicked.
+  assert.deepEqual(await clickedOn(english('Accept all cookies')), { dismissed: true, clicked: 'accept' }, 'scoped');
+  // A container that is consent-ish by its id keeps accepting a bare label.
+  const byId = `<!doctype html><html><head><meta charset="utf-8"><title>Site</title></head><body><main><h1>Site</h1></main>
+<div id="cookie-notice"><p>Cookies help us run this site.</p><button id="accept" onclick="${MARK}">Accept</button></div></body></html>`;
+  assert.deepEqual(await clickedOn(byId), { dismissed: true, clicked: 'accept' }, 'id-admitted container');
 });

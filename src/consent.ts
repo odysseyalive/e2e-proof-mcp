@@ -77,32 +77,51 @@ export const ACCEPT_SELECTORS = [
 ];
 
 /**
+ * Accept labels that name what is accepted: all of it, or the cookies. Only these
+ * admit a control in a dialog that is consent-ish by its prose alone (R2), since a
+ * bare "Accept" or "OK" there could answer anything the dialog asks.
+ */
+const SCOPED_ACCEPT_LABELS = [
+  'accept all|accept all cookies|accept cookies|allow all|allow all cookies|allow cookies',
+  'accetta tutti|accetta tutto|accetta tutti i cookie',
+  'alle akzeptieren|alle cookies akzeptieren|alle zulassen',
+  'tout accepter|accepter tout',
+  'aceptar todo|aceptar todas|aceptar todas las cookies',
+  'alles accepteren|alle cookies accepteren',
+  'aceitar todos|aceitar tudo',
+  'godkänn alla|godkänn alla cookies|godkänn alla kakor|godkänn cookies|godkänn kakor',
+  'acceptera alla|acceptera alla cookies|acceptera alla kakor|acceptera cookies|acceptera kakor',
+  'tillåt alla|tillåt alla cookies|tillåt alla kakor',
+];
+
+/** Accept labels that say yes without saying to what. */
+const GENERIC_ACCEPT_LABELS = [
+  'accept|agree|i agree|i accept|got it|ok',
+  // Vendor defaults the selector pass's label check must still pass (R1): OneTrust,
+  // Didomi and TrustArc word their accept control this way, around notice text
+  // CONSENT_PROSE may not know ("By clicking ...", "We and our partners ...").
+  'accept and close|accept & close|agree and close|agree & close|agree and proceed',
+  'accetta|accetto',
+  'akzeptieren|zustimmen|einverstanden',
+  "accepter|j[’']accepte|accepter et fermer",
+  'aceptar|acepto',
+  'accepteren',
+  'aceitar|aceito',
+  'godkänn|jag godkänner|acceptera',
+];
+
+const wholeLabel = (alternatives: string[]) => new RegExp(`^\\s*(${alternatives.join('|')})\\s*$`, 'i');
+
+/**
  * Button text that means "accept", for the framework-agnostic fallback. The
  * whole label must match, so "Rifiuta", "Alle ablehnen", "Continua senza
  * consenso" and "Godkänn endast nödvändiga" never do: the fallback always
  * accepts, never declines.
  */
-export const ACCEPT_TEXT = new RegExp(
-  '^\\s*(' +
-    [
-      'accept|accept all|agree|i agree|allow all|allow cookies|got it|ok',
-      // Vendor defaults the selector pass's label check must still pass (R1): OneTrust,
-      // Didomi and TrustArc word their accept control this way, around notice text
-      // CONSENT_PROSE may not know ("By clicking ...", "We and our partners ...").
-      'accept all cookies|accept cookies|allow all cookies|i accept|accept and close|accept & close|agree and close|agree & close|agree and proceed',
-      'accetta|accetta tutti|accetta tutto|accetto|accetta tutti i cookie',
-      'akzeptieren|alle akzeptieren|alle cookies akzeptieren|alle zulassen|zustimmen|einverstanden',
-      "accepter|tout accepter|accepter tout|j[’']accepte|accepter et fermer",
-      'aceptar|aceptar todo|aceptar todas|aceptar todas las cookies|acepto',
-      'accepteren|alles accepteren|alle cookies accepteren',
-      'aceitar|aceitar todos|aceitar tudo|aceito',
-      'godkänn|godkänn alla|godkänn alla cookies|godkänn alla kakor|godkänn cookies|godkänn kakor|jag godkänner',
-      'acceptera|acceptera alla|acceptera alla cookies|acceptera alla kakor|acceptera cookies|acceptera kakor',
-      'tillåt alla|tillåt alla cookies|tillåt alla kakor',
-    ].join('|') +
-    ')\\s*$',
-  'i',
-);
+export const ACCEPT_TEXT = wholeLabel([...SCOPED_ACCEPT_LABELS, ...GENERIC_ACCEPT_LABELS]);
+
+/** The scoped half of ACCEPT_TEXT: what a prose-admitted dialog needs (R2). */
+export const SCOPED_ACCEPT_TEXT = wholeLabel(SCOPED_ACCEPT_LABELS);
 
 /**
  * Markup that indicates a consent UI is present. Cheap gate: when this does not
@@ -134,7 +153,8 @@ const MAX_SELECTOR_HITS = 5;
  * container, so an ordinary "OK" button elsewhere on the page is never clicked.
  * A container is consent-ish by its id/class, or, for banners whose classes are
  * hashed (Real Cookie Banner), by being a dialog whose own text reads as a
- * consent notice.
+ * consent notice; such a dialog's control must also name what it accepts
+ * (SCOPED_ACCEPT_TEXT), not just say "Accept" or "OK".
  */
 export async function dismissConsent(page: Page): Promise<boolean> {
   try {
@@ -165,31 +185,37 @@ export async function dismissConsent(page: Page): Promise<boolean> {
 
     // Framework-agnostic fallback, scoped to a consent container.
     const clicked = await page
-      .evaluate(([pattern, prosePattern]: [string, string]) => {
+      .evaluate(([pattern, scopedPattern, prosePattern]: [string, string, string]) => {
         const accept = new RegExp(pattern, 'i');
+        const scoped = new RegExp(scopedPattern, 'i');
         const prose = new RegExp(prosePattern, 'i');
-        const inConsentContainer = (el: Element): boolean => {
+        /** 'markup' by a consent-ish id or class, 'prose' by a dialog's own text, null when neither. */
+        const consentContainer = (el: Element): 'markup' | 'prose' | null => {
           let node: Element | null = el;
           for (let depth = 0; node && depth < 6; depth++) {
             const id = node.id || '';
             const cls = typeof node.className === 'string' ? node.className : '';
-            if (/cookie|consent|privacy|gdpr|banner/i.test(`${id} ${cls}`)) return true;
+            if (/cookie|consent|privacy|gdpr|banner/i.test(`${id} ${cls}`)) return 'markup';
             node = node.parentElement;
           }
           // Hashed class names: accept a dialog only when its text is a consent notice.
           const dialog = el.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
-          return !!dialog && prose.test(dialog.textContent || '');
+          return dialog && prose.test(dialog.textContent || '') ? 'prose' : null;
         };
         const controls = [...document.querySelectorAll('button, a[role="button"], input[type="button"]')];
         for (const control of controls) {
           const label = (control as HTMLElement).innerText || (control as HTMLInputElement).value || '';
           if (!accept.test(label)) continue;
-          if (!inConsentContainer(control)) continue;
+          const container = consentContainer(control);
+          if (!container) continue;
+          // A dialog admitted by its prose alone asks for a label naming what is
+          // accepted: a bare "Accept" or "OK" there could answer anything it asks (R2).
+          if (container === 'prose' && !scoped.test(label)) continue;
           (control as HTMLElement).click();
           return true;
         }
         return false;
-      }, [ACCEPT_TEXT.source, CONSENT_PROSE.source] as [string, string])
+      }, [ACCEPT_TEXT.source, SCOPED_ACCEPT_TEXT.source, CONSENT_PROSE.source] as [string, string, string])
       .catch(() => false);
 
     if (clicked) {
