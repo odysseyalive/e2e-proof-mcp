@@ -350,6 +350,10 @@ test('dismissConsent: a site wrapper holding the article and a cookie footer doe
     'div footer': doc(`<div id="root"><article><p>A member's post.</p>${DELETE}</article><div class="site-footer"><p>We use cookies to keep you signed in.</p></div></div>`),
     // An article whose own text names cookies is page content, not a notice.
     'article about cookies': doc(`<main><article><p>This website uses cookies, as the privacy page explains.</p>${DELETE}</article></main>`),
+    // The control in no landmark of its own (a toolbar), the wrapper holding main and the
+    // cookie footer: the wrapper holds page content, so it ends the walk.
+    'toolbar control': doc(`<div id="app"><div class="toolbar">${DELETE}</div><main><p>A short post.</p></main>` +
+      `<footer><p>We use cookies to keep you signed in.</p></footer></div>`),
     // No landmarks at all: the wrapper's text is longer than any banner's, so it does not vouch.
     'long landmark-free wrapper': doc(`<div id="root"><div class="post"><p>${'A member writes at length about the release, the changelog, and what broke. '.repeat(20)}</p>${DELETE}</div>` +
       `<div class="legal"><p>We use cookies to keep you signed in.</p></div></div>`),
