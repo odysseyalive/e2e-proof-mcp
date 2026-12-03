@@ -407,7 +407,7 @@ test('proxy: a refused non-loopback host is not retried; a refused loopback one 
   }
 });
 
-test('proxy: a refused path or file: URL never reaches upstream, on any surface', { skip: POSIX_SKIP }, async () => {
+test('proxy: a refused path or file: URL never reaches upstream, on the stdio server', { skip: POSIX_SKIP }, async () => {
   const w = world();
   process.chdir(w.project);
   try {
@@ -438,7 +438,7 @@ test('proxy: a refused path or file: URL never reaches upstream, on any surface'
 // E1 (v0.20.8 security review): @playwright/mcp 0.0.86's browser_tabs `isolatedContext` opens a new
 // context inside the one call, with none of our per-context file: guard. Only "default" (upstream's
 // own name for the guarded context) may pass; any other value is refused before upstream sees it.
-test('proxy: an isolatedContext other than "default" is refused before upstream, on any surface (E1)', { skip: POSIX_SKIP }, async () => {
+test('proxy: an isolatedContext other than "default" is refused before upstream, on the stdio server (E1)', { skip: POSIX_SKIP }, async () => {
   const w = world();
   process.chdir(w.project);
   try {
@@ -497,7 +497,7 @@ test('proxy: arguments._meta never reaches upstream; a call without a cwd in it 
   }
 });
 
-test('proxy: a cwd in arguments._meta is refused before upstream, whatever its value, on any surface (E2)', { skip: POSIX_SKIP }, async () => {
+test('proxy: a cwd in arguments._meta is refused before upstream, whatever its value, on the stdio server (E2)', { skip: POSIX_SKIP }, async () => {
   const w = world();
   process.chdir(w.project);
   try {
