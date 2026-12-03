@@ -134,6 +134,13 @@ export interface LoginResult {
    */
   error?: string;
   /**
+   * A challenge window whose real Chrome was refused too: the page it loaded
+   * answered 403 or 429 with no challenge on it for a human to solve
+   * (challengeVerdict). Nothing was saved. 'rate-limited' is a 429, which passes
+   * with time; 'blocked' is a refusal no window can clear. Set only with ok:false.
+   */
+  refusedInRealBrowser?: RealBrowserRefusal;
+  /**
    * The failure was the human closing the window, not the site or the capture. Set
    * only for a LoginCancelledError, so a caller can tell "you stopped" from "it
    * broke" without reading the sentence.
@@ -794,6 +801,47 @@ export function challengeCleared(currentUrl: string, targetUrl: string, title: s
   return !wallUp(currentUrl, title);
 }
 
+/** How a real Chrome window's refusal is classed: a 429 passes with time, a 403 does not. */
+export type RealBrowserRefusal = 'blocked' | 'rate-limited';
+
+/**
+ * The second half of the challenge test, read once challengeCleared() has passed on
+ * title and path: what the page in the real Chrome actually is, judged by the SAME
+ * classifier web_fetch uses (classifyHealth), so one wall vocabulary decides both
+ * sides. A window used to save on title alone, and Reddit's 403 block page, whose
+ * title is in no wall list, counted as solved: the jar it saved held no clearance and
+ * every retry was "solved, then refused" (DIAGNOSIS 2026-12-03 §3 cause 1).
+ *
+ *  - 'cleared'  — not a wall by status or content: save it.
+ *  - 'wall'     — wall prose or vendor challenge markup is on the page (a DataDome
+ *                 CAPTCHA is served as a 403): the human may still solve it, so keep waiting.
+ *  - 'blocked' / 'rate-limited' — refused by status alone, 403 / 429, with nothing on
+ *                 the page to solve: the real Chrome is turned away too, and no
+ *                 window can clear that.
+ */
+export function challengeVerdict(status: number, html: string, text: string): 'cleared' | 'wall' | RealBrowserRefusal {
+  if (classifyHealth(html, status, text) !== 'blocked') return 'cleared';
+  if (classifyHealth(html, 200, text) === 'blocked') return 'wall';
+  return status === 429 ? 'rate-limited' : 'blocked';
+}
+
+/** Server-authored only: nothing from the page or its URL. */
+const REFUSED_IN_REAL_BROWSER: Record<RealBrowserRefusal, string> = {
+  blocked:
+    'challenge: the page loaded in the real Chrome window and the site refused that browser too (HTTP 403 ' +
+    'with no challenge on the page to solve), so there is no wall a human can clear here. Nothing was saved.',
+  'rate-limited':
+    'challenge: the site answered HTTP 429 (too many requests) to the real Chrome window too: a rate limit, ' +
+    'not a wall a human can clear. Nothing was saved; retry later.',
+};
+
+class RefusedInRealBrowserError extends Error {
+  constructor(readonly kind: RealBrowserRefusal) {
+    super(REFUSED_IN_REAL_BROWSER[kind]);
+    this.name = 'RefusedInRealBrowserError';
+  }
+}
+
 /** One host is the other, or a subdomain of it, on the same registrable domain (www ↔ apex). */
 function sameSiteLine(a: string, b: string): boolean {
   if (a === b) return true;
@@ -915,10 +963,16 @@ async function pollAttached(
 }
 
 /** Wait for the human to clear the wall only — no login expected, same url throughout. */
-const pollAttachedChallenge = (port: number, url: string, w: AttachWait): Promise<void> =>
+const pollAttachedChallenge = (
+  port: number,
+  url: string,
+  w: AttachWait,
+  // A page already read out and found still walled: passed over until it changes.
+  seen: (p: { url: string; title: string }) => boolean = () => false,
+): Promise<void> =>
   pollAttached(
     port,
-    (p) => challengeCleared(p.url, url, p.title),
+    (p) => challengeCleared(p.url, url, p.title) && !seen(p),
     w,
     'attach: the challenge was not cleared before the timeout — solve the CAPTCHA in the Chrome window ' +
       'that opened and stay on the page; it captures automatically once the real content loads',
@@ -1458,6 +1512,57 @@ function processAlive(pid: number): boolean {
   }
 }
 
+/** A page read out as still walled is looked at again once it changes, or after this long. */
+const REVERIFY_MS = 30_000;
+
+/**
+ * Wait until the challenge window shows the target page cleared by title and path
+ * (the passive /json/list poll), then attach once and read what that page really is:
+ * its main-frame status, from the navigation's own timing entry (no request is
+ * sent), and its HTML, through challengeVerdict. Returns the attached browser for the
+ * read-out when cleared. Throws RefusedInRealBrowserError when the real Chrome is
+ * refused too. A page that still carries a challenge is detached from and waited on
+ * again, and read again only once its url or title changes, or after REVERIFY_MS
+ * (a solve that reloads under the same title).
+ */
+async function waitChallengeCleared(port: number, targetUrl: string, w: AttachWait): Promise<Browser> {
+  const end = deadlineOf(w.wait);
+  let seen: { key: string; at: number } | undefined;
+  for (;;) {
+    const wait: WaitBudget = end === Infinity ? w.wait : { deadline: 'capped', ms: Math.max(1, end - Date.now()) };
+    await pollAttachedChallenge(port, targetUrl, { ...w, wait }, (p) =>
+      seen !== undefined && seen.key === `${p.url}\n${p.title}` && Date.now() - seen.at < REVERIFY_MS,
+    );
+    const cdp = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+    let verdict: ReturnType<typeof challengeVerdict> = 'wall';
+    let key = '';
+    try {
+      for (const page of cdp.contexts().flatMap((c) => c.pages())) {
+        const url = page.url();
+        const title = await page.title().catch(() => '');
+        if (!challengeCleared(url, targetUrl, title)) continue;
+        // A string, so this file needs no DOM types. 0 (unknown) reads as a 200.
+        const status = Number(
+          await page
+            .evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0")
+            .catch(() => 0),
+        );
+        const html = await page.content().catch(() => '');
+        verdict = challengeVerdict(status || 200, html, extractReadable(html, url).text);
+        key = `${url}\n${title}`;
+        break;
+      }
+    } catch (err) {
+      await cdp.close().catch(() => {});
+      throw err;
+    }
+    if (verdict === 'cleared') return cdp;
+    await cdp.close().catch(() => {}); // detaches only; the human's window stays
+    if (verdict !== 'wall') throw new RefusedInRealBrowserError(verdict);
+    seen = { key, at: Date.now() };
+  }
+}
+
 export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
   reapOrphans(); // clean up anything a previous interrupted run left running
   const out = sessionWritePath(opts.name);
@@ -1563,7 +1668,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
       chromeExited: () => chromeExited,
     };
     if (w.wait.deadline === 'none') log('attach: no time limit — closing the Chrome window cancels the capture');
-    if (!humanSaves) await pollAttachedChallenge(port, opts.loginUrl, w);
+    if (!humanSaves) cdp = await waitChallengeCleared(port, opts.loginUrl, w);
     else {
       // The press itself ends the wait, so a human who presses and closes the window
       // at once still saves; the window watch only ever ends it as a cancel.
@@ -1579,8 +1684,9 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
       await Promise.race([button!.pressed, watching]);
     }
 
-    // Challenge cleared + logged in. Attach passively and read the session out.
-    cdp = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+    // Challenge cleared + logged in. Attach passively and read the session out
+    // (a challenge is already attached: its read-out decided it was cleared).
+    cdp ??= await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
     const ctx = cdp.contexts()[0];
     if (!ctx) throw new Error('attach: no browser context to export');
     let state = (await ctx.storageState()) as StorageState;
@@ -1644,6 +1750,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
       ...(err instanceof LoginCancelledError ? { cancelled: true as const } : {}),
+      ...(err instanceof RefusedInRealBrowserError ? { refusedInRealBrowser: err.kind } : {}),
     };
   } finally {
     // A dedicated profile is kept for the next login, so let Chrome shut down cleanly:

@@ -202,15 +202,25 @@ export async function fetchUrl(
   const notify = seams.notify ?? notifyWallWindow;
   const stop = startHeartbeat(ctx, `bot wall at ${host}`, wallHeartbeat);
   let waited: WallWait;
+  const open =
+    openWindow ??
+    (() => {
+      // The name, not the url: a query string can carry a token, and stderr is a log.
+      log(`${wall}: bot wall; opening a window for the human to clear it`);
+      notify(host, { force: true });
+      return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS);
+    });
   try {
     waited = await awaitWallSolve(
       wall,
-      openWindow ??
-        (() => {
-          // The name, not the url: a query string can carry a token, and stderr is a log.
-          log(`${wall}: bot wall; opening a window for the human to clear it`);
-          notify(host, { force: true });
-          return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS);
+      // The real Chrome was refused too: recorded as the outcome arrives, even when it
+      // arrives after this fetch stopped waiting, so the next fetch of this kind of
+      // path opens no window. An interim bridge until the learned rules store (O3).
+      // A 429 is a rate limit that passes, and is never remembered.
+      () =>
+        open().then((r) => {
+          if (r.refusedInRealBrowser === 'blocked') rememberRefusal(opts.url, seams.now);
+          return r;
         }),
       seams.boundMs,
     );
@@ -231,6 +241,17 @@ export async function fetchUrl(
     };
   }
   const solved = waited.result;
+  if (solved.refusedInRealBrowser) {
+    return {
+      ...first,
+      fetchStatus: 'blocked',
+      error:
+        'a bot check was returned instead of page content. ' +
+        (solved.refusedInRealBrowser === 'rate-limited'
+          ? REFUSED_RATE_LIMITED_ADVICE
+          : refusedInRealBrowserAdvice(isDataPath(opts.url))),
+    };
+  }
   if (!solved.ok) {
     return {
       ...first,
@@ -305,14 +326,39 @@ export function solvedStillWalledAdvice(dataPath = false): string {
  */
 export function refusedRememberedAdvice(dataPath = false): string {
   return (
-    'No window was opened: on an earlier fetch a human cleared this site\'s bot check in a real browser and ' +
-    'this headless browser was still refused on this kind of path, and no clearance will fix that, so do not ' +
+    'No window was opened: on an earlier fetch this site refused this kind of path even after a real ' +
+    'browser was brought in (the human\'s real Chrome window was refused too, or this headless browser was ' +
+    'refused right after the human cleared the bot check), and no clearance will fix that, so do not ' +
     `retry or re-solve. This is remembered for up to ${REFUSAL_DAYS} days, and a fetch of this kind of path that ` +
     'returns content clears it. ' +
     (dataPath ? DATA_PATH_ALTERNATIVE : '') +
     LOGIN_ALTERNATIVE
   );
 }
+
+/**
+ * The window's real Chrome was refused too (challengeVerdict in session.ts): the
+ * site turns this kind of path away from every anonymous browser, not just this
+ * headless one. Server-authored only, with nothing from the URL in it: this text
+ * lands outside the quarantine.
+ */
+export function refusedInRealBrowserAdvice(dataPath = false): string {
+  return (
+    'A window opened and the site refused the real Chrome in it too (HTTP 403 with no challenge to solve), ' +
+    'so this is the site\'s policy for this kind of path, not a wall a human can clear: no clearance will fix ' +
+    'that, so do not retry or re-solve. ' +
+    `This is remembered for this host and kind of path for ${REFUSAL_DAYS} days: later fetches of it return ` +
+    '"blocked" at once and open no window. ' +
+    (dataPath ? DATA_PATH_ALTERNATIVE : '') +
+    LOGIN_ALTERNATIVE
+  );
+}
+
+/** A 429 in the window's real Chrome: a rate limit, which passes, so nothing is remembered. Constant text. */
+const REFUSED_RATE_LIMITED_ADVICE =
+  'A window opened and the site answered HTTP 429 (too many requests) to the real Chrome in it too: a rate ' +
+  'limit, not a wall a human can clear. Nothing was remembered; wait a while (minutes, not seconds) before ' +
+  'retrying this host.';
 
 const REFUSAL_DAYS = REFUSAL_TTL_MS / 86_400_000;
 

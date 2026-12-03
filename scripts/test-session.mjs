@@ -29,7 +29,7 @@ fs.writeFileSync(
   'DEMO_USER=demo\nDEMO_PASS=secret\nDEMO_BADPASS=wrong\n',
 );
 
-const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
+const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, challengeVerdict, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
   await import('../dist/tools/session.js');
 const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
   await import('../dist/secrets.js');
@@ -40,6 +40,7 @@ const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertO
 const { validateProfileDirectory, copyProfileEssentials, sqliteCopyIntact, DEFAULT_PROFILE_DIRECTORY } =
   await import('../dist/tools/session.js');
 const { DatabaseSync } = await import('node:sqlite');
+const { startWallServer, CAPTCHA_403, ODD_TITLE_403 } = await import('./fixtures/fake-wall-server.mjs');
 
 /** Read once, before any test fakes it, so a leaked fake is detectable. */
 const REAL_PLATFORM = process.platform;
@@ -665,6 +666,49 @@ test('challenge: cleared only when the markers vanish on the SAME url (a solve n
   assert.equal(challengeCleared(ebay, ebay, 'Error Page'), false);
   assert.equal(challengeCleared(ebay, ebay, 'lamp | eBay'), true);
   assert.equal(challengeCleared(walled, walled, 'How to write a 404 error page — Example Docs'), true);
+});
+
+// Reddit, 2026-12-03: its 403 "blocked by network security" page has a title in no wall
+// list, so a window called it cleared on title alone and saved a jar with no clearance.
+// The read-out judges the page with web_fetch's own classifier (DIAGNOSIS §4).
+test('challenge: a 403 or 429 with nothing to solve is the real Chrome refused; a CAPTCHA keeps waiting', () => {
+  const page = '<html><head><title>Guide</title></head><body><p>' + 'Real text. '.repeat(200) + '</p></body></html>';
+  assert.equal(challengeVerdict(200, page, 'Real text. '.repeat(200)), 'cleared');
+  // Title-clean (it would pass challengeCleared), yet the real browser was refused.
+  assert.equal(challengeCleared('https://docs.example.com/guide', 'https://docs.example.com/guide', 'Blocked'), true);
+  assert.equal(challengeVerdict(403, ODD_TITLE_403, "You've been blocked by network security."), 'blocked');
+  assert.equal(challengeVerdict(429, ODD_TITLE_403, ''), 'rate-limited');
+  // A CAPTCHA served as a 403 under an ordinary title (DataDome's shape): still a wall to solve.
+  assert.equal(challengeVerdict(403, CAPTCHA_403, 'Please verify you are human.'), 'wall');
+  // A 200 page that still shows challenge prose is not cleared either.
+  assert.equal(challengeVerdict(200, CAPTCHA_403, 'Please verify you are human.'), 'wall');
+});
+
+// Fixture (i), end to end: a real headless Chromium (scripts/fixtures/headless-chrome.mjs)
+// stands in for the window's Chrome. No human, no press: the challenge capture decides alone.
+const challengeCapture = (name, loginUrl) =>
+  withHeadlessChrome(() =>
+    sessionAttach({ name, loginUrl, attach: true, challenge: true, profile: 'temp', trust: 'stdio', timeoutMs: 30_000 }),
+  );
+
+test('challenge window: an odd-title 403 ends refusedInRealBrowser and saves nothing; a 429 is a rate limit; a real page saves', { skip: skipNoShebang }, async (t) => {
+  const wall = await startWallServer();
+  t.after(() => wall.close());
+  const refused = await challengeCapture('wall-refused.test', `${wall.base}/odd-title/r/x/search.json`);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.refusedInRealBrowser, 'blocked', refused.error);
+  assert.match(refused.error, /refused that browser too/);
+  assert.doesNotMatch(refused.error, /network security|127\.0\.0\.1/, 'server-authored only');
+  assert.equal(fs.existsSync(refused.path), false, 'no clearance saved');
+  const limited = await challengeCapture('wall-limited.test', `${wall.base}/rate/a.json`);
+  assert.equal(limited.ok, false);
+  assert.equal(limited.refusedInRealBrowser, 'rate-limited', limited.error);
+  assert.equal(fs.existsSync(limited.path), false, 'no clearance saved');
+  // The same window on a page that is really there still saves, as before.
+  const cleared = await challengeCapture('wall-cleared.test', `${wall.base}/fine/`);
+  assert.equal(cleared.ok, true, cleared.error);
+  assert.equal(cleared.refusedInRealBrowser, undefined);
+  assert.ok(fs.existsSync(cleared.path));
 });
 
 test('challenge: clearanceSummary reports expiry, and WARNS when nothing was actually cleared', () => {

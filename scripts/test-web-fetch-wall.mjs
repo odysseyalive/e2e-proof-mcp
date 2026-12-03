@@ -37,6 +37,7 @@ const {
   sessionWallAdvice,
   solvedStillWalledAdvice,
   refusedRememberedAdvice,
+  refusedInRealBrowserAdvice,
   awaitingHumanAdvice,
   pendingWalls,
   WALL_WAIT_MS,
@@ -44,6 +45,7 @@ const {
   WALL_NOTIFY_EVERY_MS,
 } = await import('../dist/tools/web-fetch.js');
 const { closeBrowser } = await import('../dist/browser.js');
+const { startWallServer } = await import('./fixtures/fake-wall-server.mjs');
 const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, rememberRefusal, forgetRefusal, REFUSAL_TTL_MS } =
   await import('../dist/wall-refusals.js');
 
@@ -743,4 +745,50 @@ test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-pa
     assert.match(r.error, /HTTP 400/);
     assert.match(r.text, /could not be understood/);
   });
+});
+
+// Fixture (iv), policy-json: the site refuses every client on its .json paths, the
+// window's real Chrome included (session.ts challengeVerdict). One refused window is
+// remembered, so the next fetch of that kind of path opens none; a 429 in the window
+// is a rate limit and is never remembered (DESIGN botwall-research-20261203 §5).
+test('web_fetch: a window whose real Chrome is refused too is remembered and never reopened; a 429 is not remembered', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  const display = process.env.DISPLAY;
+  process.env.DISPLAY = display || ':0';
+  t.after(async () => {
+    if (display === undefined) delete process.env.DISPLAY;
+    else process.env.DISPLAY = display;
+    await wall.close();
+    await closeBrowser();
+  });
+  const seams = { notify: () => {} };
+  let windows = 0;
+  const window = (refusedInRealBrowser) => async () => {
+    windows++;
+    return { name: 'wall-127.0.0.1', path: '', capturedAt: '', mode: 'challenge', ok: false, refusedInRealBrowser, error: 'x' };
+  };
+  fs.rmSync(refusalsPath(), { force: true });
+  // The 429 first: both paths share this host's `*.json` key.
+  const limited = await fetchUrl({ url: `${wall.base}/rate/r/x/new.json` }, { trust: 'stdio' }, window('rate-limited'), seams);
+  assert.equal(windows, 1);
+  assert.equal(limited.fetchStatus, 'blocked');
+  assert.match(limited.error, /HTTP 429/);
+  assert.match(limited.error, /Nothing was remembered/);
+  assert.equal(isKnownRefusal(`${wall.base}/rate/r/y/new.json`), false, 'a 429 writes no refusal');
+
+  const refused = await fetchUrl({ url: `${wall.base}/policy/r/mcp/search.json?q=a` }, { trust: 'stdio' }, window('blocked'), seams);
+  assert.equal(windows, 2);
+  assert.equal(refused.fetchStatus, 'blocked');
+  assert.equal(refused.error, `a bot check was returned instead of page content. ${refusedInRealBrowserAdvice(true)}`);
+  // Fixture (i)'s other half: never "solved, then refused", which is a different story.
+  assert.doesNotMatch(refused.error, /clearance was saved|headless browser was refused again/);
+  assert.doesNotMatch(refused.error, /https?:|127\.0\.0\.1|network security/, 'constant text, nothing from the page or URL');
+  assert.ok(isKnownRefusal(`${wall.base}/policy/r/y/new.json`), 'remembered by host and shape');
+  // A new run (a fresh module): the record on disk alone stops the window.
+  const fresh = await import('../dist/tools/web-fetch.js?policy-json-run');
+  const again = await fresh.fetchUrl({ url: `${wall.base}/policy/r/y/new.json` }, { trust: 'stdio' }, window('blocked'), seams);
+  assert.equal(windows, 2, 'the second fetch opens zero windows');
+  assert.equal(again.fetchStatus, 'blocked');
+  assert.match(again.error, /No window was opened/);
+  fs.rmSync(refusalsPath(), { force: true });
 });
