@@ -63,7 +63,7 @@ import {
   BROWSER_CHANNEL,
   browserGlibcEnv,
   legacyGlibc,
-  STEALTH_ARGS,
+  stealthArgs,
   STEALTH_INIT,
   stealthContextOptions,
 } from './stealth.js';
@@ -188,7 +188,7 @@ export function upstreamLaunch(storageState?: string) {
   const launchOptions: LaunchOptions = {
     headless: true,
     channel: BROWSER_CHANNEL,
-    args: STEALTH_ARGS,
+    args: stealthArgs(),
     chromiumSandbox: process.getuid?.() !== 0 && !legacyGlibc() && !sandboxRefused,
     env: browserGlibcEnv(),
     ignoreDefaultArgs: ['--disable-extensions'],

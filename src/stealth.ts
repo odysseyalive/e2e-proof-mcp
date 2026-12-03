@@ -8,14 +8,18 @@
  * about IDENTITY — separate BrowserContext, profile, and cookie jar so authed
  * cookies never ride along with scraping and the scraping profile's fingerprint
  * never bleeds into an authed capture. The disguise *technique* (UA, launch
- * args, webdriver erasure, window and screen size) is anti-bot hardening, not an
- * identity; every context is entitled to it. web_fetch keeps its own persistent
+ * args — among them the AutomationControlled strip that keeps navigator.webdriver
+ * false — window and screen size, and, only when E2E_PROOF_MCP_GPU=1 and a usable
+ * GPU is confirmed, the host's real GPU) is anti-bot hardening, not an identity;
+ * every context is entitled to it. web_fetch keeps its own persistent
  * profile; a named session is read in a profile of its own (browser.ts
  * openSessionContext) or an ephemeral context — they never share a cookie jar.
  *
  * Stealth is manual only — NO playwright-extra/stealth plugin (it wraps
  * Playwright and is a dedupe/compat hazard against the exact-pinned playwright
- * version). WebGL/canvas spoofing is escalation-only and intentionally absent.
+ * version). WebGL/canvas spoofing is escalation-only and intentionally absent:
+ * WebGL renders on SwiftShader by default, and the real GPU renderer, when opted
+ * into, comes from launch flags (stealthArgs), never from a patched getParameter.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -371,9 +375,9 @@ export const STEALTH_UA = `Mozilla/5.0 (${PLATFORM_TOKEN}) AppleWebKit/537.36 (K
  * The bundled headless shell (hosts without Chrome) reports the same screen and
  * window but has no browser UI, so its inner stays equal to outer.
  *
- * WebGL is left alone: headless renders it on SwiftShader. `--enable-gpu
- * --use-angle=gl` reached this host's real Intel GPU without root on the same
- * day, but it depends on a GPU being there, so it is not a default.
+ * WebGL renders on SwiftShader by default. It renders on the host's real GPU only
+ * when the user opts in with E2E_PROOF_MCP_GPU=1 AND a usable GPU is confirmed:
+ * see GPU_ARGS and hostGpu below.
  */
 export const SCREEN = { width: 1920, height: 1080 };
 export const WINDOW = { width: 1920, height: 1050 };
@@ -394,6 +398,127 @@ export const STEALTH_ARGS = [
 ];
 
 /**
+ * The real GPU for WebGL, OPT-IN: appended to STEALTH_ARGS only when the user sets
+ * E2E_PROOF_MCP_GPU=1 and detectUsableGpu confirms a GPU (hostGpu, stealthArgs).
+ * By default headless Chrome renders WebGL on SwiftShader, as it always has. A
+ * renderer string reading "SwiftShader" is a headless tell no real desktop shows,
+ * but GPU drivers can hang (integrated Intel graphics among them), so the real
+ * GPU is the user's choice, never a default.
+ *
+ * MEASURED 2026-12-01 on an Intel UHD (i915) host, Chrome 158 and the bundled
+ * headless shell 149, through every launch shape the server uses (plain,
+ * sandboxed browser_*, persistent profile): with these flags WebGL reports
+ * "ANGLE (Intel, Mesa Intel(R) UHD Graphics (CML GT2), OpenGL ES 3.2)", without
+ * them "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device …))". The same launch
+ * with /dev/dri hidden (bwrap) had NO WebGL at all: Chrome did not fall back to
+ * SwiftShader. So even when opted in, the flags go only where detectUsableGpu
+ * says yes, and that check errs towards no.
+ */
+export const GPU_ARGS = ['--enable-gpu', '--use-angle=gl'];
+
+/**
+ * DRM drivers that make a render node with no 3D engine behind it: a virtual GEM
+ * buffer (vgem), a virtual display (vkms), and USB display adapters (udl, evdi).
+ */
+const NO_3D_DRIVERS = new Set(['vgem', 'vkms', 'udl', 'evdi']);
+
+/** What detectUsableGpu reads, injectable so a test can stand in for any host. */
+export interface GpuProbe {
+  platform?: NodeJS.Platform;
+  /** Where the render nodes live: /dev/dri. */
+  driDir?: string;
+  /** sysfs's view of them, read for each node's driver: /sys/class/drm. */
+  drmClassDir?: string;
+  /** Whether the browser runs on the private legacy-glibc userland. */
+  legacy?: boolean;
+}
+
+/**
+ * Whether this host has a GPU headless Chrome can render WebGL on. Yes only on
+ * Linux, outside the legacy-glibc userland (a frozen AlmaLinux sysroot whose GL
+ * drivers need not match this kernel's), with a DRM render node
+ * (/dev/dri/renderD*) this user can open read-write and whose driver has a 3D
+ * engine. Anything it cannot read counts as no, because a wrong yes costs WebGL
+ * entirely. macOS and Windows answer no, which keeps the launch they always had.
+ */
+export function detectUsableGpu(probe: GpuProbe = {}): boolean {
+  const {
+    platform = process.platform,
+    driDir = '/dev/dri',
+    drmClassDir = '/sys/class/drm',
+    legacy = legacyGlibc(),
+  } = probe;
+  if (platform !== 'linux' || legacy) return false;
+  let nodes: string[];
+  try {
+    nodes = fs.readdirSync(driDir).filter((n) => /^renderD\d+$/.test(n));
+  } catch {
+    return false;
+  }
+  return nodes.some((n) => {
+    try {
+      fs.accessSync(path.join(driDir, n), fs.constants.R_OK | fs.constants.W_OK);
+      const driver = path.basename(fs.realpathSync(path.join(drmClassDir, n, 'device', 'driver')));
+      return !NO_3D_DRIVERS.has(driver);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The probe hostGpu hands detectUsableGpu: the real host unless a test stands in
+ * for one. A setter, never an environment variable: a variable pointing detection
+ * at another directory would let a wrong yes in, and a wrong yes costs WebGL.
+ */
+let gpuProbe: GpuProbe = {};
+export function setGpuProbe(probe: GpuProbe = {}): void {
+  gpuProbe = probe;
+}
+
+/**
+ * Whether launches get GPU_ARGS. OPT-IN: no unless E2E_PROOF_MCP_GPU is exactly
+ * 1, and then yes only if detectUsableGpu confirms a usable GPU, because the
+ * flags without one give no WebGL at all. Unset (or anything but 1) answers no
+ * without looking, so the default launch is today's and reads nothing. Read at
+ * every launch, never cached: a GPU can come and go (an eGPU, a container started
+ * with or without /dev/dri).
+ */
+export function hostGpu(): boolean {
+  if (env('GPU') !== '1') return false;
+  if (detectUsableGpu(gpuProbe)) return true;
+  noteNoGpu();
+  return false;
+}
+
+/**
+ * Say ONCE, on stderr, that E2E_PROOF_MCP_GPU=1 was asked for and not given:
+ * otherwise a user who opted in sees SwiftShader with no reason why. Args are read
+ * at every launch and again on the sandbox-fallback retry, so it is said once per
+ * process, like noteLegacyRuntime. stderr, never stdout: stdout is the MCP stream.
+ */
+let gpuNoticed = false;
+function noteNoGpu(): void {
+  if (gpuNoticed) return;
+  gpuNoticed = true;
+  console.error(
+    '[e2e-proof-mcp:stealth] E2E_PROOF_MCP_GPU=1, but no usable GPU was found (no render node under /dev/dri ' +
+      'this user can open, a driver with no 3D engine, a legacy-glibc userland, or not Linux), so WebGL stays on ' +
+      'SwiftShader: the GPU flags without a GPU give no WebGL at all.',
+  );
+}
+
+/**
+ * The launch args every Playwright launch takes: STEALTH_ARGS, then GPU_ARGS
+ * when `gpu` (by default hostGpu: E2E_PROOF_MCP_GPU=1 and a confirmed GPU).
+ * STEALTH_ARGS itself never changes, so the default launch is exactly as before.
+ * A fresh array each call, so no caller can edit another's.
+ */
+export function stealthArgs(gpu: boolean = hostGpu()): string[] {
+  return gpu ? [...STEALTH_ARGS, ...GPU_ARGS] : [...STEALTH_ARGS];
+}
+
+/**
  * Launch options for a stealth browser: the REAL installed Google Chrome
  * (`channel:'chrome'`) plus the automation-tell strip. Bundled Chromium is a
  * distinct fingerprint that aggressive bot walls (DataDome, PerimeterX) flag on
@@ -406,7 +531,13 @@ export const STEALTH_ARGS = [
  */
 export const STEALTH_LAUNCH = {
   channel: BROWSER_CHANNEL,
-  args: STEALTH_ARGS,
+  /**
+   * A getter like `env` below, read at each launch: STEALTH_ARGS, plus GPU_ARGS
+   * only when E2E_PROOF_MCP_GPU=1 and a GPU is confirmed (stealthArgs, hostGpu).
+   */
+  get args(): string[] {
+    return stealthArgs();
+  },
   /**
    * A GETTER, not a value: it is read when this object is SPREAD into a launch,
    * so no snapshot of the environment is ever frozen at module load, and a

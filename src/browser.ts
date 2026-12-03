@@ -52,7 +52,7 @@ import {
   BROWSER_CHANNEL,
   browserGlibcEnv,
   CHROME_MAJOR,
-  STEALTH_ARGS,
+  stealthArgs,
   STEALTH_INIT,
   STEALTH_LAUNCH,
   stealthContextOptions,
@@ -282,10 +282,12 @@ function claimTempProfile(pool: ProfilePool, dir: string): string {
 
 /**
  * One headless stealth Chrome on a persistent profile: the fetch pool's, or a
- * session's read profile. `args` defaults to STEALTH_ARGS, which is all a read
- * profile ever gets; the fetch pool adds its cache cap (openProfile).
+ * session's read profile. `args` defaults to stealthArgs() (STEALTH_ARGS, plus
+ * the GPU flags only when E2E_PROOF_MCP_GPU=1 and a usable GPU is confirmed;
+ * SwiftShader otherwise), which is all a read profile ever gets; the fetch pool
+ * adds its cache cap (openProfile).
  */
-async function launchStealthProfile(dir: string, args: string[] = STEALTH_ARGS): Promise<BrowserContext> {
+async function launchStealthProfile(dir: string, args: string[] = stealthArgs()): Promise<BrowserContext> {
   const context = await chromium.launchPersistentContext(dir, {
     channel: BROWSER_CHANNEL,
     headless: true,
@@ -309,7 +311,7 @@ async function launchStealthProfile(dir: string, args: string[] = STEALTH_ARGS):
 export const FETCH_DISK_CACHE_BYTES = 64 * 1024 * 1024;
 
 async function openProfile(dir: string): Promise<BrowserContext> {
-  const context = await launchStealthProfile(dir, [...STEALTH_ARGS, `--disk-cache-size=${FETCH_DISK_CACHE_BYTES}`]);
+  const context = await launchStealthProfile(dir, [...stealthArgs(), `--disk-cache-size=${FETCH_DISK_CACHE_BYTES}`]);
   await seedConsent(context);
   return context;
 }

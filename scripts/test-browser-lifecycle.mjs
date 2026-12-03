@@ -19,7 +19,16 @@ import path from 'node:path';
 import { getStealthContext, closeBrowser, isStaleLock } from '../dist/browser.js';
 import { fetchUrl } from '../dist/tools/web-fetch.js';
 import { upstreamConfig, upstreamLaunch } from '../dist/upstream.js';
-import { STEALTH_ARGS, STEALTH_INIT, STEALTH_UA } from '../dist/stealth.js';
+import {
+  detectUsableGpu,
+  GPU_ARGS,
+  setGpuProbe,
+  STEALTH_ARGS,
+  STEALTH_INIT,
+  STEALTH_LAUNCH,
+  STEALTH_UA,
+  stealthArgs,
+} from '../dist/stealth.js';
 import { symlinkSkipReason } from './fixtures/platform.mjs';
 
 const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
@@ -55,6 +64,136 @@ test('upstreamConfig: browser_* launches with the shared stealth disguise, bound
     if (prev === undefined) delete process.env.XDG_CACHE_HOME;
     else process.env.XDG_CACHE_HOME = prev;
     fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// GPU-backed WebGL is OPT-IN (2026-12-02, the user's "Resume as opt-in"). The
+// default launch must stay today's SwiftShader one, byte for byte. The GPU flags
+// are added only on E2E_PROOF_MCP_GPU=1 AND a confirmed GPU, because MEASURED
+// 2026-12-01 the flags on a host with /dev/dri hidden gave no WebGL at all, with
+// no fallback. Checked where launches read their args (browser_*'s
+// upstreamLaunch, and STEALTH_LAUNCH spread by web_fetch, session_* and movie_*),
+// not only stealthArgs(). The host is a fake /dev/dri and /sys/class/drm built
+// in a temp dir and handed in through setGpuProbe: no real GPU is ever read.
+// Browser-free, so these run on every `npm test`. Order matters: the
+// no-GPU notice is said once per process, and only case (b) may fire it.
+const GPU_VARS = ['E2E_PROOF_MCP_GPU', 'PLAYWRIGHT_MCP_GPU'];
+const NO_GPU_LINE = /E2E_PROOF_MCP_GPU=1, but no usable GPU was found/;
+
+/** A fake host whose one render node, renderD128, is driven by `driver`. */
+function fakeGpuHost(driver) {
+  const root = tmp('gpu');
+  fs.mkdirSync(path.join(root, 'dri'));
+  fs.writeFileSync(path.join(root, 'dri', 'renderD128'), '', { mode: 0o600 });
+  fs.mkdirSync(path.join(root, 'drivers', driver), { recursive: true });
+  fs.mkdirSync(path.join(root, 'drm', 'renderD128', 'device'), { recursive: true });
+  fs.symlinkSync(path.join(root, 'drivers', driver), path.join(root, 'drm', 'renderD128', 'device', 'driver'));
+  const probe = { platform: 'linux', legacy: false, driDir: path.join(root, 'dri'), drmClassDir: path.join(root, 'drm') };
+  return { root, probe };
+}
+const NO_GPU_PROBE = { platform: 'linux', legacy: false, driDir: '/nonexistent/dri', drmClassDir: '/nonexistent/drm' };
+
+/**
+ * Run `fn` with the GPU variable set to `value` (undefined: unset, under both
+ * names, since env() falls back to the old one) and the host probe set to
+ * `probe`; restore both after. Returns how many no-GPU notices were said.
+ */
+function withGpu(value, probe, fn) {
+  const saved = Object.fromEntries(GPU_VARS.map((k) => [k, process.env[k]]));
+  for (const k of GPU_VARS) delete process.env[k];
+  if (value !== undefined) process.env.E2E_PROOF_MCP_GPU = value;
+  setGpuProbe(probe);
+  const said = [];
+  const error = console.error;
+  console.error = (...args) => said.push(args.join(' '));
+  try {
+    fn();
+  } finally {
+    console.error = error;
+    setGpuProbe();
+    for (const k of GPU_VARS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+  return said.filter((l) => NO_GPU_LINE.test(l)).length;
+}
+
+/** The args each launch site would launch with right now. */
+const launchArgs = () => ({
+  'upstreamLaunch (browser_*)': upstreamLaunch().launchOptions.args,
+  'STEALTH_LAUNCH spread (web_fetch, session_*, movie_*)': { ...STEALTH_LAUNCH }.args,
+  'stealthArgs()': stealthArgs(),
+});
+
+test('GPU opt-in (a): unset or not exactly 1, every launch gets STEALTH_ARGS exactly, even with a GPU present', { skip: NO_SYMLINKS }, () => {
+  const host = fakeGpuHost('i915');
+  try {
+    for (const value of [undefined, '0', '', 'true']) {
+      let sites;
+      const lines = withGpu(value, host.probe, () => {
+        sites = launchArgs();
+      });
+      for (const [site, args] of Object.entries(sites)) {
+        assert.deepEqual(args, STEALTH_ARGS, `${site}, E2E_PROOF_MCP_GPU=${value}: byte-identical to STEALTH_ARGS`);
+        for (const flag of GPU_ARGS) assert.ok(!args.includes(flag), `${site}, E2E_PROOF_MCP_GPU=${value}: no ${flag}`);
+      }
+      assert.equal(lines, 0, `E2E_PROOF_MCP_GPU=${value}: nothing said on stderr`);
+    }
+  } finally {
+    fs.rmSync(host.root, { recursive: true, force: true });
+  }
+});
+
+test('GPU opt-in (b): =1 with no usable GPU keeps the default args and says why on stderr, once per process', () => {
+  let reads = [];
+  const lines = withGpu('1', NO_GPU_PROBE, () => {
+    // Every launch reads its args again, and the sandbox fallback reads them twice.
+    reads = [...Object.values(launchArgs()), ...Object.values(launchArgs()), stealthArgs()];
+  });
+  assert.equal(reads.length, 7);
+  for (const args of reads) {
+    assert.deepEqual(args, STEALTH_ARGS, 'no GPU flags without a confirmed GPU: they would give no WebGL at all');
+  }
+  assert.equal(lines, 1, 'one stderr line explains it, however many launches read the args');
+  assert.equal(
+    withGpu('1', NO_GPU_PROBE, () => launchArgs()),
+    0,
+    'and not again later in the same process',
+  );
+});
+
+test('GPU opt-in (c): =1 with a confirmed GPU appends GPU_ARGS at every launch', { skip: NO_SYMLINKS }, () => {
+  const host = fakeGpuHost('i915');
+  try {
+    let sites;
+    const lines = withGpu('1', host.probe, () => {
+      sites = launchArgs();
+    });
+    for (const [site, args] of Object.entries(sites)) {
+      assert.deepEqual(args, [...STEALTH_ARGS, ...GPU_ARGS], `${site}: STEALTH_ARGS then GPU_ARGS`);
+    }
+    assert.equal(lines, 0, 'a granted GPU says nothing');
+    assert.deepEqual(GPU_ARGS, ['--enable-gpu', '--use-angle=gl']);
+  } finally {
+    fs.rmSync(host.root, { recursive: true, force: true });
+  }
+});
+
+test('detectUsableGpu: yes only for a Linux render node with a 3D driver, outside the legacy userland', { skip: NO_SYMLINKS }, () => {
+  const gpu = fakeGpuHost('i915');
+  const virtual = fakeGpuHost('vkms');
+  try {
+    assert.equal(detectUsableGpu(gpu.probe), true, 'i915 render node');
+    assert.equal(detectUsableGpu(virtual.probe), false, 'vkms has no 3D engine');
+    assert.equal(detectUsableGpu({ ...gpu.probe, platform: 'darwin' }), false, 'not Linux');
+    assert.equal(detectUsableGpu({ ...gpu.probe, legacy: true }), false, 'legacy-glibc userland');
+    assert.equal(detectUsableGpu(NO_GPU_PROBE), false, 'no /dev/dri at all');
+    fs.rmSync(path.join(gpu.root, 'drm'), { recursive: true });
+    assert.equal(detectUsableGpu(gpu.probe), false, 'a node whose driver cannot be read counts as no');
+  } finally {
+    fs.rmSync(gpu.root, { recursive: true, force: true });
+    fs.rmSync(virtual.root, { recursive: true, force: true });
   }
 });
 
