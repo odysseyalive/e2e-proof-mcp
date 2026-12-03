@@ -31,6 +31,15 @@
 #   .\install.ps1 -DryRun    print what would change in your Claude Code, Codex and
 #                            Crush config files, and write nothing: no build, no
 #                            download, no registration. Needs a clone and Node.
+#   .\install.ps1 -AllowSessionTools
+#                            also add mcp__e2e-proof-mcp__session_solve_challenge,
+#                            mcp__e2e-proof-mcp__session_login and
+#                            mcp__e2e-proof-mcp__session_attach to permissions.allow
+#                            in ~\.claude\settings.json ($env:E2E_PROOF_MCP_ALLOW_SESSION_TOOLS='1'
+#                            for irm | iex). Opt-in, never done without it; a rule
+#                            already in deny or ask is left there and reported.
+#                            Without it the installer prints the three rules and
+#                            where they go. With -DryRun it previews the change.
 #
 # No flag switches off any part of the install; the routing and the steering
 # directive are always applied. Anything else on the line — including the retired -NoDeny and
@@ -44,6 +53,7 @@ param(
   [switch]$Yes,     # back-compat no-op: the installer no longer prompts
   [switch]$Force,   # one-line install only: allow replacing a newer version with an older one
   [switch]$DryRun,  # print every config change, write nothing (clone only)
+  [switch]$AllowSessionTools,  # opt-in: add the three session tools to permissions.allow
   [Parameter(ValueFromRemainingArguments = $true)]
   [string[]]$Rest
 )
@@ -60,6 +70,10 @@ $RepoSlug = 'odysseyalive/e2e-proof-mcp'
 # E2E_PROOF_MCP_FORCE wins when set; playwright-mcp's PLAYWRIGHT_MCP_FORCE is still honoured.
 $forceEnv = if ($null -ne $env:E2E_PROOF_MCP_FORCE) { $env:E2E_PROOF_MCP_FORCE } else { $env:PLAYWRIGHT_MCP_FORCE }
 $ForceDowngrade = $Force -or ($forceEnv -and @('0', 'no', 'false') -notcontains $forceEnv)
+$allowEnv = $env:E2E_PROOF_MCP_ALLOW_SESSION_TOOLS
+# Assigned, not returned from an if: an if would unroll a one-item array to a string.
+$allowArgs = @()
+if ($AllowSessionTools -or ($allowEnv -and @('0', 'no', 'false') -notcontains $allowEnv)) { $allowArgs = @('--allow-session-tools') }
 
 # One line per leftover, on stderr, then carry on — the install.sh twin of this
 # is the `*) echo "ignoring unknown flag: $arg" >&2 ;;` arm. [Console]::Error is
@@ -189,7 +203,8 @@ if ($DryRun) {
   if ($hasCodex) { Show-DryPreview "Codex" "merge-codex.mjs" @('node', $dryEntry) } else { Say "Codex: 'codex' is not on PATH, so the install would not touch its config." }
   if ($hasCrush) { Show-DryPreview "Crush" "merge-crush.mjs" @('node', $dryEntry) } else { Say "Crush: 'crush' is not on PATH, so the install would not touch its config." }
   $drySettings = Join-Path $env:USERPROFILE ".claude\settings.json"
-  Show-DryPreview "Routing in $drySettings" "merge-deny.mjs" @($drySettings)
+  Show-DryPreview "Routing in $drySettings" "merge-deny.mjs" (@($drySettings) + $allowArgs)
+  if (-not $allowArgs) { node (Join-Path $Here "scripts\merge-deny.mjs") "$drySettings" --allow-hint | ForEach-Object { Write-Host $_ } }
   Say "Dry run done. Run .\install.ps1 without -DryRun to apply."
   return
 }
@@ -390,7 +405,7 @@ if ($hasCrush) {
 # every other setting is left as it is. A re-run finds both and changes nothing.
 $settings = Join-Path $env:USERPROFILE ".claude\settings.json"
 Say "Routing page fetches and browser work to e2e-proof-mcp in $settings"
-$preview = node (Join-Path $Here "scripts\merge-deny.mjs") "$settings" --print
+$preview = node (Join-Path $Here "scripts\merge-deny.mjs") "$settings" --print @allowArgs
 if ($LASTEXITCODE -ne 0) { Die "could not read $settings" }
 if (-not $preview) {
   Say "Routing already in place — nothing to change."
@@ -398,11 +413,14 @@ if (-not $preview) {
   Write-Host "----- change to settings.json (your other settings untouched) -----"
   Write-Host $preview
   Write-Host "-------------------------------------------------------------------"
-  node (Join-Path $Here "scripts\merge-deny.mjs") "$settings" --write
+  node (Join-Path $Here "scripts\merge-deny.mjs") "$settings" --write @allowArgs
   Say "Done. Claude now fetches pages with web_fetch and drives browsers with"
   Say "e2e-proof-mcp's browser_* tools instead of built-in WebFetch and the"
   Say "Chrome extension. No e2e-proof-mcp tool is blocked; WebSearch stays on."
 }
+# Without -AllowSessionTools: say which allow rules let the session tools run
+# without a prompt, and where they go (empty once all three are allowed).
+if (-not $allowArgs) { node (Join-Path $Here "scripts\merge-deny.mjs") "$settings" --allow-hint | ForEach-Object { Write-Host $_ } }
 
 Say "Done. e2e-proof-mcp $(Read-Version (Join-Path $Here 'package.json')) is installed at $Here."
 Say "Restart Claude Code, then run /mcp in any project to see mcp__e2e-proof-mcp__* tools."

@@ -42,6 +42,16 @@
 #   --dry-run    print what would change in your Claude Code, Codex and Crush
 #                config files, and write nothing: no build, no download, no
 #                registration. Needs a clone and Node >=22.13 on PATH.
+#   --allow-session-tools
+#                also add mcp__e2e-proof-mcp__session_solve_challenge,
+#                mcp__e2e-proof-mcp__session_login and
+#                mcp__e2e-proof-mcp__session_attach to permissions.allow in
+#                ~/.claude/settings.json, so Claude Code does not ask (or, in
+#                auto mode, deny) before they run. Opt-in, never done without
+#                it (or E2E_PROOF_MCP_ALLOW_SESSION_TOOLS=1 for the one-liner).
+#                A rule already in deny or ask is left there and reported.
+#                Without it the installer prints the three rules and where
+#                they go. With --dry-run it previews the change.
 #
 # No flag switches off any part of the install; the routing and the steering
 # directive are always applied. Anything else on the line — including the retired --no-deny and
@@ -53,6 +63,8 @@ set -euo pipefail
 REPO_SLUG=odysseyalive/e2e-proof-mcp
 FORCE=no
 DRY_RUN=no
+ALLOW_SESSION_TOOLS=
+case "${E2E_PROOF_MCP_ALLOW_SESSION_TOOLS:-}" in ''|0|no|false) ;; *) ALLOW_SESSION_TOOLS=--allow-session-tools ;; esac
 # E2E_PROOF_MCP_FORCE wins when set; playwright-mcp's PLAYWRIGHT_MCP_FORCE is still honoured.
 case "${E2E_PROOF_MCP_FORCE-${PLAYWRIGHT_MCP_FORCE:-}}" in ''|0|no|false) ;; *) FORCE=yes ;; esac
 for arg in "$@"; do
@@ -60,6 +72,7 @@ for arg in "$@"; do
     --force) FORCE=yes ;;
     --yes) ;;  # back-compat no-op: the installer no longer prompts
     --dry-run) DRY_RUN=yes ;;
+    --allow-session-tools) ALLOW_SESSION_TOOLS=--allow-session-tools ;;
     *) echo "ignoring unknown flag: $arg" >&2 ;;
   esac
 done
@@ -287,7 +300,8 @@ if [ "$DRY_RUN" = yes ]; then
   else say "Codex: 'codex' is not on PATH, so the install would not touch its config."; fi
   if command -v crush >/dev/null 2>&1; then dry_preview "Crush" merge-crush.mjs "$NODE_CMD" "$HERE/dist/index.js"
   else say "Crush: 'crush' is not on PATH, so the install would not touch its config."; fi
-  dry_preview "Routing in $HOME/.claude/settings.json" merge-deny.mjs "$HOME/.claude/settings.json"
+  dry_preview "Routing in $HOME/.claude/settings.json" merge-deny.mjs "$HOME/.claude/settings.json" $ALLOW_SESSION_TOOLS
+  [ -n "$ALLOW_SESSION_TOOLS" ] || "$NODE_CMD" "$HERE/scripts/merge-deny.mjs" "$HOME/.claude/settings.json" --allow-hint || true
   say "Dry run done. Run ./install.sh without --dry-run to apply."
   exit 0
 fi
@@ -505,17 +519,22 @@ fi
 # every other setting is left as it is. A re-run finds both and changes nothing.
 SETTINGS="$HOME/.claude/settings.json"
 say "Routing page fetches and browser work to e2e-proof-mcp in $SETTINGS"
-PREVIEW="$(node "$HERE/scripts/merge-deny.mjs" "$SETTINGS" --print)" || die "could not read $SETTINGS"
+PREVIEW="$(node "$HERE/scripts/merge-deny.mjs" "$SETTINGS" --print $ALLOW_SESSION_TOOLS)" || die "could not read $SETTINGS"
 if [ -z "$PREVIEW" ]; then
   say "Routing already in place — nothing to change."
 else
   echo "----- change to settings.json (your other settings untouched) -----"
   echo "$PREVIEW"
   echo "-------------------------------------------------------------------"
-  node "$HERE/scripts/merge-deny.mjs" "$SETTINGS" --write
+  node "$HERE/scripts/merge-deny.mjs" "$SETTINGS" --write $ALLOW_SESSION_TOOLS
   say "Done. Claude now fetches pages with web_fetch and drives browsers with"
   say "e2e-proof-mcp's browser_* tools instead of built-in WebFetch and the"
   say "Chrome extension. No e2e-proof-mcp tool is blocked; WebSearch stays on."
+fi
+# Without --allow-session-tools: say which allow rules let the session tools run
+# without a prompt, and where they go (empty once all three are allowed).
+if [ -z "$ALLOW_SESSION_TOOLS" ]; then
+  node "$HERE/scripts/merge-deny.mjs" "$SETTINGS" --allow-hint || true
 fi
 
 say "Done. e2e-proof-mcp $(read_version "$HERE/package.json") is installed at $HERE."

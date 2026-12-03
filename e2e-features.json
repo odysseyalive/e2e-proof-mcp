@@ -529,6 +529,10 @@
             },
             {
               "runner": "node",
+              "file": "scripts/test-merge-deny.mjs"
+            },
+            {
+              "runner": "node",
               "file": "scripts/test-merge-codex.mjs"
             },
             {

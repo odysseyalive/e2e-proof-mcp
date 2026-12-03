@@ -199,3 +199,53 @@ test('install.sh --dry-run previews every config change, runs no tool and change
     assert.ok(r.stdout.includes(want), `dry run shows: ${want}\n${r.stdout}`);
   assert.deepEqual(fs.readdirSync(checkout).sort(), ['install.sh', 'package.json', 'scripts', 'skills', 'src'], 'nothing built in the checkout');
 });
+
+// ── the session-tool allow rules are opt-in (i3, 2026-12-03) ──────────────────
+
+test('install.sh: --allow-session-tools (or its env twin) previews the allow rules under --dry-run and writes nothing; without it the hint is shown', {
+  skip: process.platform === 'win32' && 'POSIX installer requires bash',
+}, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-installer-allow-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const checkout = path.join(root, 'checkout');
+  fs.mkdirSync(path.join(checkout, 'src'), { recursive: true });
+  fs.copyFileSync(path.join(REPO, 'install.sh'), path.join(checkout, 'install.sh'));
+  fs.symlinkSync(path.join(REPO, 'scripts'), path.join(checkout, 'scripts'));
+  fs.symlinkSync(path.join(REPO, 'skills'), path.join(checkout, 'skills'));
+  fs.writeFileSync(path.join(checkout, 'package.json'), JSON.stringify({ name: '@francis/e2e-proof-mcp', version: '0.0.0' }, null, 2) + '\n');
+  const shims = path.join(root, 'shims');
+  fs.mkdirSync(shims);
+  for (const tool of ['claude', 'codex', 'crush', 'npm', 'npx', 'curl', 'wget']) fs.writeFileSync(path.join(shims, tool), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const home = path.join(root, 'home');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['WebFetch', 'mcp__claude-in-chrome'] } }, null, 2) + '\n');
+  const before = treeHash(home);
+  const base = { PATH: [shims, path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter), HOME: home, NO_COLOR: '1' };
+  const sh = (args, env = {}) => spawnSync('bash', [path.join(checkout, 'install.sh'), ...args], { cwd: root, env: { ...base, ...env }, encoding: 'utf8', timeout: 30_000 });
+  for (const [args, env] of [[['--dry-run', '--allow-session-tools'], {}], [['--dry-run'], { E2E_PROOF_MCP_ALLOW_SESSION_TOOLS: '1' }]]) {
+    const r = sh(args, env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /permissions\.allow \(after\)/, `allow change previewed (${args} ${JSON.stringify(env)}):\n${r.stdout}`);
+    assert.match(r.stdout, /allowing: mcp__e2e-proof-mcp__session_solve_challenge, mcp__e2e-proof-mcp__session_login, mcp__e2e-proof-mcp__session_attach/);
+    assert.doesNotMatch(r.stdout, /add to\s+permissions\.allow/, 'no hint when the flag is given');
+  }
+  const plain = sh(['--dry-run']);
+  assert.equal(plain.status, 0, plain.stdout + plain.stderr);
+  assert.doesNotMatch(plain.stdout, /permissions\.allow \(after\)/, 'no allow change without the flag');
+  assert.match(plain.stdout, /"mcp__e2e-proof-mcp__session_attach"/, 'the hint names the rules');
+  assert.match(plain.stdout, /\.claude\/settings\.local\.json/);
+  assert.equal(treeHash(home), before, 'HOME is byte-for-byte unchanged');
+});
+
+test('both installers pass the opt-in to the real merge and show the hint without it', () => {
+  const sh = SH.toString('utf8');
+  const ps1 = PS1.toString('utf8');
+  assert.match(sh, /^\s+--allow-session-tools\) ALLOW_SESSION_TOOLS=--allow-session-tools ;;$/m);
+  assert.match(sh, /E2E_PROOF_MCP_ALLOW_SESSION_TOOLS/);
+  assert.match(sh, /merge-deny\.mjs" "\$SETTINGS" --write \$ALLOW_SESSION_TOOLS/);
+  assert.match(sh, /merge-deny\.mjs" "\$SETTINGS" --allow-hint/);
+  assert.match(ps1, /^\s+\[switch\]\$AllowSessionTools,/m);
+  assert.match(ps1, /E2E_PROOF_MCP_ALLOW_SESSION_TOOLS/);
+  assert.match(ps1, /merge-deny\.mjs"\) "\$settings" --write @allowArgs/);
+  assert.match(ps1, /merge-deny\.mjs"\) "\$settings" --allow-hint/);
+});
