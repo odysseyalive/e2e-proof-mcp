@@ -249,3 +249,19 @@ test('both installers pass the opt-in to the real merge and show the hint withou
   assert.match(ps1, /merge-deny\.mjs"\) "\$settings" --write @allowArgs/);
   assert.match(ps1, /merge-deny\.mjs"\) "\$settings" --allow-hint/);
 });
+
+test('E2E_PROOF_MCP_ALLOW_SESSION_TOOLS turns on only for 1, yes or true, in any case (F2)', {
+  skip: process.platform === 'win32' && 'POSIX installer requires bash',
+}, () => {
+  const sh = SH.toString('utf8');
+  const block = /^ALLOW_SESSION_TOOLS=\n(?:#.*\n)*case [\s\S]*?\nesac\n/m.exec(sh)?.[0];
+  assert.ok(block, 'the env parse block was found');
+  const on = (value) =>
+    spawnSync('bash', ['-c', `set -euo pipefail\n${block}\necho "[$ALLOW_SESSION_TOOLS]"`], {
+      env: { PATH: process.env.PATH, ...(value === undefined ? {} : { E2E_PROOF_MCP_ALLOW_SESSION_TOOLS: value }) },
+      encoding: 'utf8',
+    }).stdout.trim() === '[--allow-session-tools]';
+  for (const v of ['1', 'yes', 'true', 'YES', 'True', 'TRUE']) assert.equal(on(v), true, `${v} turns it on`);
+  for (const v of [undefined, '', '0', 'no', 'NO', 'false', 'False', 'off', 'n', '2', 'enable']) assert.equal(on(v), false, `${v} leaves it off`);
+  assert.match(PS1.toString('utf8'), /@\('1', 'yes', 'true'\) -contains \$allowEnv/, 'install.ps1 uses the same allowlist');
+});

@@ -41,6 +41,7 @@
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,7 +49,8 @@ import { fileURLToPath } from 'node:url';
 import type { SurfaceTrust } from './index.js';
 import type { TurnTrust } from './queue.js';
 import { env } from './env.js';
-import { cacheBase, statePath } from './state-path.js';
+import { sessionsDirs } from './secrets.js';
+import { cacheBase, configBase, statePath, stateRoots } from './state-path.js';
 
 /** Who and where, injectable so a test can stand in for another uid or tmp dir. */
 export interface RootEnv {
@@ -130,12 +132,70 @@ export function workspaceHash(cwd: string = process.cwd()): string {
  *
  * Override: E2E_PROOF_MCP_OUTPUT_DIR, else PLAYWRIGHT_MCP_OUTPUT_DIR (upstream's
  * own name, which it reads only on its CLI path, so a user who set it for
- * upstream keeps it), resolved against the cwd.
+ * upstream keeps it), resolved against the cwd. The override is also a file root,
+ * so one that would put a secret inside the roots is ignored (overrideRefusal),
+ * and it is a root on the stdio surface only, as FILE_ROOTS is (allowedRoots).
  */
 export function outputDir(cwd: string = process.cwd()): string {
-  const set = env('OUTPUT_DIR');
-  if (set) return path.resolve(cwd, set);
+  return outputDirOverride(cwd) ?? defaultOutputDir(cwd);
+}
+
+/** The default leaf: `<cache>/e2e-proof-mcp/output/<workspace hash>`. */
+export function defaultOutputDir(cwd: string = process.cwd()): string {
   return statePath(cacheBase(), 'output', workspaceHash(cwd));
+}
+
+/**
+ * The dirs an output-dir override may not be, nor be an ancestor of: what holds
+ * saved sessions, browser profiles and this server's state. Read per call, so
+ * every override env the user set is honoured.
+ */
+function heldDirs(): string[] {
+  let registry: string | undefined;
+  try {
+    registry = createRequire(import.meta.url)('playwright-core/lib/coreBundle').registry.registryDirectory;
+  } catch {
+    /* no playwright-core: no registry to protect */
+  }
+  const cache = cacheBase();
+  return [
+    ...sessionsDirs(),
+    ...stateRoots(cache),
+    ...stateRoots(configBase()),
+    ...['profile', 'login-profiles', 'read-profiles'].flatMap((d) => stateRoots(cache, d)),
+    ...[env('LOGIN_PROFILES'), env('READ_PROFILES'), process.env.PWMCP_PROFILES_DIR_FOR_TEST, registry].filter(
+      (d): d is string => !!d,
+    ),
+  ].map((d) => path.resolve(d));
+}
+
+/** Why an override cannot be used, or null. Judged on where it really lands, symlinks followed. */
+export function overrideRefusal(dir: string): string | null {
+  const real = realLanding(dir) ?? dir;
+  const home = realLanding(os.homedir()) ?? os.homedir();
+  if (real === path.parse(real).root) return 'it is the filesystem root';
+  if (real === home) return 'it is the home directory';
+  for (const held of heldDirs()) {
+    const h = realLanding(held) ?? held;
+    if (inside(real, h)) return `it is, or holds, ${held}`;
+  }
+  return null;
+}
+
+const warnedOverrides = new Set<string>();
+
+/** The override, resolved, or undefined when unset or refused (refusal said once on stderr). */
+function outputDirOverride(cwd: string): string | undefined {
+  const set = env('OUTPUT_DIR');
+  if (!set) return undefined;
+  const dir = path.resolve(cwd, set);
+  const why = overrideRefusal(dir);
+  if (!why) return dir;
+  if (!warnedOverrides.has(dir)) {
+    warnedOverrides.add(dir);
+    process.stderr.write(`[e2e-proof-mcp] ignoring E2E_PROOF_MCP_OUTPUT_DIR / PLAYWRIGHT_MCP_OUTPUT_DIR=${dir}: ${why}; using ${defaultOutputDir(cwd)}\n`);
+  }
+  return undefined;
 }
 
 /**
@@ -185,7 +245,9 @@ function inScratchpad(real: string, env: RootEnv): boolean {
 
 /** The roots a surface may use, realpath'd. Scratchpad and extra roots are stdio-only. */
 export function allowedRoots(trust: SurfaceTrust, env: RootEnv = currentRootEnv()): string[] {
-  const roots = [env.cwd, outputDir(env.cwd), ...(trust === 'stdio' ? env.extra : [])];
+  // The override is a root on stdio only, as FILE_ROOTS is; elsewhere the default leaf.
+  const out = trust === 'stdio' ? outputDir(env.cwd) : defaultOutputDir(env.cwd);
+  const roots = [env.cwd, out, ...(trust === 'stdio' ? env.extra : [])];
   return [...new Set(roots.map((r) => realLanding(r)).filter((r): r is string => !!r))];
 }
 

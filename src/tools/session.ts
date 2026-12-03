@@ -2098,7 +2098,8 @@ const loginDefinition: Tool = {
     'required: there is no unattended login, and credKeys/envFile (a stored password typed into the ' +
     'form) are retired and refused. Credentials never pass through the model: no argument takes a password ' +
     'or a 2FA code, and tokens are never echoed back. The saved session is the user\'s own cookies and ' +
-    'storage, written owner-only (mode 600) to the sessions folder on their disk. ' +
+    'storage, written owner-only (mode 600 on POSIX, an owner-only ACL on Windows) to the sessions ' +
+    'folder on their disk. ' +
     'For a site fronted by Cloudflare/Turnstile or a similar human check, including one embedded in ' +
     'the login form (e.g. dash.cloudflare.com, chatgpt.com), use attach:true FROM THE START: the ' +
     'headed automation window is rejected by these checks. attach:true opens a real Chrome window ' +
@@ -2394,9 +2395,9 @@ const attachDefinition: Tool = {
   description:
     'Point the browser_* tools at a login captured earlier (by name), so interactive browsing runs ' +
     'authenticated — the way to reuse a session in a LATER run without logging in again. ' +
-    'It opens no window and asks no one to log in: it loads the storageState file a session_login or ' +
-    'session_solve_challenge capture already saved on this machine into a new headless browser, and ' +
-    'refuses a name with no saved file. ' +
+    'It opens no window and asks no one to log in: it loads a storageState file already saved on this ' +
+    'machine (by session_login, session_solve_challenge, or web_fetch\'s own wall-* bot-wall ' +
+    'clearances) into a new headless browser, and refuses a name with no saved file. ' +
     'session_login already does this for the session it captures; use this to switch between saved ' +
     'sessions, or to re-bind after a server restart. Pass name:null to drop back to the anonymous profile. ' +
     'Rebinding swaps the browser underneath any open page, so re-navigate afterwards. The binding ' +
@@ -2508,8 +2509,8 @@ const solveChallengeDefinition: Tool = {
     'A real Chrome window opens on the user\'s screen on the walled page; the person solves the ' +
     'challenge there themselves and stays put; no credential passes through the model; ' +
     'the cleared session is harvested passively (never CDP-driven during the solve, which is what ' +
-    'makes a managed challenge loop forever) and written to a mode-600 storageState file in the ' +
-    'user\'s own sessions folder. Reuse it ' +
+    'makes a managed challenge loop forever) and written to an owner-only storageState file (mode 600 ' +
+    'on POSIX, an owner-only ACL on Windows) in the user\'s own sessions folder. Reuse it ' +
     'with web_fetch({url, session}) to read a page that is otherwise unreachable. NOTE the artifact ' +
     'is SHORT-LIVED — a clearance cookie lasts minutes, not days; the result reports expiresAt, and ' +
     'session_status cannot detect this kind of expiry. If a fresh profile keeps getting hard-' +

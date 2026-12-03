@@ -64,7 +64,11 @@ REPO_SLUG=odysseyalive/e2e-proof-mcp
 FORCE=no
 DRY_RUN=no
 ALLOW_SESSION_TOOLS=
-case "${E2E_PROOF_MCP_ALLOW_SESSION_TOOLS:-}" in ''|0|no|false) ;; *) ALLOW_SESSION_TOOLS=--allow-session-tools ;; esac
+# On only for 1, yes or true (any case): an allow rule is never added on a value
+# that merely is not "no".
+case "$(printf '%s' "${E2E_PROOF_MCP_ALLOW_SESSION_TOOLS:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|yes|true) ALLOW_SESSION_TOOLS=--allow-session-tools ;;
+esac
 # E2E_PROOF_MCP_FORCE wins when set; playwright-mcp's PLAYWRIGHT_MCP_FORCE is still honoured.
 case "${E2E_PROOF_MCP_FORCE-${PLAYWRIGHT_MCP_FORCE:-}}" in ''|0|no|false) ;; *) FORCE=yes ;; esac
 for arg in "$@"; do

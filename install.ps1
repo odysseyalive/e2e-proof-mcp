@@ -73,7 +73,8 @@ $ForceDowngrade = $Force -or ($forceEnv -and @('0', 'no', 'false') -notcontains 
 $allowEnv = $env:E2E_PROOF_MCP_ALLOW_SESSION_TOOLS
 # Assigned, not returned from an if: an if would unroll a one-item array to a string.
 $allowArgs = @()
-if ($AllowSessionTools -or ($allowEnv -and @('0', 'no', 'false') -notcontains $allowEnv)) { $allowArgs = @('--allow-session-tools') }
+# On only for 1, yes or true (-contains ignores case), as install.sh.
+if ($AllowSessionTools -or (@('1', 'yes', 'true') -contains $allowEnv)) { $allowArgs = @('--allow-session-tools') }
 
 # One line per leftover, on stderr, then carry on — the install.sh twin of this
 # is the `*) echo "ignoring unknown flag: $arg" >&2 ;;` arm. [Console]::Error is

@@ -36,7 +36,7 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
-import { allowedRoots, argsRefusal, outputDir, pageFileAllowed, pathRefusal, realLanding, urlRefusal, workspaceHash, PATH_ARGS } from '../dist/file-roots.js';
+import { allowedRoots, argsRefusal, defaultOutputDir, outputDir, overrideRefusal, pageFileAllowed, pathRefusal, realLanding, urlRefusal, workspaceHash, PATH_ARGS } from '../dist/file-roots.js';
 import { BrowserQueue, browserQueue } from '../dist/queue.js';
 import { isLoopbackUrl, refusedConnection, withLoopbackWait } from '../dist/loopback-wait.js';
 import { createOutwardServer } from '../dist/index.js';
@@ -585,6 +585,77 @@ test('output dir: E2E_PROOF_MCP_OUTPUT_DIR wins, PLAYWRIGHT_MCP_OUTPUT_DIR (upst
   } finally {
     delete process.env.E2E_PROOF_MCP_OUTPUT_DIR;
     delete process.env.PLAYWRIGHT_MCP_OUTPUT_DIR;
+  }
+});
+
+test('output dir: an override is a root on stdio only; any other surface keeps the default leaf (F1a)', () => {
+  const w = world();
+  const prev = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = path.join(w.top, 'cache');
+  const override = path.join(w.top, 'out-override');
+  process.env.E2E_PROOF_MCP_OUTPUT_DIR = override;
+  try {
+    assert.ok(allowedRoots('stdio', w.env).includes(override), 'stdio: the override is the root');
+    const other = allowedRoots('cloud', w.env);
+    assert.ok(!other.includes(override), `cloud: the override is no root: ${other}`);
+    assert.ok(other.includes(defaultOutputDir(w.project)), 'cloud: the default leaf is');
+    assert.ok(pathRefusal(path.join(override, 'x.png'), 'cloud', w.env), 'a file in the override is refused off stdio');
+  } finally {
+    delete process.env.E2E_PROOF_MCP_OUTPUT_DIR;
+    if (prev === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prev;
+  }
+});
+
+test('output dir: an override that is /, home, or holds the sessions, a profile dir, the registry or a state root is ignored for upstream AND the roots (F1b)', () => {
+  const w = world();
+  // Non-default bases, so the check follows where the dirs really are.
+  const keys = ['XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'E2E_PROOF_MCP_SESSIONS', 'PLAYWRIGHT_MCP_SESSIONS', 'PWMCP_PROFILES_DIR_FOR_TEST', 'E2E_PROOF_MCP_LOGIN_PROFILES', 'PLAYWRIGHT_MCP_LOGIN_PROFILES'];
+  const kept = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k];
+  process.env.XDG_CACHE_HOME = path.join(w.top, 'c2');
+  process.env.XDG_CONFIG_HOME = path.join(w.top, 'cfg2');
+  process.env.E2E_PROOF_MCP_SESSIONS = path.join(w.top, 'vault', 'sessions');
+  process.env.PWMCP_PROFILES_DIR_FOR_TEST = path.join(w.top, 'reg', 'ms-playwright');
+  process.env.E2E_PROOF_MCP_LOGIN_PROFILES = path.join(w.top, 'lp', 'login');
+  const stderr = process.stderr.write;
+  const said = [];
+  process.stderr.write = (chunk, ...rest) => (said.push(String(chunk)), true);
+  try {
+    const def = defaultOutputDir(w.project);
+    for (const bad of [
+      '/',
+      os.homedir(),
+      path.join(w.top, 'vault'), // ancestor of the sessions dir
+      path.join(w.top, 'vault', 'sessions'), // the sessions dir itself
+      path.join(w.top, 'c2'), // ancestor of the cache state root
+      path.join(w.top, 'c2', 'e2e-proof-mcp'), // the state root
+      path.join(w.top, 'c2', 'playwright-mcp'), // the old state root
+      path.join(w.top, 'c2', 'e2e-proof-mcp', 'login-profiles'),
+      path.join(w.top, 'cfg2'), // holds the config state root
+      path.join(w.top, 'reg'), // holds the profile registry
+      path.join(w.top, 'lp'), // holds the login-profiles override
+    ]) {
+      process.env.E2E_PROOF_MCP_OUTPUT_DIR = bad;
+      assert.ok(overrideRefusal(bad), `${bad} is refused`);
+      assert.equal(outputDir(w.project), def, `${bad}: upstream gets the default leaf`);
+      const roots = allowedRoots('stdio', w.env);
+      assert.ok(!roots.includes(realLanding(bad) ?? bad), `${bad}: not a root (${roots})`);
+      assert.ok(roots.includes(def), `${bad}: the default leaf is the root`);
+    }
+    assert.ok(said.some((l) => /ignoring E2E_PROOF_MCP_OUTPUT_DIR/.test(l) && l.includes(path.join(w.top, 'vault'))), `said on stderr: ${said}`);
+    // Beside them, not over them: accepted.
+    const fine = path.join(w.top, 'vault-out');
+    process.env.E2E_PROOF_MCP_OUTPUT_DIR = fine;
+    assert.equal(overrideRefusal(fine), null, 'a string-prefix sibling of the sessions parent is not an ancestor');
+    assert.equal(outputDir(w.project), fine);
+  } finally {
+    process.stderr.write = stderr;
+    delete process.env.E2E_PROOF_MCP_OUTPUT_DIR;
+    for (const k of keys) {
+      if (kept[k] === undefined) delete process.env[k];
+      else process.env[k] = kept[k];
+    }
   }
 });
 
