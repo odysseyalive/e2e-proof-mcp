@@ -50,7 +50,6 @@ import { createConnection } from '@playwright/mcp';
 import { chromium, type BrowserContext, type LaunchOptions, type Route } from 'playwright';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -68,7 +67,7 @@ import {
   stealthContextOptions,
 } from './stealth.js';
 import { browserQueue, type RunOptions } from './queue.js';
-import { pageFileAllowed } from './file-roots.js';
+import { outputDir, pageFileAllowed, workspaceHash } from './file-roots.js';
 
 const log = (...args: unknown[]) => console.error('[e2e-proof-mcp]', ...args);
 
@@ -198,16 +197,6 @@ export function upstreamLaunch(storageState?: string) {
 }
 
 /**
- * The 7-hex workspace hash @playwright/mcp names its profile with. Upstream hashes
- * the MCP client's first root, falling back to process.cwd() when there is none;
- * our in-memory proxy client declares no roots, so it is always the cwd — the
- * project Claude Code started this server in.
- */
-function workspaceHash(): string {
-  return createHash('sha256').update(process.cwd()).digest('hex').slice(0, 7);
-}
-
-/**
  * The exact dir @playwright/mcp launched browser_* on for this workspace before we
  * took the launch over. Mirrors `createUserDataDir` in playwright-core's
  * tools/mcp/browserFactory.ts (bundled in lib/coreBundle.js):
@@ -257,6 +246,9 @@ export function upstreamConfig() {
     // handler runs before a call reaches here (src/index.ts), so this is safe only
     // because nothing reaches this connection except through that handler (i19).
     allowUnrestrictedFileAccess: true,
+    // What browser_* saves unnamed (snapshots, console logs, screenshots) goes under
+    // the cache, not into the project as <cwd>/.playwright-mcp (src/file-roots.ts outputDir).
+    outputDir: outputDir(),
   };
 }
 

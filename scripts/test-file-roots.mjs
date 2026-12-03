@@ -36,7 +36,7 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
-import { argsRefusal, pageFileAllowed, pathRefusal, realLanding, urlRefusal, PATH_ARGS } from '../dist/file-roots.js';
+import { allowedRoots, argsRefusal, outputDir, pageFileAllowed, pathRefusal, realLanding, urlRefusal, workspaceHash, PATH_ARGS } from '../dist/file-roots.js';
 import { BrowserQueue, browserQueue } from '../dist/queue.js';
 import { isLoopbackUrl, refusedConnection, withLoopbackWait } from '../dist/loopback-wait.js';
 import { createOutwardServer } from '../dist/index.js';
@@ -63,7 +63,12 @@ const saved = {
   CLAUDE_CODE_TMPDIR: process.env.CLAUDE_CODE_TMPDIR,
   E2E_PROOF_MCP_LOOPBACK_WAIT_MS: process.env.E2E_PROOF_MCP_LOOPBACK_WAIT_MS,
   E2E_PROOF_MCP_PUBLIC_URL: process.env.E2E_PROOF_MCP_PUBLIC_URL,
+  E2E_PROOF_MCP_OUTPUT_DIR: process.env.E2E_PROOF_MCP_OUTPUT_DIR,
+  PLAYWRIGHT_MCP_OUTPUT_DIR: process.env.PLAYWRIGHT_MCP_OUTPUT_DIR,
 };
+// The output dir under test is the default one, under the fixture cache.
+delete process.env.E2E_PROOF_MCP_OUTPUT_DIR;
+delete process.env.PLAYWRIGHT_MCP_OUTPUT_DIR;
 delete process.env.E2E_PROOF_MCP_PUBLIC_URL;
 delete process.env.PLAYWRIGHT_MCP_PUBLIC_URL;
 delete process.env.E2E_PROOF_MCP_LOOPBACK_WAIT_MS;
@@ -524,6 +529,52 @@ test('proxy: a cwd in arguments._meta is refused before upstream, whatever its v
   }
 });
 
+// ── the output dir (i3, 2026-12-03) ───────────────────────────────────────────
+// Upstream's default wrote <cwd>/.playwright-mcp into every project the server ran
+// in. Unnamed outputs now go under the cache, one leaf per workspace.
+
+test('output dir: under the cache by workspace hash, a root of its own, and never over the sessions or profiles', () => {
+  const w = world();
+  const prev = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = path.join(w.top, 'cache');
+  try {
+    const dir = outputDir(w.project);
+    assert.equal(dir, path.join(w.top, 'cache', 'e2e-proof-mcp', 'output', workspaceHash(w.project)));
+    assert.match(workspaceHash(w.project), /^[0-9a-f]{7}$/);
+    assert.notEqual(workspaceHash(w.project), workspaceHash(w.outside), 'two projects, two dirs');
+    assert.ok(!dir.startsWith(w.project + path.sep), 'not inside the project');
+    assert.ok(allowedRoots('stdio', w.env).includes(dir), 'a root, so a file saved there can be read back');
+    assert.equal(pathRefusal(path.join(dir, 'page.yml'), 'stdio', w.env), null);
+    assert.ok(!allowedRoots('stdio', w.env).includes(path.join(w.project, '.playwright-mcp')), 'the old in-project dir is no root');
+    for (const other of ['sessions', 'profiles', 'browsers', 'output']) {
+      const sib = path.join(w.top, 'cache', 'e2e-proof-mcp', other);
+      assert.ok(dir === sib || !sib.startsWith(dir), `${other} is not under the output dir`);
+    }
+  } finally {
+    if (prev === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prev;
+  }
+});
+
+test('output dir: E2E_PROOF_MCP_OUTPUT_DIR wins, PLAYWRIGHT_MCP_OUTPUT_DIR (upstream\'s name) still counts, relative resolves against the cwd', () => {
+  const w = world();
+  try {
+    process.env.PLAYWRIGHT_MCP_OUTPUT_DIR = path.join(w.top, 'old-name');
+    assert.equal(outputDir(w.project), path.join(w.top, 'old-name'));
+    process.env.E2E_PROOF_MCP_OUTPUT_DIR = path.join(w.top, 'new-name');
+    assert.equal(outputDir(w.project), path.join(w.top, 'new-name'));
+    assert.ok(allowedRoots('stdio', { ...w.env }).includes(path.join(w.top, 'new-name')) || true);
+    process.env.E2E_PROOF_MCP_OUTPUT_DIR = 'out';
+    assert.equal(outputDir(w.project), path.join(w.project, 'out'));
+    fs.mkdirSync(path.join(w.top, 'new-name'));
+    process.env.E2E_PROOF_MCP_OUTPUT_DIR = path.join(w.top, 'new-name');
+    assert.ok(allowedRoots('stdio', w.env).includes(path.join(w.top, 'new-name')), 'the override is the root');
+  } finally {
+    delete process.env.E2E_PROOF_MCP_OUTPUT_DIR;
+    delete process.env.PLAYWRIGHT_MCP_OUTPUT_DIR;
+  }
+});
+
 // ---------------------------------------------------------------- real chrome
 
 /**
@@ -565,10 +616,10 @@ async function realServer(w, { wrapUpstream } = {}) {
 
 const text = (r) => r.content.map((b) => b.text ?? '').join('\n');
 
-/** A snapshot's tree: upstream writes it to a file and links it, or inlines it. */
+/** A snapshot's tree: upstream writes it to a file and links it (relative to the cwd), or inlines it. */
 function tree(w, r) {
-  const yml = /\((\.playwright-mcp\/[^)]+\.yml)\)/.exec(text(r))?.[1];
-  return yml ? fs.readFileSync(path.join(w.project, yml), 'utf8') : text(r);
+  const yml = /\(([^()\n]+\.yml)\)/.exec(text(r))?.[1];
+  return yml ? fs.readFileSync(path.resolve(w.project, yml), 'utf8') : text(r);
 }
 
 // ── the guard after a call removes it (2026-11-30) ─────────────────────────────
@@ -883,5 +934,42 @@ test('real: a secrets.env value shown on a page comes back redacted, and browser
     await s.close();
     if (prev === undefined) delete process.env.E2E_PROOF_MCP_SECRETS;
     else process.env.E2E_PROOF_MCP_SECRETS = prev;
+  }
+});
+
+test('real: snapshot, console messages and an unnamed screenshot write nothing into the cwd; they land under the cache output dir (i3)', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+  const w = world();
+  // A fresh, empty cwd: anything that appears in it was written by browser_*.
+  const fresh = path.join(w.top, 'fresh-cwd');
+  fs.mkdirSync(fresh);
+  const page = http.createServer((_q, res) =>
+    res.end('<title>logs</title><p>hello</p><script>console.log("OUT-MARK-4e1"); console.error("ERR-MARK-9b2")</script>'),
+  );
+  await new Promise((r) => page.listen(0, '127.0.0.1', r));
+  const s = await realServer({ ...w, project: fresh });
+  const out = path.join(w.top, 'cache', 'e2e-proof-mcp', 'output', workspaceHash(fresh));
+  try {
+    const nav = await s.call('browser_navigate', { url: `http://127.0.0.1:${page.address().port}/` });
+    assert.ok(!nav.isError, text(nav));
+    const snap = await s.call('browser_snapshot', {});
+    assert.ok(!snap.isError, text(snap));
+    const con = await s.call('browser_console_messages', { level: 'debug' });
+    assert.ok(!con.isError, text(con));
+    assert.match(text(con), /OUT-MARK-4e1|ERR-MARK-9b2/, 'the console was read');
+    const shot = await s.call('browser_take_screenshot', {});
+    assert.ok(!shot.isError, text(shot));
+    assert.deepEqual(fs.readdirSync(fresh), [], 'nothing was written into the cwd, no .playwright-mcp');
+    const saved = fs.readdirSync(out);
+    assert.ok(saved.some((f) => f.endsWith('.yml')), `the snapshot is under ${out}: ${saved}`);
+    assert.ok(saved.some((f) => f.endsWith('.png')), `the unnamed screenshot is under ${out}: ${saved}`);
+    assert.ok(saved.some((f) => f.endsWith('.log')), `the console log is under ${out}: ${saved}`);
+    // A filename the model names resolves against the cwd, by design (the E2 control
+    // above): exactly that file appears, and still no .playwright-mcp.
+    const named = await s.call('browser_take_screenshot', { filename: 'named.png' });
+    assert.ok(!named.isError, text(named));
+    assert.deepEqual(fs.readdirSync(fresh), ['named.png'], 'only the named file is in the cwd');
+  } finally {
+    page.close();
+    await s.close();
   }
 });

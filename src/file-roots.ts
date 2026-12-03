@@ -7,7 +7,7 @@
  * @playwright/mcp has ONE switch for both questions, `allowUnrestrictedFileAccess`,
  * read at exactly two places in the pinned 0.0.75 bundle
  * (playwright-core/lib/coreBundle.js): `checkFile` (:58248), which refuses any
- * `filename`/`paths` argument outside `<cwd>/.playwright-mcp` and the cwd, and
+ * `filename`/`paths` argument outside its output dir and the cwd, and
  * `checkUrlAllowed` (:58485), which refuses every `file:` URL handed to
  * browser_navigate or browser_tabs. Off, it cost two things:
  *   - a local HTML file could not be previewed without starting
@@ -39,6 +39,7 @@
  * own check, not a sandbox against a hostile local user.
  */
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,6 +48,7 @@ import { fileURLToPath } from 'node:url';
 import type { SurfaceTrust } from './index.js';
 import type { TurnTrust } from './queue.js';
 import { env } from './env.js';
+import { cacheBase, statePath } from './state-path.js';
 
 /** Who and where, injectable so a test can stand in for another uid or tmp dir. */
 export interface RootEnv {
@@ -101,17 +103,39 @@ export function realLanding(p: string): string | null {
 
 const inside = (root: string, p: string) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
-/** @playwright/mcp's own output dir for this cwd (`outputDir` in coreBundle.js :58233), when no outputDir is configured. */
-function upstreamOutputDir(cwd: string): string {
-  let writable = true;
-  try {
-    fs.accessSync(cwd, fs.constants.W_OK);
-  } catch {
-    writable = false;
-  }
-  return writable && cwd !== path.parse(cwd).root
-    ? path.join(cwd, '.playwright-mcp')
-    : path.join(os.tmpdir(), '.playwright-mcp');
+/**
+ * The 7-hex workspace hash @playwright/mcp names its profile with: sha256 of the
+ * cwd (our proxy client declares no MCP roots, so upstream's workspace is always
+ * the cwd Claude Code started this server in).
+ */
+export function workspaceHash(cwd: string = process.cwd()): string {
+  return createHash('sha256').update(cwd).digest('hex').slice(0, 7);
+}
+
+/**
+ * Where browser_* saves what it writes without being given a filename: snapshots,
+ * console and network logs, unnamed screenshots. Handed to upstream as its
+ * `outputDir` (src/upstream.ts upstreamConfig), and a root here, so both read
+ * this one function.
+ *
+ * Upstream's default is `<cwd>/.playwright-mcp`, which put a folder into every
+ * project the server ran in, a read-only reference folder included (i3, reported
+ * 2026-12-03). Now it is `<cache>/e2e-proof-mcp/output/<workspace hash>`: one
+ * leaf per workspace, so it does not grow one dir per server run, and beside the
+ * profiles rather than over them (never the sessions dir, a profile or the
+ * browser registry, nor an ancestor of one). Upstream creates it on first write.
+ *
+ * A filename the model names is NOT put here: upstream resolves it against the
+ * cwd (`workspaceFile` in coreBundle.js), as pathRefusal does.
+ *
+ * Override: E2E_PROOF_MCP_OUTPUT_DIR, else PLAYWRIGHT_MCP_OUTPUT_DIR (upstream's
+ * own name, which it reads only on its CLI path, so a user who set it for
+ * upstream keeps it), resolved against the cwd.
+ */
+export function outputDir(cwd: string = process.cwd()): string {
+  const set = env('OUTPUT_DIR');
+  if (set) return path.resolve(cwd, set);
+  return statePath(cacheBase(), 'output', workspaceHash(cwd));
 }
 
 /**
@@ -161,7 +185,7 @@ function inScratchpad(real: string, env: RootEnv): boolean {
 
 /** The roots a surface may use, realpath'd. Scratchpad and extra roots are stdio-only. */
 export function allowedRoots(trust: SurfaceTrust, env: RootEnv = currentRootEnv()): string[] {
-  const roots = [env.cwd, upstreamOutputDir(env.cwd), ...(trust === 'stdio' ? env.extra : [])];
+  const roots = [env.cwd, outputDir(env.cwd), ...(trust === 'stdio' ? env.extra : [])];
   return [...new Set(roots.map((r) => realLanding(r)).filter((r): r is string => !!r))];
 }
 
