@@ -94,14 +94,15 @@ function fakeGpuHost(driver) {
 const NO_GPU_PROBE = { platform: 'linux', legacy: false, driDir: '/nonexistent/dri', drmClassDir: '/nonexistent/drm' };
 
 /**
- * Run `fn` with the GPU variable set to `value` (undefined: unset, under both
- * names, since env() falls back to the old one) and the host probe set to
- * `probe`; restore both after. Returns how many no-GPU notices were said.
+ * Run `fn` with the GPU variable `name` (by default the new one) set to `value`
+ * and the other unset (undefined: both unset, since env() falls back to the old
+ * one), and the host probe set to `probe`; restore all after. Returns how many
+ * no-GPU notices were said.
  */
-function withGpu(value, probe, fn) {
+function withGpu(value, probe, fn, name = 'E2E_PROOF_MCP_GPU') {
   const saved = Object.fromEntries(GPU_VARS.map((k) => [k, process.env[k]]));
   for (const k of GPU_VARS) delete process.env[k];
-  if (value !== undefined) process.env.E2E_PROOF_MCP_GPU = value;
+  if (value !== undefined) process.env[name] = value;
   setGpuProbe(probe);
   const said = [];
   const error = console.error;
@@ -175,6 +176,33 @@ test('GPU opt-in (c): =1 with a confirmed GPU appends GPU_ARGS at every launch',
     }
     assert.equal(lines, 0, 'a granted GPU says nothing');
     assert.deepEqual(GPU_ARGS, ['--enable-gpu', '--use-angle=gl']);
+  } finally {
+    fs.rmSync(host.root, { recursive: true, force: true });
+  }
+});
+
+// The old name still opts in (src/env.ts: an unset new name falls back to it),
+// and a SET new name wins even when empty. Raised as O2 by engineering-security
+// in the i1-webgl-gpu review (2026-12-02): nothing pinned either.
+test('GPU opt-in (d): the legacy PLAYWRIGHT_MCP_GPU=1 opts in as =1 does, unless E2E_PROOF_MCP_GPU is set', { skip: NO_SYMLINKS }, () => {
+  const host = fakeGpuHost('i915');
+  try {
+    let sites;
+    const lines = withGpu('1', host.probe, () => {
+      assert.equal(process.env.E2E_PROOF_MCP_GPU, undefined, 'the new name is unset');
+      sites = launchArgs();
+    }, 'PLAYWRIGHT_MCP_GPU');
+    for (const [site, args] of Object.entries(sites)) {
+      assert.deepEqual(args, [...STEALTH_ARGS, ...GPU_ARGS], `${site}, PLAYWRIGHT_MCP_GPU=1: STEALTH_ARGS then GPU_ARGS`);
+    }
+    assert.equal(lines, 0, 'a granted GPU says nothing');
+    withGpu('1', host.probe, () => {
+      process.env.E2E_PROOF_MCP_GPU = '';
+      sites = launchArgs();
+    }, 'PLAYWRIGHT_MCP_GPU');
+    for (const [site, args] of Object.entries(sites)) {
+      assert.deepEqual(args, STEALTH_ARGS, `${site}, E2E_PROOF_MCP_GPU= with PLAYWRIGHT_MCP_GPU=1: the set new name wins`);
+    }
   } finally {
     fs.rmSync(host.root, { recursive: true, force: true });
   }
