@@ -36,6 +36,7 @@ const {
   notifyWallWindow,
   sessionWallAdvice,
   solvedStillWalledAdvice,
+  refusedRememberedAdvice,
   awaitingHumanAdvice,
   pendingWalls,
   WALL_WAIT_MS,
@@ -43,6 +44,8 @@ const {
   WALL_NOTIFY_EVERY_MS,
 } = await import('../dist/tools/web-fetch.js');
 const { closeBrowser } = await import('../dist/browser.js');
+const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, rememberRefusal, forgetRefusal, REFUSAL_TTL_MS } =
+  await import('../dist/wall-refusals.js');
 
 const WALL = '<html><body>Please enable JavaScript to view the page content.Your support ID is: 1.</body></html>';
 const PAGE =
@@ -91,6 +94,55 @@ test('a wall that survives a fresh solve says the headless browser is refused, n
   assert.match(a, /no clearance will fix/);
   assert.match(a, /session_login/);
   assert.match(a, /web_fetch\(\{url, session: name\}\)/);
+});
+
+// Reddit, 2026-12-03: every run that met /r/mcp/search.json opened a window, the
+// human solved it, and the headless retry was refused again with the clearance.
+test('refusal key: hostname and path shape, never the query or fragment', () => {
+  assert.deepEqual(refusalKey('https://www.reddit.com/r/mcp/search.json?q=hiring&sort=new'), { host: 'www.reddit.com', shape: '*.json' });
+  assert.deepEqual(refusalKey('https://WWW.Reddit.com/r/forhire/new.json#top'), { host: 'www.reddit.com', shape: '*.json' });
+  assert.deepEqual(refusalKey('https://www.reddit.com/r/forhire/new/'), { host: 'www.reddit.com', shape: '/r/' });
+  assert.deepEqual(refusalKey('https://www.ebay.com/itm/327465486746'), { host: 'www.ebay.com', shape: '/itm/' });
+  assert.deepEqual(refusalKey('https://x.test/?q=1'), { host: 'x.test', shape: '/' });
+  assert.equal(refusalKey('file:///etc/passwd'), undefined);
+  assert.equal(refusalKey('not a url'), undefined);
+  assert.equal(isDataPath('https://x.test/feed.rss'), true);
+  assert.equal(isDataPath('https://x.test/r/a/new/'), false);
+});
+
+test('refusal record: on disk and owner-only, by host and shape, expires, cleared, corrupt is none', () => {
+  assert.equal(REFUSAL_TTL_MS, 7 * 24 * 3_600_000);
+  const url = 'https://rec.test/r/a/new.json?q=secret-token';
+  const t0 = Date.now();
+  fs.rmSync(refusalsPath(), { force: true });
+  assert.equal(isKnownRefusal(url, t0), false);
+  rememberRefusal(url, t0);
+  assert.equal(isKnownRefusal('https://rec.test/r/b/search.json', t0 + 1000), true, 'same host and shape');
+  assert.equal(isKnownRefusal('https://rec.test/r/a/new/', t0 + 1000), false, 'the HTML page on the same host');
+  assert.equal(isKnownRefusal('https://other.test/r/a/new.json', t0 + 1000), false, 'another host');
+  assert.equal(isKnownRefusal(url, t0 + REFUSAL_TTL_MS), false, 'expired');
+  assert.ok(!refusalsPath().endsWith('.json'), 'no session name resolves to it');
+  assert.ok(refusalsPath().startsWith(sessions), 'under the sessions override');
+  assert.doesNotMatch(fs.readFileSync(refusalsPath(), 'utf8'), /secret-token|q=/);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(refusalsPath()).mode & 0o777, 0o600);
+  forgetRefusal('https://rec.test/other/y.json', t0 + 2000);
+  assert.equal(isKnownRefusal(url, t0 + 3000), false, 'cleared');
+  fs.writeFileSync(refusalsPath(), '{not json');
+  assert.equal(isKnownRefusal(url, t0), false, 'a corrupt file is no record');
+  assert.doesNotThrow(() => rememberRefusal(url, t0));
+  assert.equal(isKnownRefusal(url, t0 + 1), true, 'and is replaced by the next record');
+  fs.rmSync(refusalsPath(), { force: true });
+});
+
+test('a remembered refusal says no window opened and why, names the HTML page for a data path, and quotes no URL', () => {
+  const a = refusedRememberedAdvice(true);
+  assert.match(a, /No window was opened/);
+  assert.match(a, /no clearance will fix/);
+  assert.match(a, /HTML page of the same listing or search/);
+  assert.match(a, /session_login/);
+  assert.doesNotMatch(refusedRememberedAdvice(false), /HTML page/);
+  assert.doesNotMatch(a, /https?:|reddit/i);
+  assert.match(solvedStillWalledAdvice(true), /remembered for this host and kind of path for 7 days/);
 });
 
 /** A solve the test finishes by hand. */
@@ -308,6 +360,7 @@ test('thrownStatus: our own failure is never a wall; a refusal stays blocked', (
 });
 
 test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  let jsonRefused = true;
   const server = http.createServer((req, res) => {
     if (req.url === '/private') {
       res.writeHead(302, { location: '/uas/login?session_redirect=%2Fprivate' }).end();
@@ -316,6 +369,11 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     res.setHeader('content-type', 'text/html');
     if (req.url?.startsWith('/uas/login')) {
       res.end('<html><head><title>Sign in</title></head><body><form><input type="password"></form><div class="g-recaptcha"></div></body></html>');
+      return;
+    }
+    // A data path that refuses the headless browser with or without a clearance, until told not to.
+    if (req.url?.startsWith('/r/') && /\.json(\?|$)/.test(req.url)) {
+      res.end(jsonRefused ? WALL : PAGE);
       return;
     }
     // A page that refuses the headless browser whatever clearance it carries.
@@ -489,6 +547,56 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.ok(fs.existsSync(path.join(sessions, `${name}.json`)), 'the clearance is kept');
   });
 
+  await t.test('a refusal after a solve is remembered on disk: a new run opens no window there, another path still can', async () => {
+    process.env.DISPLAY = process.env.DISPLAY || ':0';
+    const name = wallSessionName(base);
+    const clearance = path.join(sessions, `${name}.json`);
+    const cleared = {
+      cookies: [{ name: 'cleared', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
+      origins: [],
+    };
+    let solves = 0;
+    const solve = async () => {
+      solves++;
+      fs.writeFileSync(clearance, JSON.stringify(cleared), { mode: 0o600 });
+      return { name, path: '', capturedAt: '', mode: 'challenge', ok: true };
+    };
+    fs.rmSync(clearance, { force: true });
+    fs.rmSync(refusalsPath(), { force: true });
+    const r = await fetchUrl({ url: `${base}/r/x/search.json?q=a` }, { trust: 'stdio' }, solve);
+    assert.equal(solves, 1);
+    assert.equal(r.fetchStatus, 'blocked');
+    assert.match(r.error, /remembered/);
+    assert.ok(isKnownRefusal(`${base}/r/y/new.json`), 'written, by host and shape');
+    // A new run: a fresh copy of the module, so nothing in memory can be what saves it.
+    const fresh = await import('../dist/tools/web-fetch.js?new-run');
+    const again = await fresh.fetchUrl({ url: `${base}/r/y/new.json` }, { trust: 'stdio' }, solve);
+    assert.equal(solves, 1, 'no window');
+    assert.equal(again.fetchStatus, 'blocked');
+    assert.equal(again.error, `a bot check was returned instead of page content. ${refusedRememberedAdvice(true)}`);
+    // The HTML page on the same host is another shape: its wall still opens the window.
+    fs.rmSync(clearance, { force: true });
+    const page = await fresh.fetchUrl({ url: `${base}/r/x/new/` }, { trust: 'stdio' }, solve);
+    assert.equal(solves, 2, 'the window opens for another path shape');
+    assert.equal(page.fetchStatus, 'ok');
+    // Eight days on, the record has expired: the window opens again, and the refusal is recorded again.
+    const later = Date.now() + 8 * 86_400_000;
+    const expired = await fresh.fetchUrl({ url: `${base}/r/z/new.json` }, { trust: 'stdio' }, solve, { now: later });
+    assert.equal(solves, 3, 'an expired record opens the window');
+    assert.equal(expired.fetchStatus, 'blocked');
+    assert.ok(isKnownRefusal(`${base}/r/z/new.json`, later + 1));
+    // The site lets this browser read the data path again: content clears the record.
+    jsonRefused = false;
+    try {
+      const ok = await fresh.fetchUrl({ url: `${base}/r/w/new.json` }, { trust: 'stdio' }, solve, { now: later + 1000 });
+      assert.equal(ok.fetchStatus, 'ok');
+      assert.equal(isKnownRefusal(`${base}/r/z/new.json`, later + 2000), false, 'cleared by a read that came back as content');
+    } finally {
+      jsonRefused = true;
+    }
+    assert.equal(solves, 3);
+  });
+
   await t.test('a host that refuses the connection is unreachable: no wall, no window, no write-back, no cache', async () => {
     // A port nothing listens on: the connection is refused before any site answers.
     const closed = http.createServer();
@@ -544,10 +652,14 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
 // i3, 2026-12-01, end to end: a page whose CSS jsdom cannot parse is read, not
 // called a wall; a page with no text, or an HTTP 4xx, is an error page, not ok.
 test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-page', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
-  const css = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'web-fetch', 'css-calc-throws.html'));
+  const fixture = (n) => fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'web-fetch', n));
+  const css = fixture('css-calc-throws.html');
   const server = http.createServer((req, res) => {
     res.setHeader('content-type', 'text/html');
     if (req.url === '/css') return void res.end(css);
+    // canonicalUrl drops the trailing slash, so the request arrives without it.
+    if (req.url?.replace(/\/$/, '') === '/r/examplesub/new') return void res.end(fixture('reddit-listing.html'));
+    if (req.url === '/article') return void res.end(fixture('article-byline.html'));
     if (req.url === '/empty') return void res.end('<html><head><title>Shop</title></head><body><div id="app"></div></body></html>');
     if (req.url === '/gone') return void res.writeHead(410).end('<html><body><p>This listing has been removed for good.</p></body></html>');
     if (req.url === '/bad') return void res.writeHead(400).end('<html><body><p>The request could not be understood by the server.</p></body></html>');
@@ -566,6 +678,19 @@ test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-pa
     assert.match(r.text, /ground software team/);
     assert.equal(r.error, undefined);
     assert.ok(r.links.includes('https://www.spacex.com/vehicles/'));
+  });
+
+  await t.test('a listing page reads as one entry per post, under a note the server wrote', async () => {
+    const r = await fetchUrl({ url: `${base}/r/examplesub/new/` });
+    assert.equal(r.fetchStatus, 'ok', `${r.error} ${r.errorDetail}`);
+    assert.match(r.note, /^listing page: body is one entry per post/);
+    assert.doesNotMatch(r.note, /Synthetic|example-user/, 'nothing from the page in the note');
+    assert.match(r.text, /^1\. \[Hiring\] Synthetic job one \| remote\nurl: http:\/\/127\.0\.0\.1:\d+\/r\/examplesub\/comments\/syn0001\/synthetic_job_one\/\ndate: 2026-12-03T19:58:03\.340Z\nauthor: example-user-one/);
+    assert.match(r.text, /\n\n3\. Synthetic link post\n/);
+    assert.doesNotMatch(r.text, /Synthetic resume paragraph/, 'not one post body');
+    const plain = await fetchUrl({ url: `${base}/article` });
+    assert.equal(plain.fetchStatus, 'ok');
+    assert.equal(plain.note, undefined, 'an article is read as before');
   });
 
   await t.test('an empty 200 page is an error-page, with a server-authored error', async () => {

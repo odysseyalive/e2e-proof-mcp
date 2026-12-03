@@ -120,6 +120,7 @@
       "sources": [
         "src/tools/web-fetch.ts",
         "src/extract.ts",
+        "src/wall-refusals.ts",
         "src/render-lane.ts",
         "src/cache.ts"
       ],

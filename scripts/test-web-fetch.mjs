@@ -19,6 +19,9 @@ import {
   isBotManagerCookie,
   keepSavedBotCookies,
   wallVendor,
+  extractListing,
+  formatListing,
+  isoDate,
 } from '../dist/extract.js';
 import { stealthContextOptions, STEALTH_INIT, STEALTH_ARGS, SCREEN, WINDOW } from '../dist/stealth.js';
 
@@ -521,4 +524,92 @@ test('stealth: the context leaves locale, zone and Accept-Language to the browse
 test('stealth: the webdriver tell is left to the launch arg, never redefined by the init script', () => {
   assert.ok(STEALTH_ARGS.includes('--disable-blink-features=AutomationControlled'));
   assert.doesNotMatch(STEALTH_INIT, /webdriver/);
+});
+
+// Reddit, 2026-12-03: /r/<sub>/new/ came back as one post's body, and a subreddit
+// search as a sign-up modal. Synthetic fixtures with the measured markup.
+const LISTING_URL = 'https://www.reddit.com/r/examplesub/new/';
+const SEARCH_URL = 'https://www.reddit.com/r/examplesub/search/?q=hiring&restrict_sr=1&sort=new';
+
+test('listing: a subreddit listing is one entry per post, in page order, with title, permalink, date and author', () => {
+  const posts = extractListing(html('reddit-listing.html'), LISTING_URL);
+  assert.deepEqual(posts, [
+    {
+      title: '[Hiring] Synthetic job one | remote',
+      url: 'https://www.reddit.com/r/examplesub/comments/syn0001/synthetic_job_one/',
+      date: '2026-12-03T19:58:03.340Z',
+      author: 'example-user-one',
+      score: 1,
+      comments: 3,
+    },
+    {
+      title: '[For Hire] Synthetic resume post',
+      url: 'https://www.reddit.com/r/examplesub/comments/syn0002/synthetic_resume_post/',
+      date: '2026-12-03T18:48:37.256Z',
+      author: 'example-user-two',
+      score: 2,
+      comments: 4,
+    },
+    // The permalink, never content-href: a link post's content-href is the site it links to.
+    {
+      title: 'Synthetic link post',
+      url: 'https://www.reddit.com/r/examplesub/comments/syn0003/synthetic_link_post/',
+      date: '2026-12-02T07:05:00.000Z',
+      author: 'example-user-three',
+      score: 5,
+      comments: 0,
+    },
+    // The javascript: permalink is dropped: only http(s) is emitted.
+  ]);
+  // Readability alone picks the one long post body.
+  assert.match(extractReadable(html('reddit-listing.html'), LISTING_URL).text, /Synthetic resume paragraph/);
+});
+
+test('listing: a subreddit search is one entry per result, author from its tracking JSON', () => {
+  const posts = extractListing(html('reddit-search.html'), SEARCH_URL);
+  assert.deepEqual(
+    posts.map((p) => [p.title, p.url, p.date, p.author, p.score, p.comments]),
+    [
+      ['Synthetic hiring post one', 'https://www.reddit.com/r/examplesub/comments/syn0101/synthetic_hiring_one/', '2026-12-03T13:56:19.238Z', 'example-searcher-one', 1, 1],
+      ['Synthetic bounty post two', 'https://www.reddit.com/r/examplesub/comments/syn0102/synthetic_bounty_two/', '2026-12-02T09:00:00.000Z', 'example-searcher-two', 12, 7],
+      ['Synthetic freelance post three', 'https://www.reddit.com/r/examplesub/comments/syn0103/synthetic_freelance_three/', '2026-11-30T23:59:59.999Z', 'example-searcher-three', 0, 0],
+    ],
+  );
+});
+
+test('listing: the body text is one labelled block per post, so a title with " | " splits nothing', () => {
+  const text = formatListing(extractListing(html('reddit-listing.html'), LISTING_URL));
+  assert.equal(
+    text.split('\n\n')[0],
+    '1. [Hiring] Synthetic job one | remote\n' +
+      'url: https://www.reddit.com/r/examplesub/comments/syn0001/synthetic_job_one/\n' +
+      'date: 2026-12-03T19:58:03.340Z\n' +
+      'author: example-user-one\n' +
+      'score: 1 · comments: 3',
+  );
+  assert.equal(text.split('\n\n').length, 3);
+});
+
+test('listing: an article, a post\'s own page, and a sign-in page with post links are not listings', () => {
+  assert.deepEqual(extractListing(html('article-byline.html'), 'https://coastalreview.test/a'), []);
+  assert.deepEqual(extractListing(html('article-jsonld.html'), 'https://coastalreview.test/tides'), []);
+  // Its own <shreddit-post> plus a related one: still the post, which keeps its body.
+  assert.deepEqual(
+    extractListing(html('reddit-post.html'), 'https://www.reddit.com/r/examplesub/comments/syn0002/synthetic_resume_post/'),
+    [],
+  );
+  // Only the listing markup counts, never links that look like posts.
+  const signIn =
+    '<html><head><title>Log In</title></head><body><form><input type="password"></form>' +
+    '<a href="/r/x/comments/1/a/">Post a</a><a href="/r/x/comments/2/b/">Post b</a><a href="/r/x/comments/3/c/">Post c</a>' +
+    '<div class="search-post-unit"><a href="/r/x/comments/4/d/">Post d</a></div></body></html>';
+  assert.deepEqual(extractListing(signIn, 'https://www.reddit.com/login/'), []);
+  assert.deepEqual(extractListing('<shreddit-post', 'not a url'), []);
+});
+
+test('isoDate: the measured microsecond form, plain ISO, and junk that never throws', () => {
+  assert.equal(isoDate('2026-12-03T19:58:03.340000+0000'), '2026-12-03T19:58:03.340Z');
+  assert.equal(isoDate('2026-12-03T19:58:03.340000-0130'), '2026-12-03T21:28:03.340Z');
+  assert.equal(isoDate('2026-12-03T19:58:03Z'), '2026-12-03T19:58:03.000Z');
+  for (const bad of ['', 'yesterday', '2026-13-45T99:99:99+0000', null, undefined]) assert.equal(isoDate(bad), undefined, String(bad));
 });

@@ -427,6 +427,8 @@ export interface Readable {
   text: string;
   /** Data-table rows put back under a short Readability result (see dataTableRows). */
   tableRows?: number;
+  /** Posts put in place of the Readability result (see extractListing). */
+  listing?: number;
 }
 
 /** Run Mozilla Readability over the rendered DOM; fall back to body text. */
@@ -663,6 +665,180 @@ export function detectCms(html: string, headers: Record<string, string> = {}): s
   if (/MediaWiki|mw-content-text/i.test(html)) return 'MediaWiki';
   if (/arxiv\.org/i.test(html) && /abs\//i.test(html)) return 'arXiv';
   return null;
+}
+
+// ── Post listings ────────────────────────────────────────────────────────────
+
+/** One post on a listing page. Every string is the page's own, and stays in the quarantined body. */
+export interface ListingEntry {
+  title: string;
+  /** Absolute http(s) permalink, resolved against the page URL. */
+  url: string;
+  /** ISO 8601, when the page gave a date that parses. */
+  date?: string;
+  author?: string;
+  score?: number;
+  comments?: number;
+}
+
+/**
+ * The posts a listing page shows, in the page's own order (newest first on a
+ * "new" or sort=new page), or [] when the page is not one. Readability picks a
+ * single block, so a listing came back as one post's body (Reddit /r/<sub>/new/)
+ * or a sign-up modal (Reddit search). MEASURED 2026-12-03 on the server-rendered
+ * documents: a listing holds one <shreddit-post> per post, its fields in
+ * attributes; a search holds one [data-testid=search-post-unit] per result.
+ *
+ * Only what the server rendered: Reddit loads the next batch on scroll, so a
+ * listing gives its first ~10-13 posts. Pure and never throwing, like the rest.
+ */
+export function extractListing(html: string, url: string): ListingEntry[] {
+  // Most pages are neither: skip the second parse.
+  if (!html.includes('<shreddit-post') && !html.includes('search-post-unit')) return [];
+  const doc = parseHtml(html, url);
+  const posts = shredditPosts(doc, url);
+  // Two or more: a post's own page carries one <shreddit-post>, itself, and keeps its body.
+  if (posts.length >= 2 && !posts.some((p) => samePage(p.url, url))) return posts;
+  return searchUnits(doc, url);
+}
+
+/** A listing as the body text: one block per post, a labelled field per line, so no title can split a field. */
+export function formatListing(entries: ListingEntry[]): string {
+  return entries
+    .map((e, i) => {
+      const lines = [`${i + 1}. ${e.title}`, `url: ${e.url}`];
+      if (e.date) lines.push(`date: ${e.date}`);
+      if (e.author) lines.push(`author: ${e.author}`);
+      const counts = [
+        e.score !== undefined ? `score: ${e.score}` : '',
+        e.comments !== undefined ? `comments: ${e.comments}` : '',
+      ].filter(Boolean);
+      if (counts.length) lines.push(counts.join(' · '));
+      return lines.join('\n');
+    })
+    .join('\n\n');
+}
+
+function shredditPosts(doc: Document, url: string): ListingEntry[] {
+  const out: ListingEntry[] = [];
+  for (const el of doc.querySelectorAll('shreddit-post')) {
+    // `permalink`, never `content-href`: on a link post that is the site it links to.
+    const entry = listingEntry(url, el.getAttribute('post-title'), el.getAttribute('permalink'), {
+      date: el.getAttribute('created-timestamp'),
+      author: el.getAttribute('author'),
+      score: el.getAttribute('score'),
+      comments: el.getAttribute('comment-count'),
+    });
+    if (entry) out.push(entry);
+  }
+  return dedupEntries(out);
+}
+
+function searchUnits(doc: Document, url: string): ListingEntry[] {
+  const out: ListingEntry[] = [];
+  for (const unit of doc.querySelectorAll('[data-testid="search-post-unit"]')) {
+    const a = unit.querySelector('a[data-testid="post-title"]');
+    const title = a?.getAttribute('aria-label') || unit.querySelector('[data-testid="post-title-text"]')?.textContent;
+    // The counter row reads "<n> vote · <n> comment(s)"; the number attribute is exact.
+    const counts: { score?: string; comments?: string } = {};
+    for (const span of unit.querySelectorAll('[data-testid="search-counter-row"] span')) {
+      const n = span.querySelector('faceplate-number')?.getAttribute('number');
+      if (!n) continue;
+      const label = span.textContent ?? '';
+      if (/comment/i.test(label)) counts.comments = n;
+      else if (/vote/i.test(label)) counts.score = n;
+    }
+    const entry = listingEntry(url, title, a?.getAttribute('href'), {
+      date: unit.querySelector('faceplate-timeago[ts]')?.getAttribute('ts'),
+      author: trackedAuthor(unit),
+      ...counts,
+    });
+    if (entry) out.push(entry);
+  }
+  return dedupEntries(out);
+}
+
+/** The author a search result names only in its tracking JSON (`profile.name`). */
+function trackedAuthor(unit: Element): string | undefined {
+  for (const el of unit.querySelectorAll('[data-faceplate-tracking-context]')) {
+    try {
+      const ctx = JSON.parse(el.getAttribute('data-faceplate-tracking-context') ?? '') as { profile?: { name?: unknown } } | null;
+      const name = ctx?.profile?.name;
+      if (typeof name === 'string' && name) return name;
+    } catch {
+      /* not JSON: try the next one */
+    }
+  }
+  return undefined;
+}
+
+/** An entry, or undefined when it has no title or no http(s) permalink. Every field is bounded. */
+function listingEntry(
+  pageUrl: string,
+  title: string | null | undefined,
+  href: string | null | undefined,
+  more: { date?: string | null; author?: string | null; score?: string | null; comments?: string | null },
+): ListingEntry | undefined {
+  const t = oneLine(title, 300);
+  if (!t || !href) return undefined;
+  let abs: URL;
+  try {
+    abs = new URL(href, pageUrl);
+  } catch {
+    return undefined;
+  }
+  if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return undefined;
+  const entry: ListingEntry = { title: t, url: abs.toString() };
+  const date = isoDate(more.date);
+  if (date) entry.date = date;
+  const author = oneLine(more.author, 64);
+  if (author) entry.author = author;
+  const score = count(more.score);
+  if (score !== undefined) entry.score = score;
+  const comments = count(more.comments);
+  if (comments !== undefined) entry.comments = comments;
+  return entry;
+}
+
+/** Whitespace collapsed, control characters gone, cut to `max`. */
+function oneLine(s: string | null | undefined, max: number): string {
+  const t = (s ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+}
+
+function count(s: string | null | undefined): number | undefined {
+  return s && /^-?\d{1,12}$/.test(s.trim()) ? Number(s.trim()) : undefined;
+}
+
+/**
+ * A page's timestamp as ISO 8601, or undefined. Reddit writes microseconds and a
+ * colon-less offset (`2026-12-03T19:58:03.340000+0000`), which Date does not
+ * promise to parse, so that form is put into one it does first. Never throws.
+ */
+export function isoDate(s: string | null | undefined): string | undefined {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/.exec((s ?? '').trim());
+  if (!m) return undefined;
+  const ms = m[2] ? `.${m[2].slice(0, 3).padEnd(3, '0')}` : '';
+  const zone = !m[3] || m[3] === 'Z' ? 'Z' : `${m[3].slice(0, 3)}:${m[3].slice(-2)}`;
+  const t = Date.parse(`${m[1]}${ms}${zone}`);
+  return Number.isFinite(t) ? new Date(t).toISOString() : undefined;
+}
+
+/** Whether two URLs are the same page, ignoring query, fragment and a trailing slash. */
+function samePage(a: string, b: string): boolean {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    const p = (u: URL) => u.pathname.replace(/\/+$/, '');
+    return x.host === y.host && p(x) === p(y);
+  } catch {
+    return false;
+  }
+}
+
+function dedupEntries(entries: ListingEntry[]): ListingEntry[] {
+  const seen = new Set<string>();
+  return entries.filter((e) => !seen.has(e.url) && (seen.add(e.url), true));
 }
 
 // ── Lead harvesting (deep_research; only when links:true) ─────────────────────

@@ -30,6 +30,7 @@ import {
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
+import { forgetRefusal, isDataPath, isKnownRefusal, REFUSAL_TTL_MS, rememberRefusal } from '../wall-refusals.js';
 
 const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:web_fetch]', ...args);
 import {
@@ -39,6 +40,8 @@ import {
   detectCms,
   harvestLinks,
   extractLinkIndex,
+  extractListing,
+  formatListing,
   extractPdfText,
   jarWorthKeeping,
   nearEmpty,
@@ -50,6 +53,10 @@ import {
 } from '../extract.js';
 
 const FETCH_TIMEOUT_MS = 20_000;
+/** Server-authored: no count, title or name from the page. */
+const LISTING_NOTE =
+  'listing page: body is one entry per post (title, url, date, author, score, comments), in the order the ' +
+  'page shows them; only the posts the page rendered without scrolling (about 10-13 on a listing)';
 const cache = new TtlCache<FetchResult>(5 * 60_000); // 5-min page cache
 
 export interface FetchResult {
@@ -151,9 +158,23 @@ export async function fetchUrl(
   const first = await fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx);
   // An unreachable read used no clearance: nothing answered to be shown one.
   if (!walled.has(first)) {
+    // Content where a refusal was recorded (src/wall-refusals.ts): the site no
+    // longer turns this browser away there, so the next wall may open a window.
+    if (first.fetchStatus === 'ok') forgetRefusal(opts.url, seams.now);
     return saved && first.fetchStatus !== 'unreachable'
       ? withNote(first, `read with the saved bot-wall clearance "${wall}"`)
       : first;
+  }
+  // A real browser cleared this wall on an earlier run and this browser was refused
+  // again on this kind of path: a window would interrupt the human for nothing.
+  // Reddit's .json reads, 2026-12-03: every run opened one and still got nothing.
+  // Read from disk, never memory, since every run is a new server.
+  if (isKnownRefusal(opts.url, seams.now)) {
+    return {
+      ...first,
+      fetchStatus: 'blocked',
+      error: `a bot check was returned instead of page content. ${refusedRememberedAdvice(isDataPath(opts.url))}`,
+    };
   }
   if (!canShowWindow()) {
     return {
@@ -210,10 +231,14 @@ export async function fetchUrl(
     };
   }
   // The `wall-<host>` file is kept even when this retry is walled too: it is what a
-  // real browser earned, it does no harm, and dropping it would not stop the next
-  // fetch from opening the window again either (no file means a wall means a window).
-  const retry = await fetchOnce({ ...opts, session: wall }, solvedStillWalledAdvice(), ctx);
-  return walled.has(retry) ? retry : withNote(retry, `bot wall cleared by the human; saved as "${wall}" for later fetches`);
+  // real browser earned, it does no harm, and other paths on the host may read with
+  // it (Reddit's HTML listings do, its .json does not). What stops the next fetch of
+  // this kind of path from opening the window again is the refusal record.
+  const retry = await fetchOnce({ ...opts, session: wall }, solvedStillWalledAdvice(isDataPath(opts.url)), ctx);
+  if (!walled.has(retry)) return withNote(retry, `bot wall cleared by the human; saved as "${wall}" for later fetches`);
+  // Keyed by the URL asked for, never the one the page redirected to.
+  rememberRefusal(opts.url, seams.now);
+  return retry;
 }
 
 /**
@@ -251,14 +276,49 @@ export function awaitingHumanAdvice(host: string, wall: string, windowMs: number
  * Server-authored only, with nothing from the URL in it: this text lands outside
  * the quarantine.
  */
-export function solvedStillWalledAdvice(): string {
+export function solvedStillWalledAdvice(dataPath = false): string {
   return (
     'A window opened, the page loaded in a real browser and its clearance was saved, but this headless ' +
     'browser was refused again with that clearance: the site turns away this browser on this page, and ' +
-    'no clearance will fix that, so do not retry or re-solve. A logged-in session may get through: ' +
-    'capture one with session_login({name, loginUrl}) and read with web_fetch({url, session: name}).'
+    'no clearance will fix that, so do not retry or re-solve. ' +
+    `This is remembered for this host and kind of path for ${REFUSAL_DAYS} days: later fetches of it return ` +
+    '"blocked" at once and open no window. ' +
+    (dataPath ? DATA_PATH_ALTERNATIVE : '') +
+    LOGIN_ALTERNATIVE
   );
 }
+
+/**
+ * A fetch that met a live refusal record (src/wall-refusals.ts) and so opened no
+ * window. Server-authored only, with nothing from the URL in it: this text lands
+ * outside the quarantine.
+ */
+export function refusedRememberedAdvice(dataPath = false): string {
+  return (
+    'No window was opened: on an earlier fetch a human cleared this site\'s bot check in a real browser and ' +
+    'this headless browser was still refused on this kind of path, and no clearance will fix that, so do not ' +
+    `retry or re-solve. This is remembered for up to ${REFUSAL_DAYS} days, and a fetch of this kind of path that ` +
+    'returns content clears it. ' +
+    (dataPath ? DATA_PATH_ALTERNATIVE : '') +
+    LOGIN_ALTERNATIVE
+  );
+}
+
+const REFUSAL_DAYS = REFUSAL_TTL_MS / 86_400_000;
+
+/**
+ * For a data path (.json, .rss, .xml, .atom): the HTML page of the same thing is a
+ * different kind of path, and may read where the data path cannot. MEASURED
+ * 2026-12-03 on www.reddit.com: /r/mcp/search.json walled after a solve, while the
+ * HTML search and listing pages read with the same clearance.
+ */
+const DATA_PATH_ALTERNATIVE =
+  'This URL is a data path (.json, .rss, .xml or .atom): fetch the HTML page of the same listing or search ' +
+  'instead, which may read with the saved clearance; a page that lists posts returns one entry per post. ';
+
+const LOGIN_ALTERNATIVE =
+  'A logged-in session may get through: capture one with session_login({name, loginUrl}) and read with ' +
+  'web_fetch({url, session: name}).';
 
 /** Results that rendered a bot wall. A set, not a field: it never reaches the model. */
 const walled = new WeakSet<FetchResult>();
@@ -284,6 +344,8 @@ export interface WallSeams {
   boundMs?: number;
   /** Replaces notifyWallWindow. */
   notify?: (host: string, opts: { force?: boolean }) => void;
+  /** Replaces Date.now() for the refusal record (src/wall-refusals.ts). */
+  now?: number;
 }
 
 function wallHeartbeat(what: string, elapsedMs: number): string {
@@ -729,6 +791,19 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
       // wall; this one opens no window, since there is nothing for a human to solve.
       const serverError = status >= 500 && fetchStatus !== 'blocked';
       if (serverError) fetchStatus = 'blocked';
+      let note: string | undefined;
+      // A list of posts (src/extract.ts extractListing): one entry per post as the
+      // body, never one post's text or a sign-up modal Readability picked instead.
+      // A wall, a not-found, a sign-in redirect or an HTTP error keeps its name.
+      const posts = fetchStatus === 'blocked' || fetchStatus === '404' || fetchStatus === 'parked' ||
+        status >= 400 || (fetchStatus === 'login-wall' && finalUrl !== url)
+        ? []
+        : extractListing(html, finalUrl);
+      if (posts.length) {
+        readable = { title: readable.title, text: formatListing(posts), listing: posts.length };
+        fetchStatus = 'ok';
+        note = LISTING_NOTE;
+      }
       const citation = extractCitation(html, finalUrl);
       if (!citation.title) citation.title = readable.title || finalUrl;
 
@@ -737,10 +812,9 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
       // the body rather than a privacy notice or an empty string.
       // Never rescue a wall the classifier already named: a bot-check page with
       // a link-dense footer would otherwise come back 'ok' with no content.
-      let note: string | undefined;
-      // Nor replace a results table already recovered from the page: its rows carry
-      // the columns a link list would drop.
-      if (fetchStatus === 'consent-wall' || (fetchStatus === 'ok' && readable.text.length < 600 && !readable.tableRows)) {
+      // Nor replace a results table or a post listing already recovered from the
+      // page: its rows carry the columns a link list would drop.
+      if (!readable.listing && (fetchStatus === 'consent-wall' || (fetchStatus === 'ok' && readable.text.length < 600 && !readable.tableRows))) {
         const index = extractLinkIndex(html, finalUrl);
         if (index.split('\n').length >= 10) {
           readable = { title: readable.title, text: index };
@@ -1000,6 +1074,11 @@ const definition: Tool = {
     'reused by later fetches there. While the window still waits for the human, fetchStatus is ' +
     '"awaiting-human": do NOT drop that source; report the URL to your parent agent or the user and retry ' +
     'later, which reads with the clearance. fetchStatus:"blocked" is a wall no window can open for, or a refusal. ' +
+    'When the headless browser is refused again right after a human cleared the wall, that host and kind of path ' +
+    '(.json/.rss/.xml/.atom paths, or the first path segment) is remembered for 7 days: fetches of it return ' +
+    '"blocked" at once and open no window; for a data path, fetch the HTML page of the same listing instead. ' +
+    'A page that lists posts (subreddit listings and searches) returns one entry per post as its text: title, ' +
+    'url, date, author, in page order, only the posts rendered without scrolling. ' +
     'fetchStatus:"unreachable" means the network, DNS or host failed before any site answered: not a wall, retry later. ' +
     'fetchStatus:"error-page" means the site answered with an error (HTTP 4xx) or next to no readable text: not a wall; ' +
     'do not cite it as the page. fetchStatus:"internal-error" means web_fetch itself failed on a page the site ' +
