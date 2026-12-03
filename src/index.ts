@@ -680,6 +680,18 @@ export function createOutwardServer(
           isError: true,
         };
       }
+      // Upstream reads `arguments._meta.cwd` as the base a relative filename or paths
+      // entry resolves against, and argsRefusal judged that name against the project:
+      // a cwd outside the roots wrote a screenshot there (E2). MCP's own _meta is on
+      // request.params, never inside arguments, so `_meta` is not forwarded at all
+      // (below); a cwd in it is refused rather than silently dropped.
+      const argsMeta = args?._meta;
+      if (typeof argsMeta === 'object' && argsMeta !== null && 'cwd' in argsMeta) {
+        return {
+          content: [{ type: 'text', text: `Error in ${name}: _meta.cwd ${JSON.stringify(argsMeta.cwd)} is refused: it would move where a relative filename or paths entry lands, past this server's file roots. Omit it; relative paths resolve against the project.` }],
+          isError: true,
+        };
+      }
       const opensFile = typeof args?.url === 'string' && fileUrlPath(args.url) !== undefined;
 
       // Same outbound guard web_fetch runs, on the same shared ledger — so
@@ -697,11 +709,11 @@ export function createOutwardServer(
 
       // One caller at a time on the one upstream connection (src/queue.ts). The
       // client is resolved INSIDE the turn: a rebind may have swapped it while this
-      // call waited. `lease` is ours, so upstream never sees it.
+      // call waited. `lease` is ours, so upstream never sees it; nor `_meta` (E2, above).
       // The queue's LABEL is cleaned (queueLabel): it is the client's tool name,
       // unchecked, and the queue echoes it to other callers. `name` itself stays
       // raw: upstream gets the tool the client asked for.
-      const { lease: _lease, ...forward } = args ?? {};
+      const { lease: _lease, _meta: _argsMeta, ...forward } = args ?? {};
       let renderWait: string | undefined;
       const result = await browserQueue.run(async () => {
         // The machine-wide render slot (src/render-lane.ts) is taken INSIDE this

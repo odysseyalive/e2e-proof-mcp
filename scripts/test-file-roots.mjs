@@ -278,6 +278,59 @@ test('drift: every path-like argument of every upstream tool is one argsRefusal 
   }
 });
 
+// Every tool and argument NAME upstream takes, as of @playwright/mcp 0.0.86. A name not here has
+// not been judged against this server's guards (argsRefusal, outboundUrlArg, the isolatedContext
+// and _meta checks in src/index.ts): E1 was one, browser_tabs.isolatedContext. This does NOT
+// cover arguments._meta (E2), which is in no tool's inputSchema.
+const UPSTREAM_ARGS = {
+  browser_click: ['button', 'doubleClick', 'element', 'modifiers', 'target'],
+  browser_close: [],
+  browser_console_messages: ['all', 'filename', 'level'],
+  browser_drag: ['endElement', 'endTarget', 'startElement', 'startTarget'],
+  browser_drop: ['data', 'element', 'paths', 'target'],
+  browser_emulate_media: ['colorScheme', 'contrast', 'forcedColors', 'media', 'reducedMotion'],
+  browser_evaluate: ['element', 'filename', 'function', 'target'],
+  browser_file_upload: ['paths'],
+  browser_fill_form: ['fields'],
+  browser_find: ['filename', 'maxResults', 'regex', 'text'],
+  browser_handle_dialog: ['accept', 'promptText'],
+  browser_hover: ['element', 'target'],
+  browser_navigate: ['url'],
+  browser_navigate_back: [],
+  browser_network_request: ['filename', 'index', 'part'],
+  browser_network_requests: ['all', 'filename', 'filter', 'static'],
+  browser_press_key: ['key'],
+  browser_resize: ['height', 'width'],
+  browser_run_code_unsafe: ['code', 'filename'],
+  browser_select_option: ['element', 'target', 'values'],
+  browser_snapshot: ['boxes', 'depth', 'filename', 'target'],
+  browser_tabs: ['action', 'index', 'isolatedContext', 'url'],
+  browser_take_screenshot: ['element', 'filename', 'fullPage', 'scale', 'target', 'type'],
+  browser_type: ['element', 'slowly', 'submit', 'target', 'text'],
+  browser_wait_for: ['text', 'textGone', 'time'],
+};
+
+test('drift: upstream takes exactly the tools and argument names this server was reviewed against (@playwright/mcp 0.0.86)', async () => {
+  const cache = fixtureDir('drift-names');
+  process.env.XDG_CACHE_HOME = cache;
+  process.env.PWMCP_PROFILES_DIR_FOR_TEST = cache;
+  const { initUpstream, closeUpstream } = await import('../dist/upstream.js');
+  const client = await initUpstream();
+  try {
+    const { tools } = await client.listTools();
+    const seen = Object.fromEntries(
+      tools.map((t) => [t.name, Object.keys(t.inputSchema.properties ?? {}).sort()]).sort(([a], [b]) => a.localeCompare(b)),
+    );
+    assert.deepEqual(
+      seen,
+      UPSTREAM_ARGS,
+      'upstream added, removed or renamed a tool or argument: judge each new name against argsRefusal, outboundUrlArg and the isolatedContext/_meta checks in src/index.ts, then update UPSTREAM_ARGS',
+    );
+  } finally {
+    await closeUpstream();
+  }
+});
+
 // ---------------------------------------------------------------- loopback
 
 test('loopback: only localhost, *.localhost, 127/8 and ::1 count', () => {
@@ -402,6 +455,69 @@ test('proxy: an isolatedContext other than "default" is refused before upstream,
         assert.ok(!ok.isError, `${JSON.stringify(args)} still goes through`);
       }
       assert.equal(upstream.calls.length, 2);
+    }
+  } finally {
+    process.chdir(startCwd);
+  }
+});
+
+// E2 (v0.20.8 security review, pre-existing): upstream reads four keys off `arguments._meta`
+// (coreBundle.js callTool: json, commandName, cwd, raw), and `cwd` becomes the base a relative
+// `filename` or `paths` entry resolves against, while argsRefusal judges it against the project.
+// MCP's own `_meta` (progressToken) is on the request params, not in `arguments`, so nothing a
+// client needs is lost: `_meta` is never forwarded, and a cwd in it is refused rather than dropped.
+test('proxy: arguments._meta never reaches upstream; a call without a cwd in it still goes through (E2)', { skip: POSIX_SKIP }, async () => {
+  const w = world();
+  process.chdir(w.project);
+  try {
+    for (const trust of [undefined, 'local', 'cloud']) {
+      const { client, upstream } = await outward(() => ({ content: [{ type: 'text', text: 'ok' }] }), trust);
+      const sent = [
+        ['browser_take_screenshot', { filename: 'shot.png', _meta: { json: true, raw: true, commandName: 'x' } }],
+        ['browser_file_upload', { paths: ['inside.html'], _meta: { progressToken: 1 } }],
+        ['browser_navigate', { url: 'https://public.test/', _meta: {} }],
+        ['browser_tabs', { action: 'list', _meta: 'cwd' }],
+        ['browser_tabs', { action: 'list', _meta: null }],
+        ['browser_tabs', { action: 'list', _meta: ['/tmp'] }],
+        ['browser_tabs', { action: 'list', _meta: 5 }],
+        ['browser_tabs', { action: 'list' }],
+      ];
+      for (const [name, args] of sent) {
+        const r = await client.callTool({ name, arguments: args });
+        assert.ok(!r.isError, `${trust ?? 'stdio'} ${name} ${JSON.stringify(args)} still goes through: ${r.content?.[0]?.text}`);
+      }
+      assert.equal(upstream.calls.length, sent.length);
+      for (const { name, args } of upstream.calls)
+        assert.ok(!('_meta' in args), `${trust ?? 'stdio'} ${name} reached upstream with _meta ${JSON.stringify(args._meta)}`);
+      assert.deepEqual(upstream.calls[0].args, { filename: 'shot.png' }, 'every other argument is forwarded as sent');
+      assert.deepEqual(upstream.calls[1].args, { paths: ['inside.html'] });
+    }
+  } finally {
+    process.chdir(startCwd);
+  }
+});
+
+test('proxy: a cwd in arguments._meta is refused before upstream, whatever its value, on any surface (E2)', { skip: POSIX_SKIP }, async () => {
+  const w = world();
+  process.chdir(w.project);
+  try {
+    for (const trust of [undefined, 'local', 'cloud']) {
+      const { client, upstream } = await outward(() => ({ content: [{ type: 'text', text: 'ok' }] }), trust);
+      for (const cwd of [w.outside, w.project, '.', '../outside', '', null, 0, {}]) {
+        for (const [name, args] of [
+          ['browser_take_screenshot', { filename: 'meta.png' }],
+          ['browser_file_upload', { paths: ['inside.html'] }],
+          ['browser_navigate', { url: 'https://public.test/' }],
+        ]) {
+          const r = await client.callTool({ name, arguments: { ...args, _meta: { cwd } } });
+          assert.ok(r.isError, `${trust ?? 'stdio'} ${name} _meta.cwd ${JSON.stringify(cwd)} must be refused`);
+          assert.match(r.content[0].text, new RegExp(`^Error in ${name}: _meta\\.cwd .* is refused`));
+        }
+      }
+      assert.equal(upstream.calls.length, 0, 'nothing was forwarded');
+      const ok = await client.callTool({ name: 'browser_take_screenshot', arguments: { filename: 'meta.png' } });
+      assert.ok(!ok.isError, 'the same call without the cwd still goes through');
+      assert.equal(upstream.calls.length, 1);
     }
   } finally {
     process.chdir(startCwd);
@@ -633,6 +749,29 @@ test('real: an isolated tab cannot show an in-root page\'s out-of-root frame: th
     assert.doesNotMatch(`${text(iso)}\n${text(framed)}\n${snap}`, /SECRET-MARK/, 'the out-of-root frame was read');
     assert.ok(iso.isError, `the isolated tab was opened: ${text(iso)}`);
     assert.match(text(iso), /isolatedContext/);
+  } finally {
+    await s.close();
+  }
+});
+
+test('real: a relative screenshot filename with arguments._meta.cwd outside the roots writes nothing there: the call is refused (E2)', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+  const w = world();
+  const metaDir = path.join(w.outside, 'metadir');
+  fs.mkdirSync(metaDir);
+  const s = await realServer(w);
+  try {
+    const open = await s.call('browser_navigate', { url: pathToFileURL(path.join(w.project, 'inside.html')).href });
+    assert.ok(!open.isError, text(open));
+    const meta = await s.call('browser_take_screenshot', { filename: 'meta.png', _meta: { cwd: metaDir } });
+    assert.deepEqual(fs.readdirSync(metaDir), [], `the screenshot landed outside the roots: ${text(meta)}`);
+    assert.ok(!fs.existsSync(path.join(w.project, 'meta.png')), 'not silently relocated into the project either');
+    assert.ok(meta.isError, `the call was not refused: ${text(meta)}`);
+    assert.match(text(meta), /_meta\.cwd/);
+    // Control: the same screenshot without the cwd lands in the project, so the refusal above is
+    // what kept the file out, not a screenshot that could not be taken.
+    const plain = await s.call('browser_take_screenshot', { filename: 'meta.png' });
+    assert.ok(!plain.isError, text(plain));
+    assert.ok(fs.statSync(path.join(w.project, 'meta.png')).size > 0, 'the control screenshot is in the project');
   } finally {
     await s.close();
   }
