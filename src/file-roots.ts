@@ -30,7 +30,8 @@
  * Every path is realpath'd before the test, roots included, so `..` and symlinks
  * are judged by where they land. A file that does not exist yet (a screenshot
  * target) is judged by its deepest existing ancestor; a dangling symlink is
- * refused outright, since writing through it lands wherever it points.
+ * refused outright, since writing through it lands wherever it points, and so is
+ * a path under a dir that cannot be read (EACCES), since what is below it is unseen.
  *
  * What stays: between this check and upstream's own open there is a window in
  * which a path could be swapped for a symlink. This is a guardrail against a
@@ -69,7 +70,8 @@ export function currentRootEnv(): RootEnv {
 
 /**
  * Where a path really lands: realpath of the deepest part that exists, plus the
- * rest. Null when it cannot be judged: a dangling symlink anywhere on the way.
+ * rest. Null when it cannot be judged: a dangling symlink anywhere on the way,
+ * or a part that cannot be read (EACCES and any other error but "not there").
  */
 export function realLanding(p: string): string | null {
   let probe = path.resolve(p);
@@ -82,8 +84,12 @@ export function realLanding(p: string): string | null {
       try {
         fs.lstatSync(probe);
         return null;
-      } catch {
-        /* does not exist: step up */
+      } catch (e) {
+        // Only "not there" steps up: ENOENT, and ENOTDIR (a file on the way, which
+        // the step up realpaths). EACCES means a dir on the way could not be read,
+        // so what lies below it, a symlink out included, was never seen.
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
       }
       const parent = path.dirname(probe);
       if (parent === probe) return null;

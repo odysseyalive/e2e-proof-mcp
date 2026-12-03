@@ -36,7 +36,7 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
-import { argsRefusal, pageFileAllowed, pathRefusal, urlRefusal, PATH_ARGS } from '../dist/file-roots.js';
+import { argsRefusal, pageFileAllowed, pathRefusal, realLanding, urlRefusal, PATH_ARGS } from '../dist/file-roots.js';
 import { BrowserQueue, browserQueue } from '../dist/queue.js';
 import { isLoopbackUrl, refusedConnection, withLoopbackWait } from '../dist/loopback-wait.js';
 import { createOutwardServer } from '../dist/index.js';
@@ -123,6 +123,34 @@ test('rule: a file inside the project is allowed; outside, through a symlink out
   assert.match(pathRefusal('/etc/passwd', 'stdio', w.env), /outside the allowed roots/);
   fs.symlinkSync('/nonexistent/target', path.join(w.project, 'dangling'));
   assert.match(pathRefusal('dangling', 'stdio', w.env), /dangling symlink/, 'writing through a dangling link lands wherever it points');
+});
+
+// Through v0.20.6 an EACCES on the way was taken for "does not exist": realLanding
+// stepped up past the unreadable dir and joined the unread rest back on, so a
+// path under a 0000 dir inside the project was ALLOWED without anyone having
+// seen what `sub` is (a symlink out, for all the check knew). It cannot be
+// judged, so it is refused. Only ENOENT and ENOTDIR step up: both still end on a
+// realpath'd landing. Mode bits mean nothing to root, nor on Windows.
+test('rule: a path under an unreadable (EACCES) dir cannot be judged and is refused; ENOTDIR still is judged', {
+  skip: POSIX_SKIP || (UID === 0 && 'root reads a 0000 dir, so EACCES never happens'),
+}, () => {
+  const w = world();
+  const locked = path.join(w.project, 'locked');
+  fs.mkdirSync(path.join(locked, 'sub'), { recursive: true });
+  fs.chmodSync(locked, 0o000);
+  try {
+    for (const p of [path.join(locked, 'sub', 'shot.png'), path.join(locked, 'shot.png')]) {
+      assert.throws(() => fs.lstatSync(p), { code: 'EACCES' }, `${p}: the walk really meets EACCES`);
+      assert.equal(realLanding(p), null, `${p}: where it lands cannot be known`);
+      assert.match(pathRefusal(p, 'stdio', w.env), /cannot be resolved/, `${p}: so it is refused`);
+    }
+    assert.equal(pathRefusal(locked, 'stdio', w.env), null, 'the locked dir itself is readable by its parent, so it is judged');
+  } finally {
+    fs.chmodSync(locked, 0o700); // the after() rmSync cannot clear a 0000 dir
+  }
+  const underFile = path.join(w.project, 'inside.html', 'x');
+  assert.throws(() => fs.lstatSync(underFile), { code: 'ENOTDIR' });
+  assert.equal(realLanding(underFile), underFile, 'ENOTDIR steps up to a file it can realpath: still judged');
 });
 
 test('rule: file: URLs follow the same roots on stdio, and are refused outright on an HTTP surface', { skip: POSIX_SKIP }, () => {
