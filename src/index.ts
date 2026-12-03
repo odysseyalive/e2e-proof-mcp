@@ -107,7 +107,7 @@ function buildInstructions(
     lines.push(
       '',
       'SITE BEHIND A LOGIN: call session_login({name, loginUrl, headed:true}) and let the human do the whole ' +
-        'login in the headed window; do NOT probe the login form with browser_* tools. ' +
+        'login in a window on their screen; do NOT probe the login form with browser_* tools. ' +
         'Credentials never pass through the model. The capture FAILS LOUDLY rather than save an ' +
         'unauthenticated session. Check session_status({name}) BEFORE proposing a login: it reports whether ' +
         'the session exists and which domains it covers. Then read authenticated pages with ' +
@@ -117,8 +117,9 @@ function buildInstructions(
   if (names.has('session_solve_challenge')) {
     lines.push(
       '',
-      'BLOCKED BY A CAPTCHA / BOT WALL: session_solve_challenge opens a real Chrome for the human to solve ' +
-        'it once; web_fetch does this itself on a walled page (returns awaiting-human). NEVER drop that source: ' +
+      'BLOCKED BY A CAPTCHA / BOT WALL: session_solve_challenge opens a real Chrome window on their ' +
+        'screen for the human to solve it once; credentials never pass through the model. ' +
+        'web_fetch does this itself on a walled page (returns awaiting-human). NEVER drop that source: ' +
         'report the URL and retry later; the clearance is reused.',
     );
   }

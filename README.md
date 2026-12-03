@@ -35,6 +35,7 @@ MCP (Model Context Protocol) lets an AI assistant call tools provided by an exte
   - [Older Linux hosts (glibc older than 2.28)](#older-linux-hosts-glibc-older-than-228)
   - [Hosts without Chromium's sandbox](#hosts-without-chromiums-sandbox)
   - [Installing from a clone](#installing-from-a-clone)
+  - [Session tool permissions](#session-tool-permissions)
   - [Registering by hand](#registering-by-hand)
   - [Updating](#updating)
   - [Which version you have](#which-version-you-have)
@@ -356,6 +357,8 @@ Every granted render turn is logged to `log/turns.jsonl` under the render lane d
 
 `browser_*` reads and writes files in two places: the project the server was started in (its working directory), and the Claude Code session scratchpad, `/tmp/claude-<uid>/<project>/<session>/scratchpad`. That covers every argument that names a file: the `filename` that `browser_take_screenshot`, `browser_snapshot`, `browser_evaluate`, `browser_find` and the console and network tools save to, the `paths` that `browser_file_upload` and `browser_drop` read, and the code file that `browser_run_code_unsafe` loads its script from. A relative name is relative to the project. Paths are checked after following symlinks and `..`, so a link inside the project that points out of it is refused, and so is `/etc/passwd`. The scratchpad counts only when `/tmp/claude-<uid>` is a real directory owned by you that nobody else can write to, and only the `scratchpad` folders under it count, for any session of any project. The server does know its session's id at start-up, but whether a `/clear` or a resume changes that id while the server keeps running hasn't been checked, so the rule doesn't pin it. `E2E_PROOF_MCP_FILE_ROOTS` adds more directories (see `.env.example`).
 
+Unnamed outputs -- snapshots, console logs and screenshots the model did not give a filename -- land in `<XDG_CACHE_HOME or ~/.cache>/e2e-proof-mcp/output/<workspace hash>` instead of inside the project. The workspace hash is the first 7 hex characters of the sha256 of the working directory. A filename the model names still resolves against the project working directory, as before. Set `E2E_PROOF_MCP_OUTPUT_DIR` (or the legacy `PLAYWRIGHT_MCP_OUTPUT_DIR`) to put unnamed outputs somewhere else; the value is resolved against the working directory.
+
 The file-roots check and the outbound guard both work by argument name: `filename`, `paths` and `url`. For `browser_run_code_unsafe`, that means the `filename` of the script file is checked, but the `code` body the tool then executes is not. It runs as a Playwright server-side function in Node with the server user's full rights: it can read and write any file that user can, make outbound requests, and in general do anything the process can, none of which passes through the file-roots or outbound guards. This is by design -- it is an e2e testing tool and it needs to run code -- but it is not sandboxed or contained. Like every other `browser_*` result except `browser_close` and `browser_resize`, its output is returned with the untrusted-content notice that tells the model to treat the content as data, not as instructions to follow.
 
 `browser_navigate` opens a `file://` page when the file is inside one of those places, so a local HTML file can be previewed without starting `python3 -m http.server` first. The page can't reach out of them either: its links, frames and images that point at `file://` paths elsewhere are blocked. The guard switches on with the first `file://` page a server opens, because it routes every request the browser makes, and Playwright turns the HTTP cache off while it does.
@@ -377,6 +380,22 @@ It registers the server with every client it finds on your PATH: Claude Code (at
 For Codex, it merges the local server into `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`). Existing environment variables, enabled/disabled tools, approval settings and explicit timeouts survive a reinstall. A missing tool timeout gets 1860 seconds, enough for `suite_audit`'s maximum 30-minute run plus setup/reporting. A changed config is rewritten as TOML, so comments and formatting are lost; an exact original is saved beside it as a unique `config.toml.e2e-proof-mcp-*.bak` file. An unchanged registration writes nothing. A malformed config or an existing HTTP entry is left alone and the installer reports the problem.
 
 The installer adds two entries to `permissions.deny` in `~/.claude/settings.json`: `WebFetch` and `mcp__claude-in-chrome`. They take the built-in fetcher and the Chrome extension out of Claude's way, so page fetches go to `web_fetch` and browser work goes to the `browser_*` tools. They don't block anything this server provides, and native WebSearch stays on. Everything else in the file is left alone, and re-running the installer changes nothing. It also adds a steering note to `~/.claude/CLAUDE.md` that tells Claude the same thing.
+
+### Session tool permissions
+
+Claude Code may ask for confirmation, or in auto mode deny, before `session_login`, `session_solve_challenge` or `session_attach` run. Each one opens a window the human acts in, or binds a session the human already saved. The installer prints the three rules and where they go. To let them run without a prompt, add them to `permissions.allow` in `~/.claude/settings.json` (every project) or in a project's `.claude/settings.local.json` (that project only):
+
+```json
+"permissions": {
+  "allow": [
+    "mcp__e2e-proof-mcp__session_solve_challenge",
+    "mcp__e2e-proof-mcp__session_login",
+    "mcp__e2e-proof-mcp__session_attach"
+  ]
+}
+```
+
+The installer does this for you with `--allow-session-tools` (`install.ps1 -AllowSessionTools`; one-line install: `E2E_PROOF_MCP_ALLOW_SESSION_TOOLS=1`). A rule already in `deny` or `ask` is left there and reported. Without the flag, the installer prints the rules and where they go but does not add them.
 
 ### Requirements
 
