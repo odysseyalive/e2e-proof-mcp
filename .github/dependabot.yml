@@ -10,3 +10,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # playwright and playwright-core move only with @playwright/mcp, to the exact
+    # version its package.json pins (src/upstream.ts hands upstream a context
+    # launched by the root playwright; a70b0d5). A standalone bump installs a
+    # second playwright-core. Bump them together by hand: npm install
+    # --save-exact @playwright/mcp@<new> playwright@<its pin>.
+    ignore:
+      - dependency-name: "playwright"
+      - dependency-name: "playwright-core"
