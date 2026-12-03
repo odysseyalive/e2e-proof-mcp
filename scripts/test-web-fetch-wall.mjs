@@ -46,6 +46,7 @@ const {
 } = await import('../dist/tools/web-fetch.js');
 const { closeBrowser } = await import('../dist/browser.js');
 const { startWallServer } = await import('./fixtures/fake-wall-server.mjs');
+const { BROWSER_CHANNEL } = await import('../dist/stealth.js');
 const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, rememberRefusal, forgetRefusal, REFUSAL_TTL_MS } =
   await import('../dist/wall-refusals.js');
 
@@ -816,4 +817,33 @@ test('web_fetch: a PDF whose host refuses non-Chrome clients is read over Chrome
   const hits = wall.hits.slice(before).filter((h) => h.path === '/pdf-needs-chrome/doc.pdf');
   assert.ok(hits.length >= 1);
   for (const h of hits) assert.ok(h.headers['sec-ch-ua'], 'every request for the PDF came from Chrome');
+});
+
+// The echo pins (DESIGN botwall-research-20261203 §12, M4/M5/M8): measured right on Chrome
+// 158 (DIAGNOSIS §1) and pinned, since a Playwright or Chrome update could change them.
+// The bundled headless shell on a host without Chrome fails all three (MEASURED 2026-12-03,
+// Chromium 159: sec-ch-ua "HeadlessChrome", no Accept-Language); switching it to new
+// headless is deferred to its own order, so there the pin is skipped, saying why.
+test('web_fetch echo pins: no Headless brand, UA major equals the brand version, Accept-Language sent', {
+  skip: !BROWSER_TESTS ? 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' : BROWSER_CHANNEL !== 'chrome' && 'no Google Chrome here: the headless shell sends HeadlessChrome (O2 (d), deferred)',
+}, async (t) => {
+  const wall = await startWallServer();
+  t.after(async () => {
+    await wall.close();
+    await closeBrowser();
+  });
+  const before = wall.hits.length;
+  const r = await fetchUrl({ url: `${wall.base}/echo` });
+  assert.equal(r.fetchStatus, 'ok', r.error);
+  const h = wall.hits.slice(before).find((x) => x.path === '/echo')?.headers;
+  assert.ok(h, 'the navigation reached the echo page');
+  const ua = h['user-agent'] ?? '';
+  const chUa = h['sec-ch-ua'] ?? '';
+  assert.doesNotMatch(ua, /Headless/i);
+  assert.doesNotMatch(chUa, /Headless/i);
+  const uaMajor = /Chrome\/(\d+)\./.exec(ua)?.[1];
+  const brandMajor = /"Chromium";v="(\d+)"/.exec(chUa)?.[1];
+  assert.ok(uaMajor, `a Chrome UA: ${ua}`);
+  assert.equal(brandMajor, uaMajor, 'UA major equals the sec-ch-ua brand version');
+  assert.match(h['accept-language'] ?? '', /\S/, 'Accept-Language is sent');
 });
