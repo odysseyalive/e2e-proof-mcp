@@ -26,7 +26,7 @@
     "@playwright/mcp": "0.0.75",
     "jsdom": "29.1.1",
     "pdfjs-dist": "6.3.289",
-    "playwright": "1.61.0-alpha-1778188671000",
+    "playwright": "1.65.1",
     "smol-toml": "1.9.1"
   },
   "devDependencies": {
