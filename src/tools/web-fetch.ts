@@ -804,7 +804,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
     if (ctHeader.includes('application/pdf') || (/\.pdf($|\?)/i.test(url) && !ctHeader.includes('text/html'))) {
       const got = resp ? await pdfBytes(page, resp) : 'there was no response to read';
       stage = 'extracting';
-      const bytes = typeof got === 'string' ? undefined : got;
+      const bytes = typeof got === 'string' ? undefined : got.bytes;
       const pdf = bytes ? await extractPdfText(bytes) : { title: '', text: '' };
       result = {
         url: finalUrl,
@@ -828,6 +828,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
       } else if (result.fetchStatus === 'ok' && !pdf.text) {
         result.note = 'the PDF has no text layer (likely a scanned image); OCR is not done here';
       }
+      if (typeof got !== 'string' && got.viaNode) result = withNote(result, PDF_VIA_NODE_NOTE);
     } else {
       await page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => {});
       // Dismiss any cookie-consent banner BEFORE extracting. On a link-dense
@@ -1001,25 +1002,74 @@ function isPdf(bytes: Uint8Array): boolean {
  * The PDF's own bytes, or a server-authored reason there are none. Real Chrome renders a PDF navigation in its built-in
  * viewer, and the navigation response's body() is then the viewer's 601-byte
  * HTML stub, not the document: every PDF came back empty and "blocked". The
- * bundled Chromium hands over the real body, so that is tried first; otherwise
- * the same URL is fetched again through the page's context, which carries its
- * cookies, UA and any session jar.
+ * bundled Chromium hands over the real body, so that is tried first.
+ *
+ * Otherwise the bytes are fetched again FROM INSIDE THE PAGE, over Chrome's own
+ * network stack (TLS, HTTP/2, client hints, cookies). It used to be
+ * `context.request.get`, which goes out over Node's https: MEASURED 2026-12-03
+ * (DIAGNOSIS §1 column A3) a JA4 no Chrome sends, HTTP/1.1, no sec-ch-ua, no
+ * Sec-Fetch and a bare any-type Accept, all under a Chrome UA, which a bot manager on a
+ * PDF host can refuse on sight. Never `route.fetch()`: that is Node too. On Chrome's
+ * PDF viewer the page's origin is the PDF's own, so this fetch is same-origin.
+ *
+ * A page NOT on the PDF's origin (the navigation became a download and left the
+ * page blank, or something else is showing) cannot fetch it without CORS. Only then
+ * do the bytes go out over Node, and never silently: it is logged, and `viaNode`
+ * puts a server-authored note on the result.
+ *
+ * The URL is resp.url(): the one the navigation already reached, after the outbound
+ * guard (guardOutbound in renderOnce) passed the URL asked for. No size cap existed
+ * on either path before this, and none is added.
  */
-async function pdfBytes(page: Page, resp: Response): Promise<Uint8Array | string> {
+async function pdfBytes(page: Page, resp: Response): Promise<{ bytes: Uint8Array; viaNode?: true } | string> {
   const body = await resp.body().catch(() => undefined);
-  if (body && isPdf(body)) return new Uint8Array(body);
+  if (body && isPdf(body)) return { bytes: new Uint8Array(body) };
+  const url = resp.url();
+  let onOrigin = false;
   try {
-    const again = await page.context().request.get(resp.url(), {
+    onOrigin = new URL(page.url()).origin === new URL(url).origin;
+  } catch {
+    /* an unparseable page url is not on the PDF's origin */
+  }
+  const notPdf = 'the response was labelled a PDF but its bytes are not one';
+  if (onOrigin) {
+    try {
+      const got = await page.evaluate(
+        async ([u, ms]) => {
+          const r = await fetch(u, { credentials: 'include', signal: AbortSignal.timeout(ms) });
+          if (!r.ok) return { status: r.status };
+          const a = new Uint8Array(await r.arrayBuffer());
+          let s = '';
+          for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode(...a.subarray(i, i + 0x8000));
+          return { b64: btoa(s) };
+        },
+        [url, FETCH_TIMEOUT_MS] as const,
+      );
+      if ('status' in got) return `the site answered HTTP ${got.status} when the PDF's bytes were requested; retry shortly`;
+      const bytes = new Uint8Array(Buffer.from(got.b64, 'base64'));
+      return isPdf(bytes) ? { bytes } : notPdf;
+    } catch {
+      // Server-authored only: a caught message is page-influenced and has no place in `error`.
+      return 'the request for the PDF\'s bytes failed or timed out';
+    }
+  }
+  log('PDF bytes: the page is not on the PDF\'s origin, so they are read over Node\'s https, outside the browser');
+  try {
+    const again = await page.context().request.get(url, {
       timeout: FETCH_TIMEOUT_MS,
     });
     if (!again.ok()) return `the site answered HTTP ${again.status()} when the PDF's bytes were requested; retry shortly`;
     const bytes = new Uint8Array(await again.body());
-    return isPdf(bytes) ? bytes : 'the response was labelled a PDF but its bytes are not one';
+    return isPdf(bytes) ? { bytes, viaNode: true } : notPdf;
   } catch {
-    // Server-authored only: a caught message is page-influenced and has no place in `error`.
     return 'the request for the PDF\'s bytes failed or timed out';
   }
 }
+
+/** Said on a PDF whose bytes were read outside the browser (pdfBytes). Constant text. */
+const PDF_VIA_NODE_NOTE =
+  "the PDF's bytes were read over Node's https, outside the browser's network stack, because the page was not " +
+  "on the PDF's origin; a site that checks for a real browser may refuse that";
 
 /**
  * Chromium's net errors for a network, DNS or connection failure: the request never

@@ -794,3 +794,26 @@ test('web_fetch: a window whose real Chrome is refused too is remembered and nev
   assert.match(again.error, /No window was opened/);
   fs.rmSync(refusalsPath(), { force: true });
 });
+
+// Fixture (iii), pdf-needs-chrome: the PDF's bytes only for a request carrying Chrome's
+// own client hints. Its bytes used to be re-fetched over Node's https (no sec-ch-ua), which
+// this host refuses; they now come from inside the page, over Chrome's stack (DIAGNOSIS §4).
+test('web_fetch: a PDF whose host refuses non-Chrome clients is read over Chrome\'s own stack', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  t.after(async () => {
+    await wall.close();
+    await closeBrowser();
+  });
+  const url = `${wall.base}/pdf-needs-chrome/doc.pdf`;
+  // Through Node, as the bytes used to be fetched: refused.
+  assert.equal((await fetch(url)).status, 403, 'the fixture refuses a request without sec-ch-ua');
+  const before = wall.hits.length;
+  const r = await fetchUrl({ url });
+  assert.equal(r.fetchStatus, 'ok', r.error);
+  assert.equal(r.contentType, 'pdf');
+  assert.match(r.text, /Cascadia tide gauge/);
+  assert.doesNotMatch(r.note ?? '', /outside the browser/, 'never read over Node here');
+  const hits = wall.hits.slice(before).filter((h) => h.path === '/pdf-needs-chrome/doc.pdf');
+  assert.ok(hits.length >= 1);
+  for (const h of hits) assert.ok(h.headers['sec-ch-ua'], 'every request for the PDF came from Chrome');
+});
