@@ -54,7 +54,8 @@ test('real chromium: a localhost 302 chain still reaches /c', { skip: !BROWSER_T
   // Isolate the stealth profile the way test-browser-lifecycle.mjs does, so this
   // never contends for the developer's real ~/.cache/playwright-mcp SingletonLock.
   const cacheAtStart = process.env.XDG_CACHE_HOME;
-  process.env.XDG_CACHE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-redirect-'));
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-redirect-'));
+  process.env.XDG_CACHE_HOME = cacheDir;
   const { fetchUrl } = await import('../dist/tools/web-fetch.js');
   const S = redirectServer({
     '/a': '/b',
@@ -75,5 +76,6 @@ test('real chromium: a localhost 302 chain still reaches /c', { skip: !BROWSER_T
     await closeBrowser().catch(() => {});
     if (cacheAtStart === undefined) delete process.env.XDG_CACHE_HOME;
     else process.env.XDG_CACHE_HOME = cacheAtStart;
+    fs.rmSync(cacheDir, { recursive: true, force: true });
   }
 });

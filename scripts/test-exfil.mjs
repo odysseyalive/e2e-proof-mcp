@@ -22,6 +22,7 @@ if (!process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR) {
 
 // Isolate config dirs BEFORE importing — secretInventory reads them at call time.
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-exfil-'));
+process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
 process.env.E2E_PROOF_MCP_SESSIONS = path.join(TMP, 'sessions');
 process.env.E2E_PROOF_MCP_SECRETS = path.join(TMP, 'secrets.env');
 fs.writeFileSync(process.env.E2E_PROOF_MCP_SECRETS, 'API_TOKEN=sk-live-9f3a2b7c1d\nPIN=1234\n');

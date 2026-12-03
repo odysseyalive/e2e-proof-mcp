@@ -38,7 +38,16 @@ const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLA
  * it cannot (Windows without Developer Mode or elevation).
  */
 const NO_SYMLINKS = symlinkSkipReason();
-const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `pwmcp-${name}-`));
+/** Every dir tmp() makes, removed by its recorded path once the file's tests are done. */
+const made = [];
+const tmp = (name) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pwmcp-${name}-`));
+  made.push(dir);
+  return dir;
+};
+test.after(() => {
+  for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 // The browser_* browser must wear the same disguise as web_fetch. Without it a
 // session captured by attach mode replayed as `HeadlessChrome` with

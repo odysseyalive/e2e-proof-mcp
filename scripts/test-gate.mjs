@@ -20,13 +20,15 @@ const HOOKS = path.join(SKILL, 'hooks');
 const GATE_REL = '.claude/skills/test-suite/lib/gate.mjs';
 
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gate-')));
-for (const d of ['home', 'cache', 'config', 'state']) fs.mkdirSync(path.join(TMP, d));
+for (const d of ['home', 'cache', 'config', 'state', 'tmp']) fs.mkdirSync(path.join(TMP, d));
 const ENV = {
   ...process.env,
   HOME: path.join(TMP, 'home'),
   XDG_CACHE_HOME: path.join(TMP, 'cache'),
   XDG_CONFIG_HOME: path.join(TMP, 'config'),
   XDG_STATE_HOME: path.join(TMP, 'state'),
+  // The CI sample's `mktemp -d` and every other child's temp land inside TMP, removed below.
+  TMPDIR: path.join(TMP, 'tmp'),
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: path.join(TMP, 'gitconfig'),
   GIT_AUTHOR_NAME: 'gate test',
