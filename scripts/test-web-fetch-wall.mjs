@@ -45,7 +45,7 @@ const {
   WALL_NOTIFY_EVERY_MS,
 } = await import('../dist/tools/web-fetch.js');
 const { closeBrowser } = await import('../dist/browser.js');
-const { startWallServer } = await import('./fixtures/fake-wall-server.mjs');
+const { startWallServer, MARKER } = await import('./fixtures/fake-wall-server.mjs');
 const { BROWSER_CHANNEL } = await import('../dist/stealth.js');
 const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, rememberRefusal, forgetRefusal, REFUSAL_TTL_MS } =
   await import('../dist/wall-refusals.js');
@@ -846,4 +846,44 @@ test('web_fetch echo pins: no Headless brand, UA major equals the brand version,
   assert.ok(uaMajor, `a Chrome UA: ${ua}`);
   assert.equal(brandMajor, uaMajor, 'UA major equals the sec-ch-ua brand version');
   assert.match(h['accept-language'] ?? '', /\S/, 'Accept-Language is sent');
+});
+
+// engineering-security O2 review, F1: the in-page PDF fetch runs in the page's main world,
+// where the page can replace fetch and btoa. Nothing it returns may reach `error`, which sits
+// outside the quarantine: only an integer HTTP status in range, or a constant reason.
+test('web_fetch: a page that spoofs the in-page PDF fetch gets only server text into error', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  t.after(async () => {
+    await wall.close();
+    await closeBrowser();
+  });
+  for (const mode of ['spoof-status', 'spoof-huge', 'spoof-b64']) {
+    const r = await fetchUrl({ url: `${wall.base}/${mode}/report.pdf` });
+    assert.equal(r.fetchStatus, 'blocked', mode);
+    assert.equal(r.error, "no PDF text could be read: the request for the PDF's bytes failed or timed out", `${mode}: ${r.error}`);
+    assert.ok(!JSON.stringify(r).includes('PAGE-AUTHORED-MARKER'), `${mode}: the page's text is nowhere in the result`);
+    assert.doesNotMatch(r.error, /1000000000|1e9/);
+  }
+  assert.ok(MARKER.includes('PAGE-AUTHORED-MARKER'));
+});
+
+// engineering-lead O2 decision 3d: a PDF's bytes are capped on every path, with a constant reason.
+test('web_fetch: a PDF over the byte cap is refused with a constant reason', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  const prev = process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST;
+  process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST = '100'; // the sample PDF is 578 bytes
+  t.after(async () => {
+    if (prev === undefined) delete process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST;
+    else process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST = prev;
+    await wall.close();
+    await closeBrowser();
+  });
+  const r = await fetchUrl({ url: `${wall.base}/pdf-needs-chrome/doc.pdf` });
+  assert.equal(r.fetchStatus, 'blocked');
+  assert.equal(r.error, 'no PDF text could be read: the PDF is larger than 50 MB, the most web_fetch reads');
+  assert.equal(r.text, '');
+  // The test knob can only lower the cap: a huge value leaves 50 MB in force.
+  process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST = String(10 * 1024 ** 3);
+  const ok = await fetchUrl({ url: `${wall.base}/pdf-needs-chrome/doc.pdf?again=1` });
+  assert.equal(ok.fetchStatus, 'ok', ok.error);
 });

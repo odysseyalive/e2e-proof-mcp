@@ -1022,8 +1022,10 @@ function isPdf(bytes: Uint8Array): boolean {
  * on either path before this, and none is added.
  */
 async function pdfBytes(page: Page, resp: Response): Promise<{ bytes: Uint8Array; viaNode?: true } | string> {
+  const cap = pdfMaxBytes();
   const body = await resp.body().catch(() => undefined);
-  if (body && isPdf(body)) return { bytes: new Uint8Array(body) };
+  // Only the document itself counts against the cap: Chrome's viewer stub is not it.
+  if (body && isPdf(body)) return body.length > cap ? PDF_TOO_LARGE : { bytes: new Uint8Array(body) };
   const url = resp.url();
   let onOrigin = false;
   try {
@@ -1032,39 +1034,76 @@ async function pdfBytes(page: Page, resp: Response): Promise<{ bytes: Uint8Array
     /* an unparseable page url is not on the PDF's origin */
   }
   const notPdf = 'the response was labelled a PDF but its bytes are not one';
+  const failed = 'the request for the PDF\'s bytes failed or timed out';
   if (onOrigin) {
+    // The PAGE's main world: the page can replace fetch, btoa or anything else this
+    // calls, so everything that comes back is page-authored until checked. Only an
+    // HTTP status in range and a base64 string are taken; anything else is the
+    // constant `failed`, and nothing the page returned is ever put in a sentence.
+    let got: unknown;
     try {
-      const got = await page.evaluate(
-        async ([u, ms]) => {
+      got = await page.evaluate(
+        async ([u, ms, max]) => {
           const r = await fetch(u, { credentials: 'include', signal: AbortSignal.timeout(ms) });
           if (!r.ok) return { status: r.status };
+          if (Number(r.headers.get('content-length')) > max) return { tooLarge: true };
           const a = new Uint8Array(await r.arrayBuffer());
+          if (a.length > max) return { tooLarge: true };
           let s = '';
           for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode(...a.subarray(i, i + 0x8000));
           return { b64: btoa(s) };
         },
-        [url, FETCH_TIMEOUT_MS] as const,
+        [url, FETCH_TIMEOUT_MS, cap] as const,
       );
-      if ('status' in got) return `the site answered HTTP ${got.status} when the PDF's bytes were requested; retry shortly`;
-      const bytes = new Uint8Array(Buffer.from(got.b64, 'base64'));
-      return isPdf(bytes) ? { bytes } : notPdf;
     } catch {
       // Server-authored only: a caught message is page-influenced and has no place in `error`.
-      return 'the request for the PDF\'s bytes failed or timed out';
+      return failed;
     }
+    const out = (got ?? {}) as { status?: unknown; tooLarge?: unknown; b64?: unknown };
+    if (out.tooLarge === true) return PDF_TOO_LARGE;
+    if (out.status !== undefined) return isHttpStatus(out.status) ? pdfHttpError(out.status) : failed;
+    if (typeof out.b64 !== 'string' || out.b64.length > Math.ceil(cap / 3) * 4) return failed;
+    const bytes = new Uint8Array(Buffer.from(out.b64, 'base64'));
+    return isPdf(bytes) ? { bytes } : notPdf;
   }
   log('PDF bytes: the page is not on the PDF\'s origin, so they are read over Node\'s https, outside the browser');
   try {
     const again = await page.context().request.get(url, {
       timeout: FETCH_TIMEOUT_MS,
     });
-    if (!again.ok()) return `the site answered HTTP ${again.status()} when the PDF's bytes were requested; retry shortly`;
+    if (!again.ok()) return pdfHttpError(again.status());
+    if (Number(again.headers()['content-length']) > cap) return PDF_TOO_LARGE;
     const bytes = new Uint8Array(await again.body());
+    if (bytes.length > cap) return PDF_TOO_LARGE;
     return isPdf(bytes) ? { bytes, viaNode: true } : notPdf;
   } catch {
-    return 'the request for the PDF\'s bytes failed or timed out';
+    return failed;
   }
 }
+
+/** An integer HTTP status, 100-599: the only page-world value pdfBytes puts in a sentence. */
+function isHttpStatus(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599;
+}
+
+const pdfHttpError = (status: number) =>
+  `the site answered HTTP ${status} when the PDF's bytes were requested; retry shortly`;
+
+/**
+ * The most a PDF's bytes may be, on every path (navigation body, in-page fetch,
+ * Node). 50 MB: far past any paper or report a research fetch reads (journal PDFs
+ * run to a few MB, a scanned book to tens), and short of what base64 over CDP plus
+ * a renderer string can carry before memory, not the site, decides the outcome.
+ */
+export const PDF_MAX_BYTES = 50 * 1024 * 1024;
+
+/** PDF_MAX_BYTES, which a test may only LOWER (PWMCP_PDF_MAX_BYTES_FOR_TEST). */
+function pdfMaxBytes(): number {
+  const lower = Number(process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST);
+  return Number.isInteger(lower) && lower > 0 ? Math.min(lower, PDF_MAX_BYTES) : PDF_MAX_BYTES;
+}
+
+const PDF_TOO_LARGE = `the PDF is larger than ${PDF_MAX_BYTES / (1024 * 1024)} MB, the most web_fetch reads`;
 
 /** Said on a PDF whose bytes were read outside the browser (pdfBytes). Constant text. */
 const PDF_VIA_NODE_NOTE =

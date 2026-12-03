@@ -29,7 +29,7 @@ fs.writeFileSync(
   'DEMO_USER=demo\nDEMO_PASS=secret\nDEMO_BADPASS=wrong\n',
 );
 
-const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, challengeVerdict, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
+const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, challengeVerdict, readOutVerdict, readOutDue, MIN_READOUT_GAP_MS, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
   await import('../dist/tools/session.js');
 const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
   await import('../dist/secrets.js');
@@ -682,6 +682,42 @@ test('challenge: a 403 or 429 with nothing to solve is the real Chrome refused; 
   assert.equal(challengeVerdict(403, CAPTCHA_403, 'Please verify you are human.'), 'wall');
   // A 200 page that still shows challenge prose is not cleared either.
   assert.equal(challengeVerdict(200, CAPTCHA_403, 'Please verify you are human.'), 'wall');
+});
+
+// engineering-security O2 review, F2: a read-out whose reads failed decides nothing. A
+// failed content() during a solve's reload used to read as a refusal (window closed, 7-day
+// record), and a failed status read as a 200 (a worthless jar saved).
+test('challenge read-out: a failed or spoofed read is a wall, read again; never blocked, never cleared', () => {
+  const url = 'https://docs.example.com/guide';
+  const page = '<html><head><title>Guide</title></head><body><p>' + 'Real text. '.repeat(200) + '</p></body></html>';
+  assert.equal(readOutVerdict(200, page, url), 'cleared');
+  assert.equal(readOutVerdict(403, ODD_TITLE_403, url), 'blocked');
+  assert.equal(readOutVerdict(429, ODD_TITLE_403, url), 'rate-limited');
+  // The status read failed, or the page's main world rewrote performance.
+  for (const status of [undefined, 0, null, '403', '200', 403.5, 99, 600, 1e9, NaN, { s: 403 }]) {
+    assert.equal(readOutVerdict(status, page, url), 'wall', `status ${String(status)}`);
+    assert.equal(readOutVerdict(status, ODD_TITLE_403, url), 'wall', `status ${String(status)}`);
+  }
+  // content() failed (the solve is reloading the page).
+  assert.equal(readOutVerdict(403, undefined, url), 'wall');
+  assert.equal(readOutVerdict(200, undefined, url), 'wall');
+});
+
+// engineering-security O2 review, 3e3: the url/title key is the page's to change, so the
+// gap between read-outs (CDP attaches) is bounded whatever the page does.
+test('challenge read-out: at most one attach per MIN_READOUT_GAP_MS, and the same page not for 30s', () => {
+  assert.ok(MIN_READOUT_GAP_MS >= 5_000);
+  const t0 = 1_000_000;
+  assert.equal(readOutDue(undefined, 'a', t0), true);
+  const last = { key: 'a', at: t0 };
+  // A page that changes its title every second cannot drive an attach inside the gap.
+  for (let dt = 0; dt < MIN_READOUT_GAP_MS; dt += 1000) assert.equal(readOutDue(last, `title-${dt}`, t0 + dt), false);
+  assert.equal(readOutDue(last, 'b', t0 + MIN_READOUT_GAP_MS), true);
+  // The same page is read again only after 30s.
+  assert.equal(readOutDue(last, 'a', t0 + MIN_READOUT_GAP_MS), false);
+  assert.equal(readOutDue(last, 'a', t0 + 30_000), true);
+  // A read-out that found no page (key '') paces the next one too.
+  assert.equal(readOutDue({ key: '', at: t0 }, 'a', t0 + 1000), false);
 });
 
 // Fixture (i), end to end: a real headless Chromium (scripts/fixtures/headless-chrome.mjs)

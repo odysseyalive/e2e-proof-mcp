@@ -1514,25 +1514,53 @@ function processAlive(pid: number): boolean {
 
 /** A page read out as still walled is looked at again once it changes, or after this long. */
 const REVERIFY_MS = 30_000;
+/**
+ * The least time between two read-outs of one window, whatever the page does. The
+ * url/title key above is the page's to change, so a page that rewrites its title
+ * every second must not be able to drive a CDP attach every two.
+ */
+export const MIN_READOUT_GAP_MS = 5_000;
+
+/**
+ * Whether the poll may hand a page to another read-out: not within
+ * MIN_READOUT_GAP_MS of the last one, and not the same url and title as the last
+ * one within REVERIFY_MS. Pure, for the tests.
+ */
+export function readOutDue(last: { key: string; at: number } | undefined, key: string, now: number): boolean {
+  if (!last) return true;
+  if (now - last.at < MIN_READOUT_GAP_MS) return false;
+  return last.key !== key || now - last.at >= REVERIFY_MS;
+}
+
+/**
+ * The verdict on one read-out, from what the attach could read. Both values come
+ * from the page, through reads that can fail (a solve reloading the page destroys
+ * the context mid-read), so a read that failed, or a status that is not an integer
+ * HTTP status 100-599 (the page's main world can rewrite `performance`), decides
+ * nothing: it is 'wall', read again later. Never 'blocked', which closes the
+ * human's window and remembers a refusal, and never 'cleared', which saves a jar.
+ */
+export function readOutVerdict(status: unknown, html: string | undefined, url: string): ReturnType<typeof challengeVerdict> {
+  if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return 'wall';
+  if (html === undefined) return 'wall';
+  return challengeVerdict(status, html, extractReadable(html, url).text);
+}
 
 /**
  * Wait until the challenge window shows the target page cleared by title and path
  * (the passive /json/list poll), then attach once and read what that page really is:
  * its main-frame status, from the navigation's own timing entry (no request is
- * sent), and its HTML, through challengeVerdict. Returns the attached browser for the
+ * sent), and its HTML, through readOutVerdict. Returns the attached browser for the
  * read-out when cleared. Throws RefusedInRealBrowserError when the real Chrome is
- * refused too. A page that still carries a challenge is detached from and waited on
- * again, and read again only once its url or title changes, or after REVERIFY_MS
- * (a solve that reloads under the same title).
+ * refused too. A page that still carries a challenge, or that could not be read, is
+ * detached from and waited on again (readOutDue paces the next read-out).
  */
 async function waitChallengeCleared(port: number, targetUrl: string, w: AttachWait): Promise<Browser> {
   const end = deadlineOf(w.wait);
-  let seen: { key: string; at: number } | undefined;
+  let last: { key: string; at: number } | undefined;
   for (;;) {
     const wait: WaitBudget = end === Infinity ? w.wait : { deadline: 'capped', ms: Math.max(1, end - Date.now()) };
-    await pollAttachedChallenge(port, targetUrl, { ...w, wait }, (p) =>
-      seen !== undefined && seen.key === `${p.url}\n${p.title}` && Date.now() - seen.at < REVERIFY_MS,
-    );
+    await pollAttachedChallenge(port, targetUrl, { ...w, wait }, (p) => !readOutDue(last, `${p.url}\n${p.title}`, Date.now()));
     const cdp = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
     let verdict: ReturnType<typeof challengeVerdict> = 'wall';
     let key = '';
@@ -1541,14 +1569,12 @@ async function waitChallengeCleared(port: number, targetUrl: string, w: AttachWa
         const url = page.url();
         const title = await page.title().catch(() => '');
         if (!challengeCleared(url, targetUrl, title)) continue;
-        // A string, so this file needs no DOM types. 0 (unknown) reads as a 200.
-        const status = Number(
-          await page
-            .evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0")
-            .catch(() => 0),
-        );
-        const html = await page.content().catch(() => '');
-        verdict = challengeVerdict(status || 200, html, extractReadable(html, url).text);
+        // A string, so this file needs no DOM types. A failed read is undefined: no verdict.
+        const status: unknown = await page
+          .evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus")
+          .catch(() => undefined);
+        const html = await page.content().catch(() => undefined);
+        verdict = readOutVerdict(status, html, url);
         key = `${url}\n${title}`;
         break;
       }
@@ -1559,7 +1585,7 @@ async function waitChallengeCleared(port: number, targetUrl: string, w: AttachWa
     if (verdict === 'cleared') return cdp;
     await cdp.close().catch(() => {}); // detaches only; the human's window stays
     if (verdict !== 'wall') throw new RefusedInRealBrowserError(verdict);
-    seen = { key, at: Date.now() };
+    last = { key, at: Date.now() };
   }
 }
 
