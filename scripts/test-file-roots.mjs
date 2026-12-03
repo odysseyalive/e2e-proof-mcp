@@ -644,6 +644,26 @@ test('output dir: an override that is /, home, or holds the sessions, a profile 
       assert.ok(roots.includes(def), `${bad}: the default leaf is the root`);
     }
     assert.ok(said.some((l) => /ignoring E2E_PROOF_MCP_OUTPUT_DIR/.test(l) && l.includes(path.join(w.top, 'vault'))), `said on stderr: ${said}`);
+    // F5: inside a dir that holds browser profiles (cookie databases): refused too.
+    for (const bad of [
+      path.join(w.top, 'c2', 'e2e-proof-mcp', 'profile', 'Default'),
+      path.join(w.top, 'c2', 'e2e-proof-mcp', 'login-profiles', 'site'),
+      path.join(w.top, 'c2', 'e2e-proof-mcp', 'read-profiles', 'x'),
+      path.join(w.top, 'c2', 'playwright-mcp', 'profile', 'Default'),
+      path.join(w.top, 'lp', 'login', 'site'), // under the LOGIN_PROFILES override
+      path.join(w.top, 'reg', 'ms-playwright', 'mcp-chrome-abc1234'), // a registry pool profile
+    ]) {
+      process.env.E2E_PROOF_MCP_OUTPUT_DIR = bad;
+      assert.match(overrideRefusal(bad) ?? '', /inside .*browser profiles/, `${bad} is refused as inside a profile dir`);
+      assert.equal(outputDir(w.project), def, `${bad}: upstream gets the default leaf`);
+      assert.ok(!allowedRoots('stdio', w.env).includes(realLanding(bad) ?? bad), `${bad}: not a root`);
+    }
+    // F6: an ancestor of home, not only home itself.
+    const home = realLanding(os.homedir()) ?? os.homedir();
+    assert.match(overrideRefusal(path.dirname(home)) ?? '', /home directory/, 'the parent of home is refused');
+    // A subfolder of the sessions dir adds no session file to the roots: still accepted.
+    const underSessions = path.join(w.top, 'vault', 'sessions', 'out');
+    assert.equal(overrideRefusal(underSessions), null, 'a subfolder of the sessions dir is accepted');
     // Beside them, not over them: accepted.
     const fine = path.join(w.top, 'vault-out');
     process.env.E2E_PROOF_MCP_OUTPUT_DIR = fine;

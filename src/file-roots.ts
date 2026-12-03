@@ -146,11 +146,13 @@ export function defaultOutputDir(cwd: string = process.cwd()): string {
 }
 
 /**
- * The dirs an output-dir override may not be, nor be an ancestor of: what holds
- * saved sessions, browser profiles and this server's state. Read per call, so
- * every override env the user set is honoured.
+ * The dirs an output-dir override may not be, nor be an ancestor of. `profiles`
+ * hold cookie databases, so an override may not sit inside one either; `others`
+ * (the sessions dirs and the state roots) may hold an override in a subfolder,
+ * since that adds no file of theirs to the roots. Read per call, so every
+ * override env the user set is honoured.
  */
-function heldDirs(): string[] {
+function heldDirs(): { profiles: string[]; others: string[] } {
   let registry: string | undefined;
   try {
     registry = createRequire(import.meta.url)('playwright-core/lib/coreBundle').registry.registryDirectory;
@@ -158,15 +160,14 @@ function heldDirs(): string[] {
     /* no playwright-core: no registry to protect */
   }
   const cache = cacheBase();
-  return [
-    ...sessionsDirs(),
-    ...stateRoots(cache),
-    ...stateRoots(configBase()),
+  const profiles = [
     ...['profile', 'login-profiles', 'read-profiles'].flatMap((d) => stateRoots(cache, d)),
     ...[env('LOGIN_PROFILES'), env('READ_PROFILES'), process.env.PWMCP_PROFILES_DIR_FOR_TEST, registry].filter(
       (d): d is string => !!d,
     ),
-  ].map((d) => path.resolve(d));
+  ];
+  const others = [...sessionsDirs(), ...stateRoots(cache), ...stateRoots(configBase())];
+  return { profiles: profiles.map((d) => path.resolve(d)), others: others.map((d) => path.resolve(d)) };
 }
 
 /** Why an override cannot be used, or null. Judged on where it really lands, symlinks followed. */
@@ -174,8 +175,14 @@ export function overrideRefusal(dir: string): string | null {
   const real = realLanding(dir) ?? dir;
   const home = realLanding(os.homedir()) ?? os.homedir();
   if (real === path.parse(real).root) return 'it is the filesystem root';
-  if (real === home) return 'it is the home directory';
-  for (const held of heldDirs()) {
+  if (inside(real, home)) return 'it is, or holds, the home directory';
+  const { profiles, others } = heldDirs();
+  for (const held of profiles) {
+    const h = realLanding(held) ?? held;
+    if (inside(real, h)) return `it is, or holds, ${held}`;
+    if (inside(h, real)) return `it is inside ${held}, which holds browser profiles`;
+  }
+  for (const held of others) {
     const h = realLanding(held) ?? held;
     if (inside(real, h)) return `it is, or holds, ${held}`;
   }
