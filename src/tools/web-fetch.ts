@@ -110,6 +110,15 @@ export interface FetchOptions {
 }
 
 /**
+ * Said wherever web_fetch's advice sends the caller to session_solve_challenge, which
+ * Claude Code may deny without an allow rule (README § Session tool permissions).
+ * Constant, server-authored text: no page or URL text goes in it.
+ */
+const SOLVE_PERMISSION_HINT =
+  'If Claude Code denies session_solve_challenge, the user can add the allow rule ' +
+  'mcp__e2e-proof-mcp__session_solve_challenge (README § Session tool permissions).';
+
+/**
  * Render + extract, getting past a bot wall with the human's help. Never throws
  * into the caller — failures come back as a FetchResult with an error and a
  * best-effort fetchStatus.
@@ -181,7 +190,8 @@ export async function fetchUrl(
       ...first,
       error:
         'a bot check was returned instead of page content, and there is no display here to open the ' +
-        'window a human clears it in. Clear it from a machine with a screen using session_solve_challenge.',
+        'window a human clears it in. Clear it from a machine with a screen using session_solve_challenge. ' +
+        SOLVE_PERMISSION_HINT,
     };
   }
 
@@ -571,7 +581,8 @@ export function sessionWallAdvice(session: string, wall: string | undefined, can
     ? 'For a public page, retry web_fetch without `session`: that read uses the shared profile, opens a window ' +
       `for the human to clear the wall, and saves the clearance as ${wall ? `"${wall}"` : '"wall-<host>"'} for later fetches.`
     : 'For a public page, retry web_fetch without `session`; a wall there needs a window for the human, which ' +
-      'cannot open from here (no display, or not the local surface), so clear it with session_solve_challenge on a machine with a screen.';
+      'cannot open from here (no display, or not the local surface), so clear it with session_solve_challenge on a machine with a screen. ' +
+      SOLVE_PERMISSION_HINT;
   return (
     `Session ${name} was turned away by the site's bot manager. The login may still be good: this read ` +
     "replays the session's bot-manager cookies from a headless browser, and the site may have flagged them. " +
@@ -878,7 +889,8 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
           (opts.session
             ? (wallAdvice ?? `Session "${opts.session}" did not get past it; its clearance may have lapsed.`)
             : 'Have the human clear it once with ' +
-              'session_solve_challenge({name, url}), then retry with web_fetch({url, session: name})');
+              'session_solve_challenge({name, url}), then retry with web_fetch({url, session: name}). ' +
+              SOLVE_PERMISSION_HINT);
       }
       if (opts.links) {
         const leads = harvestLinks(html, finalUrl, linkScope);

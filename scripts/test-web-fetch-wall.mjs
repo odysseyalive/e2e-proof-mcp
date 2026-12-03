@@ -47,7 +47,12 @@ const { closeBrowser } = await import('../dist/browser.js');
 const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, rememberRefusal, forgetRefusal, REFUSAL_TTL_MS } =
   await import('../dist/wall-refusals.js');
 
-const WALL = '<html><body>Please enable JavaScript to view the page content.Your support ID is: 1.</body></html>';
+// Every piece of advice that sends the caller to session_solve_challenge also says how
+// to let it run where Claude Code denies it (2026-12-03, run session-perm-20261203 E4).
+const SOLVE_PERMISSION_HINT =
+  /If Claude Code denies session_solve_challenge, the user can add the allow rule mcp__e2e-proof-mcp__session_solve_challenge \(README § Session tool permissions\)\./;
+
+const WALL ='<html><body>Please enable JavaScript to view the page content.Your support ID is: 1.</body></html>';
 const PAGE =
   '<html><head><title>Results</title></head><body><table><tr><td>PICTURE THIS PRODUCTION SERVICES, INC.</td></tr></table>' +
   `<p>${'Registry row. '.repeat(20)}</p></body></html>`;
@@ -83,6 +88,9 @@ test('a wall in front of a named session says what happened and both ways back i
   assert.doesNotMatch(b, /opens a window/);
   assert.match(b, /cannot open from here/);
   assert.match(b, /session_solve_challenge/);
+  assert.match(b, SOLVE_PERMISSION_HINT);
+  // Where the window can open, the caller is not sent to session_solve_challenge.
+  assert.doesNotMatch(a, /session_solve_challenge/);
 });
 
 // eBay /itm/, 2026-11-24: the human's Chrome loaded the page, the window saved, the
@@ -401,6 +409,8 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     const r = await fetchUrl({ url: `${base}/a` }, { trust: 'cloud' });
     assert.equal(r.fetchStatus, 'blocked');
     assert.match(r.error, /F5 BIG-IP/);
+    assert.match(r.error, /session_solve_challenge\(\{name, url\}\), then retry with web_fetch\(\{url, session: name\}\)\. /);
+    assert.match(r.error, SOLVE_PERMISSION_HINT);
   });
 
   await t.test('no display: blocked with a reason, no window', async () => {
@@ -408,7 +418,10 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     delete process.env.WAYLAND_DISPLAY;
     const r = await fetchUrl({ url: `${base}/b` }, { trust: 'stdio' });
     assert.equal(r.fetchStatus, 'blocked');
-    if (process.platform === 'linux') assert.match(r.error, /no display/);
+    if (process.platform === 'linux') {
+      assert.match(r.error, /no display/);
+      assert.match(r.error, SOLVE_PERMISSION_HINT);
+    }
   });
 
   await t.test('a window waiting on the human is awaiting-human, first open and busy alike; the clear is reused', async () => {
