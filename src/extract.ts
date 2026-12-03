@@ -12,6 +12,8 @@
 import { JSDOM } from 'jsdom';
 import { Readability } from '@mozilla/readability';
 
+import { registrableDomain } from './exfil.js';
+
 export type FetchStatus =
   | 'ok'
   | 'paywall'
@@ -696,11 +698,14 @@ export function extractListing(html: string, url: string): ListingEntry[] {
   // Most pages are neither: skip the second parse.
   if (!html.includes('<shreddit-post') && !html.includes('search-post-unit')) return [];
   const doc = parseHtml(html, url);
-  const posts = shredditPosts(doc, url);
+  const posts = shredditPosts(doc, url).slice(0, MAX_LISTING);
   // Two or more: a post's own page carries one <shreddit-post>, itself, and keeps its body.
   if (posts.length >= 2 && !posts.some((p) => samePage(p.url, url))) return posts;
-  return searchUnits(doc, url);
+  return searchUnits(doc, url).slice(0, MAX_LISTING);
 }
+
+/** At most this many entries, as extractLinkIndex caps its lines: a page cannot make the body unbounded. */
+const MAX_LISTING = 300;
 
 /** A listing as the body text: one block per post, a labelled field per line, so no title can split a field. */
 export function formatListing(entries: ListingEntry[]): string {
@@ -788,6 +793,14 @@ function listingEntry(
     return undefined;
   }
   if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return undefined;
+  // A permalink with user:pass@ in it is no post's address; and a post on this
+  // listing lives on the listing's own site, so another site's URL is not one.
+  if (abs.username || abs.password) return undefined;
+  try {
+    if (registrableDomain(abs.hostname) !== registrableDomain(new URL(pageUrl).hostname)) return undefined;
+  } catch {
+    return undefined;
+  }
   const entry: ListingEntry = { title: t, url: abs.toString() };
   const date = isoDate(more.date);
   if (date) entry.date = date;

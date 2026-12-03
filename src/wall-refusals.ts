@@ -125,7 +125,9 @@ function writeRecords(records: Records, now: number): void {
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     ownerOnlyDir(path.dirname(file));
-    fs.writeFileSync(tmp, JSON.stringify({ refusals: Object.fromEntries(live) }), { mode: 0o600 });
+    // A fresh file, never one already at that name (a planted symlink is not followed).
+    fs.rmSync(tmp, { force: true });
+    fs.writeFileSync(tmp, JSON.stringify({ refusals: Object.fromEntries(live) }), { mode: 0o600, flag: 'wx' });
     ownerOnlyFile(tmp);
     fs.renameSync(tmp, file);
   } catch {

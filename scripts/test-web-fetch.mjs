@@ -607,6 +607,24 @@ test('listing: an article, a post\'s own page, and a sign-in page with post link
   assert.deepEqual(extractListing('<shreddit-post', 'not a url'), []);
 });
 
+// engineering-security, 2026-12-03: entries kept user:pass@ and other sites' URLs, uncapped.
+test('listing: only the listing site\'s own http(s) permalinks, never one with credentials, at most 300', () => {
+  const post = (href, i) => `<shreddit-post post-title="Synthetic ${i}" permalink="${href}" author="example-${i}"></shreddit-post>`;
+  const page = [
+    'https://user:pass@www.reddit.com/r/x/comments/c1/a/',
+    'https://evil.example/r/x/comments/c2/b/',
+    'https://old.reddit.com/r/x/comments/c3/c/',
+    '/r/x/comments/c4/d/',
+    'https://www.reddit.com.evil.example/r/x/comments/c5/e/',
+  ].map(post).join('');
+  assert.deepEqual(
+    extractListing(page, LISTING_URL).map((p) => p.url),
+    ['https://old.reddit.com/r/x/comments/c3/c/', 'https://www.reddit.com/r/x/comments/c4/d/'],
+  );
+  const many = Array.from({ length: 350 }, (_, i) => post(`/r/x/comments/m${i}/p/`, i)).join('');
+  assert.equal(extractListing(many, LISTING_URL).length, 300);
+});
+
 test('isoDate: the measured microsecond form, plain ISO, and junk that never throws', () => {
   assert.equal(isoDate('2026-12-03T19:58:03.340000+0000'), '2026-12-03T19:58:03.340Z');
   assert.equal(isoDate('2026-12-03T19:58:03.340000-0130'), '2026-12-03T21:28:03.340Z');

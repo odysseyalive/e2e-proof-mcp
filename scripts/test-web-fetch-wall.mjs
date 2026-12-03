@@ -660,6 +660,8 @@ test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-pa
     // canonicalUrl drops the trailing slash, so the request arrives without it.
     if (req.url?.replace(/\/$/, '') === '/r/examplesub/new') return void res.end(fixture('reddit-listing.html'));
     if (req.url === '/article') return void res.end(fixture('article-byline.html'));
+    // A read that comes back as content would roll this cookie into a session's jar.
+    if (req.url === '/search-page') return void res.setHeader('set-cookie', 'roll=2; Path=/').end(fixture('reddit-search.html'));
     if (req.url === '/empty') return void res.end('<html><head><title>Shop</title></head><body><div id="app"></div></body></html>');
     if (req.url === '/gone') return void res.writeHead(410).end('<html><body><p>This listing has been removed for good.</p></body></html>');
     if (req.url === '/bad') return void res.writeHead(400).end('<html><body><p>The request could not be understood by the server.</p></body></html>');
@@ -691,6 +693,27 @@ test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-pa
     const plain = await fetchUrl({ url: `${base}/article` });
     assert.equal(plain.fetchStatus, 'ok');
     assert.equal(plain.note, undefined, 'an article is read as before');
+  });
+
+  // engineering-security, 2026-12-03: the search page classifies as a sign-in, and a
+  // listing turned it 'ok', so a lapsed session's logged-out jar was written back.
+  await t.test('a caller session on a listing that reads as a sign-in keeps its jar and its not-logged-in error', async () => {
+    fs.mkdirSync(sessions, { recursive: true });
+    const file = path.join(sessions, 'listjar.json');
+    const jar = JSON.stringify({
+      cookies: [{ name: 'sid', value: 'human', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
+      origins: [],
+    });
+    fs.writeFileSync(file, jar, { mode: 0o600 });
+    const r = await fetchUrl({ url: `${base}/search-page`, session: 'listjar' }, { trust: 'stdio' });
+    assert.equal(r.fetchStatus, 'login-wall');
+    assert.match(r.error, /session "listjar" is not logged in/);
+    assert.match(r.text, /Synthetic hiring post one/, 'the listing body is kept');
+    assert.equal(fs.readFileSync(file, 'utf8'), jar, 'no jar write-back');
+    // Read with no session, the same page is the listing.
+    const anon = await fetchUrl({ url: `${base}/search-page` });
+    assert.equal(anon.fetchStatus, 'ok', anon.error);
+    assert.match(anon.text, /\n\n3\. Synthetic freelance post three\n/);
   });
 
   await t.test('an empty 200 page is an error-page, with a server-authored error', async () => {

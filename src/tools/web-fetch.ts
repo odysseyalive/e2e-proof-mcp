@@ -645,6 +645,10 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
   // Whether the navigation got an answer. A throw before that never reached the
   // site, so it may be 'unreachable'; a throw after it reached one.
   let stage: RenderStage = 'navigating';
+  // What the classifier called an HTML page before a listing or a link index took
+  // the place of its text (below). The jar write-back is decided on this, never on
+  // the rewritten status: a sign-in page that also lists posts is still a sign-in.
+  let classified: FetchStatus | undefined;
   try {
     if (opts.session) {
       const file = sessionFilePath(opts.session);
@@ -791,6 +795,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
       // wall; this one opens no window, since there is nothing for a human to solve.
       const serverError = status >= 500 && fetchStatus !== 'blocked';
       if (serverError) fetchStatus = 'blocked';
+      classified = fetchStatus;
       let note: string | undefined;
       // A list of posts (src/extract.ts extractListing): one entry per post as the
       // body, never one post's text or a sign-up modal Readability picked instead.
@@ -822,6 +827,13 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
           note = 'index page: body is a "label | url" list of on-site links, not prose';
         }
       }
+      // A session the caller named that reads as signed out stays signed out, whatever
+      // body was recovered: it gets the "not logged in" error and no jar write-back.
+      // engineering-security, 2026-12-03: a lapsed session on a Reddit search page
+      // came back 'ok' and rolled the logged-out jar over the saved one. A `wall-`
+      // clearance has no login to lose, so the listing reads as content there.
+      const callerSession = opts.session && !opts.session.toLowerCase().startsWith(WALL_SESSION_PREFIX);
+      if (callerSession && classified === 'login-wall') fetchStatus = 'login-wall';
       // A body that really is empty: classifyHealth reads an empty text as "not
       // extracted", and the rescue above finds no links in a page with no text.
       if (fetchStatus === 'ok' && nearEmpty(readable.text)) fetchStatus = 'error-page';
@@ -878,7 +890,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
     if (!loaded) {
       result = withNote(result, `the page had not finished loading after ${FETCH_TIMEOUT_MS / 1000}s; this is what had rendered`);
     }
-    keepJar = jarWorthKeeping(result.fetchStatus);
+    keepJar = jarWorthKeeping(result.fetchStatus) && (classified === undefined || jarWorthKeeping(classified));
     if (opts.quality === 'research') result.appraisalRequested = true;
     // A failure is not cached: a wall must be seen again after a solve, and a
     // transient one (a 503, a half-loaded page) must not stick for five minutes.
