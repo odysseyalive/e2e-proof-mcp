@@ -533,7 +533,7 @@ test('proxy: a cwd in arguments._meta is refused before upstream, whatever its v
 // Upstream's default wrote <cwd>/.playwright-mcp into every project the server ran
 // in. Unnamed outputs now go under the cache, one leaf per workspace.
 
-test('output dir: under the cache by workspace hash, a root of its own, and never over the sessions or profiles', () => {
+test('output dir: under the cache by workspace hash, a root of its own, and never over the sessions or profiles', async () => {
   const w = world();
   const prev = process.env.XDG_CACHE_HOME;
   process.env.XDG_CACHE_HOME = path.join(w.top, 'cache');
@@ -546,9 +546,22 @@ test('output dir: under the cache by workspace hash, a root of its own, and neve
     assert.ok(allowedRoots('stdio', w.env).includes(dir), 'a root, so a file saved there can be read back');
     assert.equal(pathRefusal(path.join(dir, 'page.yml'), 'stdio', w.env), null);
     assert.ok(!allowedRoots('stdio', w.env).includes(path.join(w.project, '.playwright-mcp')), 'the old in-project dir is no root');
-    for (const other of ['sessions', 'profiles', 'browsers', 'output']) {
-      const sib = path.join(w.top, 'cache', 'e2e-proof-mcp', other);
-      assert.ok(dir === sib || !sib.startsWith(dir), `${other} is not under the output dir`);
+    // The real secret-holding dirs, at their defaults under the same fixture bases:
+    // none may be the output dir, under it, or share its string prefix.
+    const { sessionsDir } = await import('../dist/secrets.js');
+    const { upstreamProfileDir } = await import('../dist/upstream.js');
+    const overrides = ['E2E_PROOF_MCP_SESSIONS', 'PLAYWRIGHT_MCP_SESSIONS', 'PWMCP_PROFILES_DIR_FOR_TEST', 'XDG_CONFIG_HOME'];
+    const kept = Object.fromEntries(overrides.map((k) => [k, process.env[k]]));
+    for (const k of overrides) delete process.env[k];
+    process.env.XDG_CONFIG_HOME = path.join(w.top, 'config');
+    try {
+      for (const held of [sessionsDir(), upstreamProfileDir(), path.dirname(upstreamProfileDir())])
+        assert.ok(held !== dir && !held.startsWith(dir), `${held} is not the output dir ${dir} nor under it`);
+    } finally {
+      for (const k of overrides) {
+        if (kept[k] === undefined) delete process.env[k];
+        else process.env[k] = kept[k];
+      }
     }
   } finally {
     if (prev === undefined) delete process.env.XDG_CACHE_HOME;
@@ -563,7 +576,7 @@ test('output dir: E2E_PROOF_MCP_OUTPUT_DIR wins, PLAYWRIGHT_MCP_OUTPUT_DIR (upst
     assert.equal(outputDir(w.project), path.join(w.top, 'old-name'));
     process.env.E2E_PROOF_MCP_OUTPUT_DIR = path.join(w.top, 'new-name');
     assert.equal(outputDir(w.project), path.join(w.top, 'new-name'));
-    assert.ok(allowedRoots('stdio', { ...w.env }).includes(path.join(w.top, 'new-name')) || true);
+    assert.ok(allowedRoots('stdio', { ...w.env }).includes(path.join(w.top, 'new-name')), 'the override is a root even before it exists');
     process.env.E2E_PROOF_MCP_OUTPUT_DIR = 'out';
     assert.equal(outputDir(w.project), path.join(w.project, 'out'));
     fs.mkdirSync(path.join(w.top, 'new-name'));
