@@ -33,7 +33,7 @@
     "@types/jsdom": "28.0.3",
     "@types/node": "20.19.42",
     "tsx": "4.23.15",
-    "typescript": "5.9.3"
+    "typescript": "7.0.2"
   },
   "engines": {
     "node": ">=22.13.0"
