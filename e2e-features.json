@@ -100,6 +100,17 @@
               "file": "scripts/test-server-isolation.mjs"
             }
           ]
+        },
+        {
+          "id": "browser.tmpdir-socket",
+          "title": "Browser tests fail by name when TMPDIR leaves no room for Chrome's singleton socket",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-tmpdir-socket.mjs"
+            }
+          ]
         }
       ]
     },

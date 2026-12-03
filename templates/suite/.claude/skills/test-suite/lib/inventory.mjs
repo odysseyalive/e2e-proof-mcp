@@ -26,7 +26,9 @@
  * check: one JSON object per line, { kind, path } plus area/feature where it applies:
  *   missing-test (a listed test file is gone), dead-source (a pathspec matches no file),
  *   untested-feature (a working feature with no test), unlisted-test (a test propose would
- *   detect that the inventory does not mention). Exit 1 when there is any.
+ *   detect that the inventory does not mention; when the inventory lists a test with runner
+ *   "node", also a node:test file named as `node --test` finds one by default, such as
+ *   scripts/test-*.mjs, that it does not mention). Exit 1 when there is any.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -126,6 +128,14 @@ const RUNNERS = [
 ];
 /** What DEFAULT_SUITE matches that could be a test script, not a fixture or a golden. */
 const SCRIPT = /\.([cm]?[jt]sx?|py|sh|bash|rb|go)$/;
+/**
+ * `node --test` has no config file to detect, so check claims its files only when the inventory
+ * lists a test with runner "node": a file named as node --test finds one by default (test.js,
+ * test-*.js, *.test.js, *-test.js, *_test.js, anything under a test/ folder; .cjs/.mjs and the
+ * TypeScript forms too) whose text imports node:test.
+ */
+const NODE_NAME = new RegExp(String.raw`(^|/)(test|test-[^/]*|[^/]*[._-]test)\.[cm]?[jt]s$|(^|/)test/(.+/)?[^/]+\.[cm]?[jt]s$`);
+const NODE_IMPORT = /(['"`])node:test\1/;
 
 /** Tracked and untracked-but-not-ignored files, sorted. */
 function projectFiles() {
@@ -321,7 +331,15 @@ function check() {
   for (const s of inv.unmapped.sources) {
     if (!git(['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', s])) f.push({ kind: 'dead-source', path: s });
   }
-  for (const t of detect().tests) if (!mentioned.has(t.file)) f.push({ kind: 'unlisted-test', path: t.file });
+  const files = projectFiles();
+  const detected = new Set(detect(files).tests.map((t) => t.file));
+  const node = [...inv.unmapped.tests, ...inv.areas.flatMap((a) => a.features.flatMap((ft) => ft.tests))].some((t) => t.runner === 'node');
+  // In file order, as detect lists them; a node:test file is read (as text() reads) only when the
+  // inventory names the node runner, so an inventory without one checks exactly as before.
+  for (const p of files) {
+    if (mentioned.has(p)) continue;
+    if (detected.has(p) || (node && NODE_NAME.test(p) && NODE_IMPORT.test(text(p)))) f.push({ kind: 'unlisted-test', path: p });
+  }
   for (const x of f) process.stdout.write(`${JSON.stringify(x)}\n`);
   return f.length ? 1 : 0;
 }

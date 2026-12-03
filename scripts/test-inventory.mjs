@@ -275,6 +275,80 @@ test('check: clean inventory exits 0; a missing test, a dead pathspec, an untest
   ]);
 });
 
+// A project whose tests run under `node --test`: no runner config file names them, so only the
+// inventory's own `runner: "node"` entries say the project uses that runner.
+const NODE_TEST = "import test from 'node:test';\ntest('adds', () => {});\n";
+const NODE_INV = {
+  version: 1,
+  areas: [{ id: 'core', title: 'Core', sources: [':(glob)src/**'], features: [{ id: 'core.add', title: 'Adds', status: 'working', tests: [{ runner: 'node', file: 'scripts/test-add.mjs' }] }] }],
+  unmapped: { tests: [], sources: [] },
+};
+function nodeProject(inv) {
+  return repo({
+    'e2e-features.json': `${JSON.stringify(inv, null, 2)}\n`,
+    'src/add.js': 'export const add = (a, b) => a + b;\n',
+    'scripts/test-add.mjs': NODE_TEST,
+    'scripts/test-sub.mjs': NODE_TEST,
+    'lib/div_test.cjs': "const test = require(\"node:test\");\ntest('divides', () => {});\n",
+    // Not node:test scripts: a helper named like one that imports no node:test, a script that is
+    // not named like one, and fixtures that import node:test without being named like a test file.
+    'scripts/test-helpers.mjs': 'export const near = (a, b) => Math.abs(a - b) < 1e-9;\n',
+    'scripts/smoke.mjs': "import test from 'node:test';\n",
+    'scripts/fixtures/platform.mjs': "import test from 'node:test';\n",
+    'scripts/fixtures/suite/tap-oracle-suite.mjs': NODE_TEST,
+  });
+}
+
+test('check: with a node runner in the inventory, an unlisted node:test script is found; smoke, fixtures and helpers are not', () => {
+  const dir = nodeProject(NODE_INV);
+  const r = inventory(dir, 'check');
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(lines(r), [
+    { kind: 'unlisted-test', path: 'lib/div_test.cjs' },
+    { kind: 'unlisted-test', path: 'scripts/test-sub.mjs' },
+  ]);
+  // A node runner named only in unmapped.tests counts too, and listing a script there mentions it.
+  const inv = structuredClone(NODE_INV);
+  inv.areas[0].features[0].tests = [{ runner: 'mocha', file: 'scripts/test-add.mjs' }];
+  inv.unmapped.tests = [{ runner: 'node', file: 'scripts/test-sub.mjs' }, { runner: 'node', file: 'lib/div_test.cjs' }];
+  write(dir, 'e2e-features.json', JSON.stringify(inv));
+  const clean = inventory(dir, 'check');
+  assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+  assert.equal(clean.stdout, '');
+});
+
+test('check: an inventory with no node runner finds nothing new in the same project (backward compatible)', () => {
+  const inv = structuredClone(NODE_INV);
+  inv.areas[0].features[0].tests = ['scripts/test-add.mjs'];
+  const dir = nodeProject(inv);
+  const r = inventory(dir, 'check');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stdout, '');
+});
+
+test('check: a symlinked node:test script is never read through the link, so it is not found', () => {
+  const dir = nodeProject(NODE_INV);
+  const outside = path.join(TMP, `outside-${++count}-test.mjs`);
+  fs.writeFileSync(outside, NODE_TEST);
+  fs.symlinkSync(outside, path.join(dir, 'scripts', 'test-link.mjs'));
+  const r = inventory(dir, 'check');
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(lines(r).map((x) => x.path), ['lib/div_test.cjs', 'scripts/test-sub.mjs']);
+});
+
+test("check: this repository's own inventory is clean, so an unlisted scripts/test-*.mjs fails the release gate", (t) => {
+  // The gate may run in a plain copy (no .git) or a copy inside another repository: there is no
+  // checkout of this repository to check then, and the test says so instead of checking another one.
+  const top = sh(REPO, 'git', ['rev-parse', '--show-toplevel']);
+  if (top.status !== 0 || fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(REPO)) {
+    t.skip('not a git checkout of this repository');
+    return;
+  }
+  const r = inventory(REPO, 'check');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stdout, '');
+});
+
 test('check: a draft from propose, written as is, checks clean', () => {
   const dir = shop();
   fs.rmSync(path.join(dir, 'e2e-features.json'));
