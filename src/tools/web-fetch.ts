@@ -56,7 +56,7 @@ const FETCH_TIMEOUT_MS = 20_000;
 /** Server-authored: no count, title or name from the page. */
 const LISTING_NOTE =
   'listing page: body is one entry per post (title, url, date, author, score, comments), in the order the ' +
-  'page shows them; only the posts the page rendered without scrolling (about 10-13 on a listing)';
+  'page shows them; only the posts the page rendered without scrolling, so how many depends on the page';
 const cache = new TtlCache<FetchResult>(5 * 60_000); // 5-min page cache
 
 export interface FetchResult {

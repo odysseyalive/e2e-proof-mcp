@@ -702,6 +702,8 @@ test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-pa
     assert.equal(r.fetchStatus, 'ok', `${r.error} ${r.errorDetail}`);
     assert.match(r.note, /^listing page: body is one entry per post/);
     assert.doesNotMatch(r.note, /Synthetic|example-user/, 'nothing from the page in the note');
+    // A live read returned 28 posts where the note promised about 10-13: it names no count.
+    assert.doesNotMatch(r.note, /\d/, 'no fixed post count in the note');
     assert.match(r.text, /^1\. \[Hiring\] Synthetic job one \| remote\nurl: http:\/\/127\.0\.0\.1:\d+\/r\/examplesub\/comments\/syn0001\/synthetic_job_one\/\ndate: 2026-12-03T19:58:03\.340Z\nauthor: example-user-one/);
     assert.match(r.text, /\n\n3\. Synthetic link post\n/);
     assert.doesNotMatch(r.text, /Synthetic resume paragraph/, 'not one post body');

@@ -692,7 +692,7 @@ export interface ListingEntry {
  * attributes; a search holds one [data-testid=search-post-unit] per result.
  *
  * Only what the server rendered: Reddit loads the next batch on scroll, so a
- * listing gives its first ~10-13 posts. Pure and never throwing, like the rest.
+ * listing gives the posts it rendered (how many varies by page). Pure and never throwing, like the rest.
  */
 export function extractListing(html: string, url: string): ListingEntry[] {
   // Most pages are neither: skip the second parse.
