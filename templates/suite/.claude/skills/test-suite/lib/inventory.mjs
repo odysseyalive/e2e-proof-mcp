@@ -133,8 +133,18 @@ const SCRIPT = /\.([cm]?[jt]sx?|py|sh|bash|rb|go)$/;
  * lists a test with runner "node": a file named as node --test finds one by default (test.js,
  * test-*.js, *.test.js, *-test.js, *_test.js, anything under a test/ folder; .cjs/.mjs and the
  * TypeScript forms too) whose text imports node:test.
+ *
+ * The file name and the folder names are tested apart, never by one regex over the whole path: a
+ * `test/(.+/)?…$` pattern backtracks from every `test/` segment, so a path of many of them took time
+ * in the square of its length (v0.20.7 security review F1, CWE-1333).
  */
-const NODE_NAME = new RegExp(String.raw`(^|/)(test|test-[^/]*|[^/]*[._-]test)\.[cm]?[jt]s$|(^|/)test/(.+/)?[^/]+\.[cm]?[jt]s$`);
+const NODE_FILE = /^(test|test-[^/]*|[^/]*[._-]test)\.[cm]?[jt]s$/;
+const NODE_SCRIPT = /^[^/]+\.[cm]?[jt]s$/;
+export function nodeTestName(p) {
+  const dirs = p.split('/');
+  const name = dirs.pop();
+  return NODE_FILE.test(name) || (NODE_SCRIPT.test(name) && dirs.includes('test'));
+}
 const NODE_IMPORT = /(['"`])node:test\1/;
 
 /** Tracked and untracked-but-not-ignored files, sorted. */
@@ -338,7 +348,7 @@ function check() {
   // inventory names the node runner, so an inventory without one checks exactly as before.
   for (const p of files) {
     if (mentioned.has(p)) continue;
-    if (detected.has(p) || (node && NODE_NAME.test(p) && NODE_IMPORT.test(text(p)))) f.push({ kind: 'unlisted-test', path: p });
+    if (detected.has(p) || (node && nodeTestName(p) && NODE_IMPORT.test(text(p)))) f.push({ kind: 'unlisted-test', path: p });
   }
   for (const x of f) process.stdout.write(`${JSON.stringify(x)}\n`);
   return f.length ? 1 : 0;

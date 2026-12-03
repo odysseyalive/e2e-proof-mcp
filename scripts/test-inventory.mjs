@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const LIB = path.join(REPO, 'templates', 'suite', '.claude', 'skills', 'test-suite', 'lib');
@@ -334,6 +334,40 @@ test('check: a symlinked node:test script is never read through the link, so it 
   const r = inventory(dir, 'check');
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.deepEqual(lines(r).map((x) => x.path), ['lib/div_test.cjs', 'scripts/test-sub.mjs']);
+});
+
+// The names node --test finds by default. Checked on the predicate itself: through check, every
+// script under a tests?/ folder is already claimed by DEFAULT_SUITE, so check's output cannot show
+// the test/-folder rule on its own.
+test('nodeTestName: the names node --test finds by default, and near misses', async () => {
+  const { nodeTestName } = await import(pathToFileURL(INVENTORY).href);
+  const yes = ['test.js', 'test.mjs', 'sub/test.cjs', 'test-x.mjs', 'a.test.js', 'a-test.ts', 'a_test.mts', 'lib/div_test.cjs', 'test/a.mjs', 'src/test/deep/b.js', 'test/c.ts', 'test/test/d.cts', 'a/test/b/test/e.js'];
+  const no = ['contest/x.mjs', 'latest/x.js', 'tests/y.mjs', 'test-data/z.mjs', 'mytest/a.js', 'test/x.txt', 'test/x.tsx', 'test/.mjs', 'test', 'test/', 'atest.js', 'test.json', 'src/add.js', `${'test/'.repeat(100)}x`];
+  assert.deepEqual(yes.filter((p) => !nodeTestName(p)), []);
+  assert.deepEqual(no.filter((p) => nodeTestName(p)), []);
+});
+
+// v0.20.7 security review F1 (CWE-1333): the test/-folder name test was a regex that backtracked
+// over the whole path from every `test/` segment, so a path of many `test/` segments made check's
+// time grow with the square of its length (about 10 s for one 130 KB path). The paths go into the
+// index only (git keeps a path longer than the file system allows), as a hostile repository's would.
+test('check: deep test/test/... paths in the index are named in linear time (F1, CWE-1333)', () => {
+  const dir = repo({
+    'e2e-features.json': `${JSON.stringify(NODE_INV, null, 2)}\n`,
+    'src/add.js': 'export const add = (a, b) => a + b;\n',
+    'scripts/test-add.mjs': NODE_TEST,
+  });
+  const blob = git(dir, 'hash-object', '-w', 'src/add.js');
+  const deep = [1, 2, 3].map((i) => `${'test/'.repeat(26000)}x${i}`);
+  const add = spawnSync('git', ['update-index', '--index-info'], { cwd: dir, env: ENV, encoding: 'utf8', input: deep.map((p) => `100644 ${blob}\t${p}\n`).join('') });
+  assert.equal(add.status, 0, add.stderr);
+  assert.equal(git(dir, 'ls-files').split('\n').filter((p) => p.startsWith('test/')).length, 3);
+  const t0 = Date.now();
+  const r = spawnSync(process.execPath, [INVENTORY, 'check'], { cwd: dir, env: ENV, encoding: 'utf8', timeout: 10_000 });
+  const ms = Date.now() - t0;
+  assert.equal(r.signal, null, `check was still running after ${ms} ms`);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stdout, '');
 });
 
 test("check: this repository's own inventory is clean, so an unlisted scripts/test-*.mjs fails the release gate", (t) => {
