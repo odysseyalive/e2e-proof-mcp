@@ -318,7 +318,7 @@ async function outward(reply, trust) {
   const upstream = {
     calls: [],
     listTools: async () => ({
-      tools: ['browser_navigate', 'browser_take_screenshot', 'browser_file_upload'].map((name) => ({
+      tools: ['browser_navigate', 'browser_take_screenshot', 'browser_file_upload', 'browser_tabs'].map((name) => ({
         name,
         inputSchema: { type: 'object', properties: { url: { type: 'string' }, filename: { type: 'string' } } },
       })),
@@ -377,6 +377,32 @@ test('proxy: a refused path or file: URL never reaches upstream, on any surface'
     const nav = (await client.listTools()).tools.find((t) => t.name === 'browser_navigate');
     assert.match(nav.description, /file:\/\/ URL opens/);
     assert.match(nav.description, /retried for up to 10s/);
+  } finally {
+    process.chdir(startCwd);
+  }
+});
+
+// E1 (v0.20.8 security review): @playwright/mcp 0.0.86's browser_tabs `isolatedContext` opens a new
+// context inside the one call, with none of our per-context file: guard. Only "default" (upstream's
+// own name for the guarded context) may pass; any other value is refused before upstream sees it.
+test('proxy: an isolatedContext other than "default" is refused before upstream, on any surface (E1)', { skip: POSIX_SKIP }, async () => {
+  const w = world();
+  process.chdir(w.project);
+  try {
+    for (const trust of [undefined, 'local', 'cloud']) {
+      const { client, upstream } = await outward(() => ({ content: [{ type: 'text', text: 'ok' }] }), trust);
+      for (const iso of ['iso', 'x', '', 1, {}]) {
+        const r = await client.callTool({ name: 'browser_tabs', arguments: { action: 'new', isolatedContext: iso } });
+        assert.ok(r.isError, `${trust ?? 'stdio'} isolatedContext ${JSON.stringify(iso)}`);
+        assert.match(r.content[0].text, /^Error in browser_tabs: isolatedContext /);
+      }
+      assert.equal(upstream.calls.length, 0, 'nothing was forwarded');
+      for (const args of [{ action: 'new' }, { action: 'new', isolatedContext: 'default' }]) {
+        const ok = await client.callTool({ name: 'browser_tabs', arguments: args });
+        assert.ok(!ok.isError, `${JSON.stringify(args)} still goes through`);
+      }
+      assert.equal(upstream.calls.length, 2);
+    }
   } finally {
     process.chdir(startCwd);
   }
@@ -587,6 +613,26 @@ test('real: after unrouteAll() a navigation is still guarded: out of the root re
     const snap = tree(w, await s.call('browser_snapshot', {}));
     assert.match(snap, /FRAMED-MARK/, 'the in-root page itself opened');
     assert.doesNotMatch(`${text(framed)}\n${snap}`, /SECRET-MARK/);
+  } finally {
+    await s.close();
+  }
+});
+
+test('real: an isolated tab cannot show an in-root page\'s out-of-root frame: the call is refused (E1)', { skip: REAL_SKIP || POSIX_SKIP }, async () => {
+  const w = walledWorld();
+  fs.writeFileSync(path.join(w.project, 'framed.html'), `<title>framed</title><p>FRAMED-MARK-0a4</p><iframe src="${w.secret}"></iframe>`);
+  const s = await realServer(w);
+  try {
+    const open = await s.call('browser_navigate', { url: pathToFileURL(path.join(w.project, 'inside.html')).href });
+    assert.ok(!open.isError, text(open));
+    const iso = await s.call('browser_tabs', { action: 'new', isolatedContext: 'e1' });
+    const framed = await s.call('browser_navigate', { url: pathToFileURL(path.join(w.project, 'framed.html')).href });
+    assert.ok(!framed.isError, text(framed));
+    const snap = tree(w, await s.call('browser_snapshot', {}));
+    assert.match(snap, /FRAMED-MARK/, 'the in-root page itself opened');
+    assert.doesNotMatch(`${text(iso)}\n${text(framed)}\n${snap}`, /SECRET-MARK/, 'the out-of-root frame was read');
+    assert.ok(iso.isError, `the isolated tab was opened: ${text(iso)}`);
+    assert.match(text(iso), /isolatedContext/);
   } finally {
     await s.close();
   }

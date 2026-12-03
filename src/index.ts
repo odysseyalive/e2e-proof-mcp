@@ -668,6 +668,18 @@ export function createOutwardServer(
           isError: true,
         };
       }
+      // browser_tabs' isolatedContext (@playwright/mcp 0.0.86) makes upstream open a
+      // new context and navigate it inside this one call, without the file: guard
+      // that is installed per context (src/upstream.ts), so an in-root page's
+      // out-of-root frame was read there (E1). Only "default", upstream's name for
+      // the guarded context, passes; by argument name, as argsRefusal works.
+      const isolated = args?.isolatedContext;
+      if (isolated !== undefined && isolated !== null && isolated !== 'default') {
+        return {
+          content: [{ type: 'text', text: `Error in ${name}: isolatedContext ${JSON.stringify(isolated)} is refused: an isolated browser context would open without this server's file: guard. Omit it, or pass "default".` }],
+          isError: true,
+        };
+      }
       const opensFile = typeof args?.url === 'string' && fileUrlPath(args.url) !== undefined;
 
       // Same outbound guard web_fetch runs, on the same shared ledger — so
