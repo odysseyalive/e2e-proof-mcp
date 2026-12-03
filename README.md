@@ -26,6 +26,7 @@ MCP (Model Context Protocol) lets an AI assistant call tools provided by an exte
 - [How it works](#how-it-works)
   - [When browsers close](#when-browsers-close)
   - [Profile cleanup at start-up](#profile-cleanup-at-start-up)
+  - [WebGL and the host GPU](#webgl-and-the-host-gpu)
   - [Running e2e suites on a shared machine](#running-e2e-suites-on-a-shared-machine)
   - [Local files and local servers](#local-files-and-local-servers)
 - [Install in depth](#install-in-depth)
@@ -300,6 +301,16 @@ Every workspace leaves a `browser_*` profile (`mcp-chrome-<hash>` or `mcp-chromi
 A profile is never eligible when a live Chrome holds it (checked by `SingletonLock` on Unix, the lockfile on Windows), when its last-use time cannot be read, or when it belongs to another user. Setting `E2E_PROOF_MCP_PROFILE_STALE_DAYS` to 0 or to a non-numeric value does not disable the cleanup; it falls back to the 14-day default.
 
 The cleanup never touches sessions saved for reuse (`session_login`, `session_solve_challenge`, `wall-<host>`), read-profiles, login-profiles, or a `E2E_PROOF_MCP_PROFILE_DIR` pin.
+
+[&#8593; Back to contents](#contents)
+
+### WebGL and the host GPU
+
+By default every browser this server launches renders WebGL on SwiftShader, the software rasterizer headless Chrome ships with. Set `E2E_PROOF_MCP_GPU=1` to use the host's real GPU instead. The flags are added only when the variable is exactly `1` AND `detectUsableGpu` confirms a usable GPU (a Linux host, outside the legacy-glibc userland, with a DRM render node under `/dev/dri` this user can open read-write and whose driver has a 3D engine). When `=1` but no usable GPU is found, the launch stays on SwiftShader and one line on stderr explains why; the flags without a GPU give no WebGL at all, so the server never guesses.
+
+With the GPU opted in, an untrusted page's WebGL reaches the host's real GPU driver, the same exposure a desktop Chrome has. Some GPU drivers, integrated Intel among them, can hang under headless WebGL workloads. This is why the option is opt-in and off by default.
+
+When `E2E_PROOF_MCP_GPU` is unset, `PLAYWRIGHT_MCP_GPU=1` is honoured as the opt-in, following the same rename-compatibility path every other `PLAYWRIGHT_MCP_*` variable uses (`env()` in `src/env.ts`).
 
 [&#8593; Back to contents](#contents)
 
