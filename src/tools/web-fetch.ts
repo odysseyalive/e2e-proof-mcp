@@ -234,6 +234,8 @@ export async function fetchUrl(
     return cooldownResult(opts, gate.until, gate.cls === 'rate-limit' ? 'rate-limit' : gate.noWindow ? 'no-display' : 'rest');
   }
   if (!trusted || opts.session) return fetchOnce(opts, undefined, ctx);
+  // wall_rules `disable` (O6): one plain render, no correction, no window, nothing recorded.
+  if (gate.disabled) return fetchOnce(opts, undefined, ctx);
   const exhaust = (cls: WallClass, reason: ExhaustReason, vendor?: string) =>
     exhaustedResult(opts, setExhausted(keyHost, shape, now(), fp, cls, reason, vendor));
 
@@ -266,7 +268,7 @@ export async function fetchUrl(
       identityProfile: (id === 'solve-profile' || id === 'headed-virtual') && identityDir() !== undefined,
       virtualDisplay: id === 'headed-virtual' && findXvfb() !== undefined,
     });
-  const order = walkOrder(ladderOf(rules), { winner: gate.winner, pin: rule.pin, failures: gate.failures, now: now(), available });
+  const order = walkOrder(ladderOf(rules), { winner: gate.winner, pin: rule.pin ?? gate.pin, failures: gate.failures, now: now(), available });
   // One render on one rung. Baseline is today's render on the shared profile with the
   // saved clearance; any other rung is a separate short-lived browser (openRungContext)
   // carrying the same clearance, inside the same render-lane slot fetchOnce takes.
@@ -612,13 +614,17 @@ export function exhaustedResult(opts: FetchOptions, ex: Exhausted): FetchResult 
 }
 
 /**
- * The manual reset until a reset tool exists (O6): the key's own file, named relative
- * to the config dir, so no home path is ever in the text. The name is server-built
- * (hostFileName): the hostname and port, or a hash.
+ * How the user resets a key (O6): wall_rules or the walls CLI. The host is named only
+ * when its store name is the plain hostname and port (hostFileName), never a hash, so
+ * nothing odd from a URL lands in this server text. Reset keeps the day's render and
+ * window counts, so it never reopens an endless loop.
  */
 function resetSentence(host: string | undefined): string {
-  const file = host ? hostFileName(host) : '<host>.json';
-  return `To reset it by hand, the user can delete walls/learned/${file} under the e2e-proof-mcp config dir.`;
+  const name = host && !hostFileName(host).startsWith('_h-') ? host : '<host>';
+  return (
+    `To reset it, the user can run \`e2e-proof-mcp walls reset ${name}\` or you can call ` +
+    `wall_rules({action: "reset", host: "${name}"}); the day's render and window limits still hold after a reset.`
+  );
 }
 
 /** A key resting until `until`: a rate limit, its day's renders spent, or a failed pass with no window possible. Nothing was sent. Constant text. */

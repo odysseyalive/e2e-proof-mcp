@@ -104,8 +104,9 @@ function buildInstructions(
     lines.push(
       'SHARED BROWSER, QUEUED: every browser_* call and session rebind waits its turn, one at a time. For a ' +
         'multi-step turn no other agent may interleave, browser_lease_acquire → pass `lease` on each call → ' +
-        'browser_lease_release. web_fetch is not in this queue (its own browser; each fetch gets its own page), but ' +
-        'each render takes a slot in the machine-wide render lane (half the cores; 1 while a suite holds the e2e slot).',
+        // The lane's sizing and the per-fetch page are browser_status's and web_fetch's to tell (trimmed for the
+        // 4096 cap when the wall_* tools arrived, O6).
+        'browser_lease_release. web_fetch is not in this queue, but each render takes a slot in the machine-wide render lane.',
     );
   }
   if (names.has('session_login')) {
@@ -141,7 +142,8 @@ function buildInstructions(
       'TEST-SUITE WORK: when tests fail after a code change, suite_audit returns per-failure dossiers ' +
         'plus the TEST-DEFECT vs PRODUCT-BUG adjudication rubric. When a project has no e2e tests, ' +
         'suite_scaffold builds a full suite (browser, terminal or CLI driver) + a project-local AI skill. ' +
-        'Read suite_methodology FIRST. suite_audit parses Playwright JSON, TAP and check()-style reports. ' +
+        // The report formats are in suite_audit's own description.
+        'Read suite_methodology FIRST. ' +
         'Fix scripts only; never paper over product bugs. ' +
         'After a code change, suite_select picks which existing tests to run and which to review, ' +
         'from the project\'s e2e-features.json; build it with suite_methodology { topic: "inventory" }.',

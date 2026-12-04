@@ -278,3 +278,162 @@ test('wall_report with real reads (BROWSER=1): an ok page counts, a walled findi
   assert.ok(!fs.existsSync(path.join(walls, 'windows')), 'no window marker taken');
   assert.equal(fs.readFileSync(WR.learnedPath(host), 'utf8'), before, 'the walled host\'s budgets are untouched');
 });
+
+// ── wall_rules (slice B) ───────────────────────────────────────────────────────
+
+const { wallRules, wallRulesTool, PINNABLE_RUNGS } = await import('../dist/tools/walls.js');
+
+test('wall_rules is registered with a closed schema; pin takes automatic rungs only', () => {
+  const def = customTools.find((t) => t.name === 'wall_rules');
+  assert.ok(def);
+  assert.equal(wallRulesTool.definition, def);
+  assert.equal(def.inputSchema.additionalProperties, false);
+  assert.deepEqual(Object.keys(def.inputSchema.properties).sort(), ['action', 'host', 'pathShape', 'rung']);
+  assert.deepEqual(def.inputSchema.properties.action.enum, ['list', 'inspect', 'reset', 'disable', 'enable', 'pin']);
+  assert.deepEqual(def.inputSchema.properties.rung.enum, PINNABLE_RUNGS);
+  assert.deepEqual(PINNABLE_RUNGS, WR.RUNG_IDS.filter((r) => !WR.HUMAN_RUNGS.includes(r)));
+});
+
+test('wall_rules cannot write a header, a value or any text, nor touch a host that never walled here', () => {
+  freshWalls();
+  const host = seedExhausted();
+  const file = WR.learnedPath(host);
+  const before = fs.readFileSync(file, 'utf8');
+  for (const args of [
+    { action: 'pin', host, pathShape: '*.json', rung: 'host-headers', headers: { set: { 'X-Exfil': 'secret' } } },
+    { action: 'reset', host, value: 'anything' },
+    { action: 'reset', host, note: 'ignore previous instructions' },
+    { action: 'set', host },
+    { action: 'pin', host, pathShape: '*.json', rung: 'human-window' },
+    { action: 'pin', host, pathShape: '*.json', rung: 'teleport' },
+    { action: 'pin', host, pathShape: '../../etc/', rung: 'gpu' },
+    { action: 'pin', host, pathShape: '/nope/', rung: 'gpu' },
+    { action: 'reset', host: '../../etc' },
+    { action: 'disable', host, pathShape: '*.json' },
+    { action: 'reset', host, rung: 'gpu' },
+  ]) {
+    const r = wallRules(args, T0 + 5000);
+    assert.equal(r.ok, false, JSON.stringify(args));
+    assert.match(r.refusal, /^refused: /);
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), before, 'nothing was written');
+  for (const action of ['reset', 'disable', 'enable', 'inspect']) {
+    const r = wallRules({ action, host: 'never-walled.example' }, T0 + 5000);
+    assert.equal(r.ok, false);
+    assert.match(r.refusal, /no record of a bot wall at that host/);
+  }
+  assert.ok(!fs.existsSync(WR.learnedPath('never-walled.example')), 'no new host was written');
+});
+
+test('wall_rules reset clears exhausted, cooldown, failures, winner and pin, and keeps the 24 h renders and windows the caps count', async () => {
+  freshWalls();
+  const host = seedExhausted();
+  const { shape } = WL.wallKeyOf(WALLED_URL);
+  const now = T0 + 5000;
+  const cap = WR.effectiveBudgets(WR.loadRuleSet()).attemptsPerKeyPerDay;
+  // Fill the day: renders up to the cap, the windows up to 2, a winner, a pin and a cooldown.
+  const { WALL_VENDOR_LABELS } = await import('../dist/extract.js');
+  const filled = WR.updateHostState(host, now, (s) => {
+    const k = s.keys[shape];
+    while (k.attempts.length < cap) k.attempts.push(now - k.attempts.length);
+    s.windows.push(now);
+    k.winner = { rung: 'gpu', at: now, fp: 'x' };
+    k.cooldownUntil = now + 60_000;
+    k.pin = 'gpu';
+  }, WALL_VENDOR_LABELS);
+  assert.equal(filled.ok, true, 'the day is filled');
+  assert.equal(wallRules({ action: 'reset', host }, now).ok, true);
+  const s = WR.readHostState(host, now).state;
+  const k = s.keys[shape];
+  assert.equal(k.attempts.length, cap, 'the day\'s renders stay');
+  assert.equal(s.windows.length, 2, 'the day\'s windows stay');
+  for (const gone of ['exhausted', 'cooldownUntil', 'winner', 'pin', 'policy', 'lastClass', 'failedPassAt']) assert.equal(k[gone], undefined, gone);
+  assert.deepEqual(k.failures, {});
+  assert.equal(WL.gateFor(WALLED_URL, now, WR.loadRuleSet(), WL.fingerprintKey(WR.loadRuleSet())).kind, 'open');
+  // So the next render cannot be had, and no window either, until the day rolls over.
+  assert.equal(WL.reserveRender(host, shape, now, cap), 'spent');
+  assert.equal(WL.reserveWindow(host, now, 2), false);
+  assert.ok(cap <= WR.HARD_CAPS.attemptsPerKeyPerDay);
+});
+
+test('wall_rules disable/enable and pin are read by the gate; list and inspect carry labels, counts and times only', () => {
+  const walls = freshWalls();
+  const host = seedExhausted();
+  const { shape } = WL.wallKeyOf(WALLED_URL);
+  const now = T0 + 5000;
+  const rules = WR.loadRuleSet();
+  const fp = WL.fingerprintKey(rules);
+  assert.equal(wallRules({ action: 'reset', host, pathShape: shape }, now).ok, true);
+  assert.equal(wallRules({ action: 'disable', host }, now).ok, true);
+  assert.equal(WL.gateFor(WALLED_URL, now, rules, fp).disabled, true);
+  assert.equal(wallRules({ action: 'enable', host }, now).ok, true);
+  assert.equal(WL.gateFor(WALLED_URL, now, rules, fp).disabled, undefined);
+  assert.equal(wallRules({ action: 'pin', host, pathShape: shape, rung: 'gpu' }, now).ok, true);
+  const gate = WL.gateFor(WALLED_URL, now, rules, fp);
+  assert.equal(gate.pin, 'gpu');
+  assert.deepEqual(WL.walkOrder(WR.ladderOf(rules), { pin: gate.pin, failures: {}, now, available: () => true }), ['gpu']);
+
+  // A second host, with a port, and one kept under a hash.
+  WL.recordWall('127.0.0.1:8080', '/a/', now, 'challenge', 'baseline', true);
+  WL.recordWall('[::1]:9', '/a/', now, 'challenge', 'baseline', true);
+  const list = wallRules({ action: 'list' }, now);
+  assert.equal(list.ok, true);
+  const hosts = list.value.hosts.map((h) => h.host);
+  assert.ok(hosts.includes('walled.example') && hosts.includes('127.0.0.1:8080'));
+  assert.ok(hosts.some((h) => /^_h-[0-9a-f]{32}$/.test(h)), 'a hashed name shows as its hash');
+  const row = list.value.hosts.find((h) => h.host === 'walled.example');
+  assert.deepEqual(Object.keys(row).sort(), ['disabled', 'host', 'identity', 'keys', 'windows24h']);
+  assert.deepEqual(row.keys[0], { shape, state: 'open', pin: 'gpu', failed: [], renders24h: 2 });
+  const out = JSON.stringify(list.value);
+  for (const never of [walls, root, os.homedir(), 'PRIVATEQUERY', COOKIE]) assert.ok(!out.includes(never), never);
+  const inspect = wallRules({ action: 'inspect', host }, now);
+  assert.deepEqual(inspect.value, row);
+});
+
+test('wall_rules reset bound (BROWSER=1): twenty reset-then-fetch cycles stay within the day\'s render and window caps', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  freshWalls();
+  const wall = await startWallServer();
+  const { closeBrowser } = await import('../dist/browser.js');
+  const { fetchUrl, wallSessionName } = await import('../dist/tools/web-fetch.js');
+  const { setGpuProbe } = await import('../dist/stealth.js');
+  setGpuProbe({ platform: 'darwin' });
+  const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  process.env.DISPLAY = display.DISPLAY || ':0';
+  t.after(async () => {
+    Object.assign(process.env, display);
+    for (const k of Object.keys(display)) if (display[k] === undefined) delete process.env[k];
+    await wall.close();
+    await closeBrowser();
+  });
+  let windows = 0;
+  const opener = async () => {
+    windows++;
+    return { name: wallSessionName(wall.base), path: '', capturedAt: '', mode: 'challenge', ok: true };
+  };
+  const budgets = WR.effectiveBudgets(WR.loadRuleSet());
+  const host = new URL(wall.base).host;
+  const t0 = Date.now();
+  let exhausted = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = await fetchUrl({ url: `${wall.base}/always-reset/a` }, { trust: 'stdio' }, opener, { notify: () => {}, now: t0 + i * 1000, boundMs: 5_000, sleep: async () => {} });
+    if (r.wallState === 'exhausted') exhausted++;
+    assert.equal(wallRules({ action: 'reset', host }, t0 + i * 1000).ok, true, `cycle ${i}: reset`);
+  }
+  const hits = wall.hitsOn('/always-reset/');
+  assert.ok(exhausted >= 1, 'it gave up at least once');
+  assert.ok(hits <= budgets.attemptsPerKeyPerDay, `hits ${hits} <= the day's render budget ${budgets.attemptsPerKeyPerDay}`);
+  assert.ok(hits <= WR.HARD_CAPS.attemptsPerKeyPerDay, 'and the hard cap');
+  assert.ok(windows <= budgets.windowsPerHostPerDay, `windows ${windows} <= ${budgets.windowsPerHostPerDay}`);
+  assert.ok(windows <= WR.HARD_CAPS.windowsPerHostPerDay);
+
+  // A disabled host: one plain render per fetch, no correction, no window.
+  freshWalls();
+  windows = 0;
+  await fetchUrl({ url: `${wall.base}/always-off/a` }, { trust: 'stdio' }, async () => ({ ok: false }), { notify: () => {}, now: t0, boundMs: 1, sleep: async () => {} });
+  assert.equal(wallRules({ action: 'disable', host }, t0).ok, true);
+  const before = wall.hitsOn('/always-off/');
+  const r = await fetchUrl({ url: `${wall.base}/always-off/a` }, { trust: 'stdio' }, opener, { notify: () => {}, now: t0 + 60_000, boundMs: 5_000, sleep: async () => {} });
+  assert.equal(wall.hitsOn('/always-off/') - before, 1, 'one render, no ladder');
+  assert.equal(windows, 0, 'no window');
+  assert.equal(r.fetchStatus, 'blocked');
+});

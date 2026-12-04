@@ -30,7 +30,9 @@ import {
   HUMAN_RUNGS,
   IDENTITY_AFTER_WALLS,
   effectiveRule,
+  checkHostState,
   emptyKeyState,
+  learnedDir,
   learnedPath,
   readHostState,
   rulesHash,
@@ -40,6 +42,8 @@ import {
   type AdviceId,
   type ExhaustReason,
   type Exhausted,
+  type HostState,
+  type KeyState,
   type RuleSet,
   type RungId,
   type WallClass,
@@ -118,7 +122,17 @@ export type Gate =
   | { kind: 'exhausted'; exhausted: Exhausted }
   | { kind: 'cooldown'; until: number; cls?: WallClass; noWindow?: boolean }
   /** `known`: this key has walled before (it has state); `corrupt`: its file could not be read. */
-  | { kind: 'open'; known: boolean; corrupt: boolean; winner?: RungId; failures: Partial<Record<RungId, number>> };
+  | {
+      kind: 'open';
+      known: boolean;
+      corrupt: boolean;
+      winner?: RungId;
+      failures: Partial<Record<RungId, number>>;
+      /** wall_rules `pin` for this key (a user rule's pin wins over it). */
+      pin?: RungId;
+      /** wall_rules `disable` for this host: one plain render, no correction and no window. */
+      disabled?: boolean;
+    };
 
 /**
  * What a fetch of this URL may do before it sends anything. Read from disk, never
@@ -151,6 +165,8 @@ export function gateFor(url: string, now: number, set: RuleSet, fp: string): Gat
     known: read.corrupt || Boolean(k),
     corrupt: read.corrupt,
     failures: { ...(k?.failures ?? {}) },
+    ...(k?.pin ? { pin: k.pin } : {}),
+    ...(state?.disabled !== undefined ? { disabled: true } : {}),
     ...(w && w.fp === fp && now - w.at < 14 * DAY_MS ? { winner: w.rung } : {}),
   };
 }
@@ -485,4 +501,164 @@ export function walkOrder(
 /** Automatic rungs one fetch may try after its first render: half for an `unknown-wall` (DESIGN §5). */
 export function autoRungBudget(cls: WallClass, autoRungsPerFetch: number): number {
   return cls === 'unknown-wall' ? Math.floor(autoRungsPerFetch / 2) : autoRungsPerFetch;
+}
+
+// ── Management: wall_rules and the walls CLI (O6, DESIGN §11.2) ────────────────
+
+/**
+ * Everything wall_rules may change, and only on a host this machine has seen wall
+ * (it has a learned file): no tool writes a new host's rule, a header or any text.
+ * Each is a read-modify-write under the host's lock. Undefined when the host has no
+ * learned file, or the store failed closed.
+ */
+type ManageResult = { ok: true } | { ok: false; why: 'unknown-host' | 'unknown-shape' | 'store-closed' };
+
+function manage(host: string, now: number, fn: (s: HostState) => boolean, shape?: string): ManageResult {
+  if (!fs.existsSync(learnedPath(host))) return { ok: false, why: 'unknown-host' };
+  // A shape this host has no record of is refused before the lock: a refusal writes nothing.
+  if (shape !== undefined) {
+    const read = readHostState(host, now, WALL_VENDOR_LABELS);
+    if (read.corrupt) return { ok: false, why: 'store-closed' };
+    if (!Object.hasOwn(read.state.keys, shape)) return { ok: false, why: 'unknown-shape' };
+  }
+  const r = updateHostState(host, now, fn, WALL_VENDOR_LABELS);
+  if (!r.ok) return { ok: false, why: 'store-closed' };
+  return r.value ? { ok: true } : { ok: false, why: 'unknown-shape' };
+}
+
+/**
+ * Reset a host (or one path shape of it): its exhausted, policy, cooldown, rung
+ * failures, winner, pin and last-seen labels are cleared. Its rolling-24 h walled
+ * renders and human windows are NOT: they are what the hard caps count, so no
+ * number of reset-and-fetch cycles gets past the day's caps (the user: "there should
+ * not be an endless loop of retrying fixes").
+ */
+export function resetWalls(host: string, now: number, shape?: string): ManageResult {
+  return manage(host, now, (s) => {
+    const shapes = shape === undefined ? Object.keys(s.keys) : Object.hasOwn(s.keys, shape) ? [shape] : [];
+    if (!shapes.length && shape !== undefined) return false;
+    for (const sh of shapes) {
+      const k = s.keys[sh];
+      s.keys[sh] = { attempts: k.attempts, failures: {} };
+    }
+    return true;
+  }, shape);
+}
+
+/** Turn every correction and window off for a host (`on`), or back on. */
+export function setWallsDisabled(host: string, on: boolean, now: number): ManageResult {
+  return manage(host, now, (s) => {
+    if (on) s.disabled = now;
+    else delete s.disabled;
+    return true;
+  });
+}
+
+/** Fix the rung a known path shape is rendered on (an automatic rung only). */
+export function pinWalls(host: string, shape: string, rung: RungId, now: number): ManageResult {
+  if (HUMAN_RUNGS.includes(rung)) return { ok: false, why: 'unknown-shape' };
+  return manage(host, now, (s) => {
+    if (!Object.hasOwn(s.keys, shape)) return false;
+    s.keys[shape].pin = rung;
+    return true;
+  }, shape);
+}
+
+export type KeyStateLabel = 'exhausted' | 'policy' | 'cooldown' | 'open';
+
+export interface WallKeyRow {
+  shape: string;
+  state: KeyStateLabel;
+  /** When that state ends (ISO); absent for `open`. */
+  until?: string;
+  lastClass?: WallClass;
+  winner?: RungId;
+  pin?: RungId;
+  /** Rungs that walled in the last 24 h, by id. */
+  failed: RungId[];
+  /** Walled renders in the rolling 24 h (what attemptsPerKeyPerDay counts). */
+  renders24h: number;
+}
+
+export interface WallHostRow {
+  /** The host as its learned file names it; a name kept only as a hash shows as that hash. */
+  host: string;
+  disabled: boolean;
+  /** Human windows opened in the rolling 24 h. */
+  windows24h: number;
+  identity: boolean;
+  keys: WallKeyRow[];
+}
+
+/** One key's state now: labels, counts and times only. */
+export function keyRow(shape: string, k: KeyState, now: number): WallKeyRow {
+  const iso = (t: number) => new Date(t).toISOString();
+  let state: KeyStateLabel = 'open';
+  let until: number | undefined;
+  if (k.exhausted && k.exhausted.since <= now && now < k.exhausted.until) [state, until] = ['exhausted', k.exhausted.until];
+  else if (k.policy && k.policy.since <= now && now < k.policy.until) [state, until] = ['policy', k.policy.until];
+  else if (k.cooldownUntil !== undefined && now < k.cooldownUntil) [state, until] = ['cooldown', k.cooldownUntil];
+  return {
+    shape,
+    state,
+    ...(until !== undefined ? { until: iso(until) } : {}),
+    ...(k.lastClass ? { lastClass: k.lastClass } : {}),
+    ...(k.winner ? { winner: k.winner.rung } : {}),
+    ...(k.pin ? { pin: k.pin } : {}),
+    failed: (Object.entries(k.failures) as [RungId, number][]).filter(([, at]) => now - at < DAY_MS).map(([r]) => r),
+    renders24h: k.attempts.filter((t) => now - t < DAY_MS).length,
+  };
+}
+
+/** The host a learned file name stands for: `name_port` is `name:port`; a hashed name stays the hash. */
+export function hostOfFile(file: string): string {
+  const base = file.replace(/\.json$/, '');
+  return base.startsWith('_h-') ? base : base.replace(/_(\d{1,5})$/, ':$1');
+}
+
+/** One host's row; undefined when it has no learned file or it cannot be read. */
+export function wallHost(host: string, now: number): WallHostRow | undefined {
+  if (!fs.existsSync(learnedPath(host))) return undefined;
+  const read = readHostState(host, now, WALL_VENDOR_LABELS);
+  if (read.corrupt) return undefined;
+  const s = read.state;
+  return {
+    host: hostOfFile(path.basename(learnedPath(host))),
+    disabled: s.disabled !== undefined,
+    windows24h: s.windows.filter((t) => now - t < DAY_MS).length,
+    identity: s.identity !== undefined,
+    keys: Object.entries(s.keys).map(([shape, k]) => keyRow(shape, k, now)),
+  };
+}
+
+/** Every host in the learned store, by name. No page data, no paths. */
+export function wallHosts(now: number): WallHostRow[] {
+  let files: string[];
+  try {
+    files = fs.readdirSync(learnedDir()).filter((f) => /^[a-z0-9_[][^/]*\.json$/.test(f) && !f.includes('.tmp'));
+  } catch {
+    return [];
+  }
+  const rows: WallHostRow[] = [];
+  for (const f of files.sort()) {
+    const read = readStateFile(path.join(learnedDir(), f));
+    if (!read) continue;
+    rows.push({
+      host: hostOfFile(f),
+      disabled: read.disabled !== undefined,
+      windows24h: read.windows.filter((t) => now - t < DAY_MS).length,
+      identity: read.identity !== undefined,
+      keys: Object.entries(read.keys).map(([shape, k]) => keyRow(shape, k, now)),
+    });
+  }
+  return rows;
+}
+
+/** A learned file read by its own name (a hashed one has no host to name it by). Undefined when unreadable. */
+function readStateFile(file: string): HostState | undefined {
+  try {
+    return checkHostState(JSON.parse(fs.readFileSync(file, 'utf8')), WALL_VENDOR_LABELS);
+  } catch {
+    return undefined;
+  }
 }

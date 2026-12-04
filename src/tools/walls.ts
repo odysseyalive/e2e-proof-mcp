@@ -1,5 +1,5 @@
 /**
- * walls.ts — the bot-wall report tool, wall_report (DESIGN botwall-research-20261203
+ * walls.ts — the bot-wall tools: wall_report and wall_rules (DESIGN botwall-research-20261203
  * §7.4, §9a, §11.2).
  *
  * The user, 2026-12-03: "There does need to be a time where we call it quits and ask
@@ -28,8 +28,8 @@ import { guardOutbound, plainText, registrableDomain, wrapUntrusted } from '../e
 import { WALL_VENDOR_LABELS } from '../extract.js';
 import { secretInventory } from '../secrets.js';
 import { CHROME_MAJOR, hostGpu } from '../stealth.js';
-import { browserKind, fingerprintKey, gateFor, serverVersion } from '../wall-ladder.js';
-import { DAY_MS, learnedPath, loadRuleSet, readHostState, rulesHash, userRulesPath, type HostState } from '../wall-rules.js';
+import { browserKind, fingerprintKey, gateFor, pinWalls, resetWalls, serverVersion, setWallsDisabled, wallHost, wallHosts } from '../wall-ladder.js';
+import { DAY_MS, HUMAN_RUNGS, PATH_SHAPE, RUNG_IDS, learnedPath, loadRuleSet, readHostState, rulesHash, userRulesPath, type HostState, type RungId } from '../wall-rules.js';
 import { fetchUrl, type FetchResult } from './web-fetch.js';
 import type { LoginResult } from './session.js';
 
@@ -270,3 +270,91 @@ export function formatReport(r: ReportResult): CallToolResult {
 }
 
 export const wallReportTool = { definition: reportDefinition, handler: reportHandler };
+
+// ── wall_rules (O6, DESIGN §11.2) ──────────────────────────────────────────────
+
+/** The rungs `pin` takes: the automatic ones (a person's rung is never pinned). */
+export const PINNABLE_RUNGS = RUNG_IDS.filter((r) => !HUMAN_RUNGS.includes(r));
+const RULE_ACTIONS = ['list', 'inspect', 'reset', 'disable', 'enable', 'pin'] as const;
+type RuleAction = (typeof RULE_ACTIONS)[number];
+/** The only arguments wall_rules reads. Anything else (a header, a value, free text) is refused whole. */
+const RULE_ARGS = ['action', 'host', 'pathShape', 'rung'];
+
+const MANAGE_REFUSAL: Record<'unknown-host' | 'unknown-shape' | 'store-closed', string> = {
+  'unknown-host': 'refused: this server has no record of a bot wall at that host; wall_rules changes only hosts that walled here.',
+  'unknown-shape': 'refused: that host has no record of that path shape (see wall_rules inspect).',
+  'store-closed': "refused: the host's wall record could not be locked or read; nothing was changed.",
+};
+
+export type RulesResult = { ok: true; value: unknown } | { ok: false; refusal: string };
+
+/**
+ * Manage what web_fetch learned about walls. Its writes are reset, disable/enable
+ * and pin to an enumerated rung, on hosts that already walled here. It cannot write a
+ * header, a new host's rule or any text: a model-writable header would be a channel
+ * out to any host (DESIGN §11.2), and a page could ask for one. Header rules are the
+ * human's, in walls/rules.json (`e2e-proof-mcp walls edit`).
+ */
+export function wallRules(args: Record<string, unknown>, now = Date.now()): RulesResult {
+  for (const k of Object.keys(args)) {
+    if (!RULE_ARGS.includes(k)) return { ok: false, refusal: 'refused: wall_rules takes only action, host, pathShape and rung; it never writes a header or any text.' };
+  }
+  const action = args.action as RuleAction;
+  if (!RULE_ACTIONS.includes(action)) return { ok: false, refusal: `refused: action must be one of ${RULE_ACTIONS.join(', ')}.` };
+  if (action === 'list') return { ok: true, value: { hosts: wallHosts(now) } };
+  const host = typeof args.host === 'string' ? args.host.trim().toLowerCase() : '';
+  if (!HOST_ARG.test(host)) return { ok: false, refusal: 'refused: `host` must be a host as web_fetch names it (a hostname, with :port when it has one).' };
+  const shape = args.pathShape;
+  if (shape !== undefined && (typeof shape !== 'string' || !PATH_SHAPE.test(shape))) {
+    return { ok: false, refusal: 'refused: `pathShape` must be a path shape as wall_rules inspect lists it (e.g. "*.json" or "/r/").' };
+  }
+  if (args.rung !== undefined && action !== 'pin') return { ok: false, refusal: 'refused: `rung` goes with action "pin" only.' };
+  const done = (r: { ok: true } | { ok: false; why: keyof typeof MANAGE_REFUSAL }): RulesResult =>
+    r.ok ? { ok: true, value: wallHost(host, now) } : { ok: false, refusal: MANAGE_REFUSAL[r.why] };
+  switch (action) {
+    case 'inspect': {
+      const row = wallHost(host, now);
+      return row ? { ok: true, value: row } : { ok: false, refusal: MANAGE_REFUSAL['unknown-host'] };
+    }
+    case 'reset':
+      return done(resetWalls(host, now, shape as string | undefined));
+    case 'disable':
+    case 'enable':
+      if (shape !== undefined) return { ok: false, refusal: 'refused: disable and enable take a host only.' };
+      return done(setWallsDisabled(host, action === 'disable', now));
+    case 'pin':
+      if (shape === undefined) return { ok: false, refusal: 'refused: pin needs a pathShape.' };
+      if (!(PINNABLE_RUNGS as readonly unknown[]).includes(args.rung)) return { ok: false, refusal: `refused: rung must be one of ${PINNABLE_RUNGS.join(', ')}.` };
+      return done(pinWalls(host, shape as string, args.rung as RungId, now));
+  }
+}
+
+const rulesDefinition: Tool = {
+  name: 'wall_rules',
+  description:
+    'See and manage what web_fetch learned about bot walls on this machine. list: every walled host with each path ' +
+    'shape\'s state (open, cooldown, policy, exhausted) and until, winner, pin, renders in 24 h. inspect {host}: one ' +
+    'host. reset {host[, pathShape]}: clears exhausted, policy, cooldown, failures, winner and pin (the 24 h render ' +
+    'and window counts stay, so the day\'s caps still hold). disable/enable {host}: no corrections and no window for ' +
+    'it. pin {host, pathShape, rung}: fix the correction. Only hosts that walled here; it never writes headers or ' +
+    'text (the user does, with `e2e-proof-mcp walls edit`).',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: [...RULE_ACTIONS] },
+      host: { type: 'string', description: 'A host as web_fetch names it (with :port when it has one).' },
+      pathShape: { type: 'string', description: 'A path shape as list shows it, e.g. "*.json" or "/r/".' },
+      rung: { type: 'string', enum: [...PINNABLE_RUNGS], description: 'For pin: the correction to fix.' },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+};
+
+async function rulesHandler(args: Record<string, unknown>): Promise<CallToolResult> {
+  const r = wallRules(args);
+  if (!r.ok) return { content: [{ type: 'text', text: r.refusal }], isError: true };
+  return { content: [{ type: 'text', text: JSON.stringify(r.value, null, 1) }] };
+}
+
+export const wallRulesTool = { definition: rulesDefinition, handler: rulesHandler };

@@ -1002,9 +1002,11 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.match(last.searchQuery, /^"?[^/?]*127\.0\.0\.1 headless Chrome Playwright/);
     assert.doesNotMatch(last.searchQuery, /always|\//);
     assert.doesNotMatch(last.searchQuery, /:\d/, 'the hostname only, never the port');
-    // The manual reset until O6: the key's own file, relative to the config dir, never a home path.
+    // The reset (O6): wall_rules or the walls CLI, naming the store's host key, never a file or home path.
     const port = new URL(wall.base).port;
-    assert.ok(last.error.includes(`delete walls/learned/127.0.0.1_${port}.json under the e2e-proof-mcp config dir.`), last.error);
+    assert.ok(last.error.includes(`\`e2e-proof-mcp walls reset 127.0.0.1:${port}\``), last.error);
+    assert.ok(last.error.includes(`wall_rules({action: "reset", host: "127.0.0.1:${port}"})`), last.error);
+    assert.match(last.error, /the day's render and window limits still hold after a reset/);
     for (const home of [os.homedir(), process.env.HOME, sessions, walls2].filter(Boolean)) assert.ok(!last.error.includes(home), `no ${home}`);
     assert.ok(fs.existsSync(path.join(walls2, 'learned', `127.0.0.1_${port}.json`)), 'the file the sentence names');
   });

@@ -548,6 +548,8 @@ export interface KeyState {
   lastStatus?: number;
   /** Whether that render carried a `cf-mitigated` header (yes/no only, never its value), for wall_report. */
   cfMitigated?: boolean;
+  /** A rung fixed for this key by wall_rules `pin` (an enumerated id only). A user rule's pin wins over it. */
+  pin?: RungId;
 }
 
 export interface HostState {
@@ -563,6 +565,11 @@ export interface HostState {
    * learned flag, set after IDENTITY_AFTER_WALLS walled fetches; never page data.
    */
   identity?: number;
+  /**
+   * Set by wall_rules `disable` (when): web_fetch makes no correction and opens no
+   * window for this host, one plain render per fetch. Only ever stricter.
+   */
+  disabled?: number;
   keys: Record<string, KeyState>;
 }
 
@@ -575,7 +582,7 @@ const MAX_KEYS = 128;
 const MAX_STAMPS = 64;
 
 /** A path shape as refusalKey (src/wall-refusals.ts) builds one, or a policy shape one segment longer. */
-const SHAPE = /^(\*\.[a-z]{2,8}|\/|\/[^/\s]{1,64}\/([^/\s]{1,64}\/)?)$/;
+export const PATH_SHAPE = /^(\*\.[a-z]{2,8}|\/|\/[^/\s]{1,64}\/([^/\s]{1,64}\/)?)$/;
 
 function checkStamps(v: unknown, where: string): number[] {
   need(Array.isArray(v) && v.length <= MAX_STAMPS * 4 && v.every(isTime), where);
@@ -584,7 +591,7 @@ function checkStamps(v: unknown, where: string): number[] {
 
 function checkKeyState(v: unknown, where: string, vendors: readonly string[]): KeyState {
   need(isObj(v), where);
-  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated'], where);
+  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin'], where);
   const out: KeyState = { attempts: checkStamps(v.attempts, `${where}.attempts`), failures: {} };
   need(isObj(v.failures), `${where}.failures`);
   for (const [rung, at] of Object.entries(v.failures)) {
@@ -635,6 +642,10 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
     need(typeof v.cfMitigated === 'boolean', `${where}.cfMitigated`);
     out.cfMitigated = v.cfMitigated;
   }
+  if (v.pin !== undefined) {
+    need(oneOf(RUNG_IDS, v.pin) && !HUMAN_RUNGS.includes(v.pin), `${where}.pin`);
+    out.pin = v.pin;
+  }
   return out;
 }
 
@@ -642,7 +653,7 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
 export function checkHostState(raw: unknown, vendors: readonly string[] = []): HostState | undefined {
   try {
     need(isObj(raw), 'root');
-    onlyKeys(raw, ['schema', 'windows', 'lastRenderAt', 'walls', 'identity', 'keys'], 'root');
+    onlyKeys(raw, ['schema', 'windows', 'lastRenderAt', 'walls', 'identity', 'disabled', 'keys'], 'root');
     need(raw.schema === 1, 'schema');
     const out: HostState = { schema: 1, windows: checkStamps(raw.windows, 'windows'), keys: {} };
     if (raw.lastRenderAt !== undefined) {
@@ -657,9 +668,13 @@ export function checkHostState(raw: unknown, vendors: readonly string[] = []): H
       need(isTime(raw.identity), 'identity');
       out.identity = raw.identity;
     }
+    if (raw.disabled !== undefined) {
+      need(isTime(raw.disabled), 'disabled');
+      out.disabled = raw.disabled;
+    }
     need(isObj(raw.keys) && Object.keys(raw.keys).length <= MAX_KEYS * 2, 'keys');
     for (const [shape, k] of Object.entries(raw.keys)) {
-      need(SHAPE.test(shape), 'keys: shape');
+      need(PATH_SHAPE.test(shape), 'keys: shape');
       out.keys[shape] = checkKeyState(k, `keys[${shape}]`, vendors);
     }
     return out;
@@ -752,7 +767,7 @@ export function pruneHostState(s: HostState, now: number): void {
     if (k.failedPassAt !== undefined && now - k.failedPassAt >= DAY_MS) delete k.failedPassAt;
     const empty =
       !k.attempts.length && !Object.keys(k.failures).length && !k.winner && k.cooldownUntil === undefined && !k.policy && !k.exhausted &&
-      k.failedPassAt === undefined;
+      k.failedPassAt === undefined && k.pin === undefined;
     if (!empty) live.push([shape, k, Math.max(0, ...k.attempts, k.winner?.at ?? 0, k.policy?.since ?? 0, k.exhausted?.since ?? 0)]);
   }
   live.sort((a, b) => b[2] - a[2]);
