@@ -71,8 +71,20 @@ const definition: Tool = {
   annotations: { readOnlyHint: true },
 };
 
+/** The row fields that hold a name or a path (a `kind` is an enumerated label: `wall-rung` stays). */
+const NAMED_FIELDS = ['session', 'profile', 'clientSession'];
+
 async function handler(): Promise<CallToolResult> {
-  const rows = await browserStatus();
+  // A `wall-<host>` session name or profile path carries a host a page can steer (security O8 R2b):
+  // the server JSON says only that the row is one, and the names go into the fenced block.
+  const wallBrowsers: Record<string, unknown>[] = [];
+  const rows = (await browserStatus()).map((row) => {
+    const r = row as unknown as Record<string, unknown>;
+    const named = Object.entries(r).filter(([k, v]) => NAMED_FIELDS.includes(k) && typeof v === 'string' && /wall-/i.test(v));
+    if (!named.length) return row;
+    wallBrowsers.push({ pid: r.pid, ...Object.fromEntries(named) });
+    return { ...r, ...Object.fromEntries(named.map(([k]) => [k, 'wall-<host> (named in the fenced block)'])) };
+  });
   const walls = pendingWalls();
   const [e2eSlot, renderLane] = await Promise.all([slotStatus(), renderStatus()]);
   return {
@@ -97,7 +109,7 @@ async function handler(): Promise<CallToolResult> {
       },
       // Host names and path shapes from URLs callers asked web_fetch for (a page can steer
       // those): data, inside the envelope, never this server's own text (O8).
-      { type: 'text', text: wrapUntrusted(JSON.stringify({ pendingWalls: walls, walls: wallStatusRows() }, null, 1), 'browser_status walls') },
+      { type: 'text', text: wrapUntrusted(JSON.stringify({ pendingWalls: walls, walls: wallStatusRows(), wallBrowsers }, null, 1), 'browser_status walls') },
     ],
   };
 }

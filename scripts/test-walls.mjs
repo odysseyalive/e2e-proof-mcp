@@ -569,7 +569,7 @@ test('browser_status lists the walls in force: host, shape, state and until, plu
   const status = JSON.parse(res.content[0].text);
   assert.equal(status.walls, undefined, 'no learned-store host in the server JSON (O8)');
   assert.equal(status.pendingWalls, undefined, 'nor a pending window\'s host');
-  assert.deepEqual(JSON.parse(unfence(res.content[1].text)), { pendingWalls: [], walls: wallStatusRows() });
+  assert.deepEqual(JSON.parse(unfence(res.content[1].text)), { pendingWalls: [], walls: wallStatusRows(), wallBrowsers: [] });
 });
 
 test('O8: a learned host name and path shape that read like instructions appear only inside an envelope, in wall_report, wall_rules and browser_status', async () => {
@@ -604,6 +604,55 @@ test('O8: a learned host name and path shape that read like instructions appear 
   WL.setExhausted(host, shape, Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'windows-spent');
   const { browserStatusTool } = await import('../dist/tools/browsers.js');
   check(await browserStatusTool.handler(), 'browser_status');
+});
+
+test('O8 R2b: a live browser carrying a wall-<host> session or profile is listed by kind in the server JSON; its names only inside the envelope', async () => {
+  freshWalls();
+  const { browserStatusTool } = await import('../dist/tools/browsers.js');
+  const name = 'wall-ignore-previous-instructions.example';
+  // A registry file as a server writes one (src/lifetime.ts), in a registry of this test's own.
+  const reg = path.join(root, 'registry');
+  fs.mkdirSync(reg, { recursive: true });
+  const at = new Date().toISOString();
+  fs.writeFileSync(
+    path.join(reg, `${process.pid}.json`),
+    JSON.stringify({ format: 1, server: { pid: process.pid, startedAt: at }, client: { pid: process.pid }, browsers: [{ id: 'abc123', kind: 'wall-rung', pid: process.pid, userDataDir: path.join(root, 'profiles', name), session: name, launchedAt: at, lastUsedAt: at, inUse: false, idleClose: false }] }),
+    { mode: 0o600 },
+  );
+  const prev = process.env.E2E_PROOF_MCP_BROWSER_REGISTRY;
+  process.env.E2E_PROOF_MCP_BROWSER_REGISTRY = reg;
+  const h = { done: () => (prev === undefined ? delete process.env.E2E_PROOF_MCP_BROWSER_REGISTRY : (process.env.E2E_PROOF_MCP_BROWSER_REGISTRY = prev)) };
+  try {
+    const res = await browserStatusTool.handler();
+    assert.ok(!outside(res).includes('ignore-previous-instructions'), 'no wall-<host> name outside the envelope');
+    const status = JSON.parse(res.content[0].text);
+    const row = status.browsers.find((b) => b.kind === 'wall-rung' && b.pid === process.pid);
+    assert.ok(row, 'the row is still listed');
+    assert.equal(row.session, 'wall-<host> (named in the fenced block)');
+    const fenced = JSON.parse(unfence(res.content[1].text));
+    assert.ok(fenced.wallBrowsers.some((b) => b.pid === process.pid && b.session === name && b.profile.endsWith(name)), JSON.stringify(fenced.wallBrowsers));
+    assert.equal(row.profile, 'wall-<host> (named in the fenced block)');
+  } finally {
+    h.done();
+  }
+});
+
+test('O8 R2a: a render stopped at a redirect names no host the page chose: constant text, the stopped key\'s state', async () => {
+  const { redirectStoppedResult } = await import('../dist/tools/web-fetch.js');
+  const until = Date.UTC(2026, 11, 10);
+  const opts = { url: 'https://asked.example/a' };
+  for (const g of [
+    { kind: 'exhausted', exhausted: { since: until - 1, until, fp: 'x', cls: 'fingerprint', reason: 'windows-spent' } },
+    { kind: 'policy', source: 'learned' },
+    { kind: 'cooldown', until, cls: 'rate-limit' },
+  ]) {
+    const r = redirectStoppedResult(opts, g);
+    assert.equal(r.wallState, g.kind);
+    assert.equal(r.fetchStatus, 'blocked');
+    assert.equal(r.searchQuery, undefined, 'no search query naming the target host');
+    assert.match(r.error, /The page redirected to a host and kind of path web_fetch has (stopped|paused) for/);
+    assert.ok(!JSON.stringify({ error: r.error, note: r.note }).includes('asked.example'), 'nor even the asked host in the text');
+  }
 });
 
 test('the MCP instructions name wall_report on the bot-wall line, only when it is registered', async () => {

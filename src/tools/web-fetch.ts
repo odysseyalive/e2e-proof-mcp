@@ -44,6 +44,7 @@ import {
   fingerprintKey,
   lastWalledRenderAt,
   gateFor,
+  type Gate,
   isIdentityHost,
   noteWalledFetch,
   rateCooldownMs,
@@ -266,16 +267,7 @@ export async function fetchUrl(
       const k = wallKeyOf(hop.href);
       if (!k || (k.host === keyHost && k.shape === shape)) return undefined;
       const g = gateFor(hop.href, now(), rules, fp);
-      const at = { ...opts, url: hop.href };
-      const r =
-        g.kind === 'policy'
-          ? policyResult(at, g.source, g.advice)
-          : g.kind === 'exhausted'
-            ? exhaustedResult(at, g.exhausted)
-            : g.kind === 'cooldown'
-              ? cooldownResult(at, g.until, g.cls === 'rate-limit' ? 'rate-limit' : g.noWindow ? 'no-display' : 'rest')
-              : undefined;
-      return r && withNote({ ...r, url: canonicalUrl(opts.url) }, REDIRECT_STOPPED_NOTE);
+      return g.kind === 'open' ? undefined : redirectStoppedResult(opts, g);
     },
   };
   const once = (o: FetchOptions, advice: string | undefined, _ctx: ToolContext | undefined, launch?: RungLaunch): Promise<FetchResult> =>
@@ -1146,9 +1138,25 @@ interface HopStop {
   hit?: FetchResult;
 }
 
-/** Said on a result whose page redirected onto a stopped key. Constant server text. */
-export const REDIRECT_STOPPED_NOTE =
-  'the page redirected to a host and kind of path web_fetch has stopped for; nothing was sent there, and the result is that one\'s';
+/**
+ * A render whose page redirected onto a key web_fetch has stopped for (O8): nothing was
+ * sent there. Built from the URL asked for and constant text: the redirect target's host
+ * was chosen by a page, so it is never named here (security O8 review R2a); wall_rules
+ * list shows it, inside the untrusted envelope. wallState and retryAt are that key's.
+ */
+export function redirectStoppedResult(opts: FetchOptions, g: Exclude<Gate, { kind: 'open' }>): FetchResult {
+  const until = g.kind === 'exhausted' ? g.exhausted.until : g.kind === 'cooldown' ? g.until : undefined;
+  const state = g.kind === 'exhausted' ? 'given up on (exhausted)' : g.kind === 'policy' ? 'a refusal policy for' : 'resting';
+  const error =
+    `The page redirected to a host and kind of path web_fetch has ${g.kind === 'cooldown' ? 'paused' : 'stopped'} for ` +
+    `(${state}${until !== undefined ? ` until ${new Date(until).toISOString()}` : ''}). No request was sent there. That ` +
+    'host is not named here because a page chose it; wall_rules({action: "list"}) shows it. ' +
+    (g.kind === 'exhausted'
+      ? 'Before you ask the user for a bug report you MUST run your own web search on that wall and read the top results ' +
+        'with web_fetch, then call wall_report({host, findings}) with that host.'
+      : 'Do not retry this URL before then.');
+  return quietResult(opts, error, { wallState: g.kind, ...(until !== undefined ? { retryAt: new Date(until).toISOString() } : {}) });
+}
 
 async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch, stop?: HopStop): Promise<FetchResult> {
   const url = canonicalUrl(opts.url);

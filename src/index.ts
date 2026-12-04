@@ -366,7 +366,8 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
     'plus numbers read from /proc. pendingWalls() (src/tools/web-fetch.ts: hosts parsed from URLs callers asked ' +
     'web_fetch for, times and counts) and wallStatusRows() (src/tools/browsers.ts: learned-store hosts, path shapes, ' +
     'enumerated states and times) carry names a page can steer, so they are a second block inside one wrapUntrusted ' +
-    'fence, never in the server JSON. Its e2eSlot field is slotStatus() ' +
+    'fence, never in the server JSON; so is a browser row\'s wall-<host> session name or profile path (the row ' +
+    'itself says only that it is one). Its e2eSlot field is slotStatus() ' +
     '(src/e2e-slot.ts) and renderLane is renderStatus() (src/render-lane.ts): ticket and claim files other local processes wrote — pids, timestamps, a session id, and a cwd and ' +
     'command clamped to 200 printable characters — never page content. renderLane.log is the turn log as its path ' +
     'and numbers (turn counts, waits), no session, tool or URL. queue is browserQueue.snapshot() (src/queue.ts), ' +

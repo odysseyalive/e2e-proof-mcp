@@ -1733,7 +1733,8 @@ test('O8: web_fetch never follows a redirect onto a key it has stopped for: 0 re
   assert.equal(wall.hitsOn('/always-x/'), 0, 'the stopped key received 0 requests');
   assert.equal(r.wallState, 'exhausted', 'the result is the stopped key\'s');
   assert.equal(r.url, `http://127.0.0.1:${startPort}/go`);
-  assert.match(r.note ?? '', /redirected to a host and kind of path web_fetch has stopped for/);
+  assert.match(r.error, /The page redirected to a host and kind of path web_fetch has stopped for \(given up on \(exhausted\) until /);
+  assert.ok(!`${r.error} ${r.note ?? ''} ${r.searchQuery ?? ''}`.includes('localhost'), 'the redirect target\'s host is never in the server text (R2a)');
   // The control: a redirect to an open key on the same host is followed.
   const open = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go-open` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
   assert.equal(open.wallState, undefined);
