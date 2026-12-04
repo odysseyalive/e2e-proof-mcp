@@ -589,8 +589,16 @@ test('web_fetch wall handling (1/3): tiers, the window, a saved clearance', { sk
 
 test('web_fetch wall handling (2/3): a key that walled once and now reads spends no wall budget', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
   const { base, hits, state } = await wallHandlingSite(t);
-  await t.test('a key that walled once and now reads spends no wall budget: every read past the day cap is still ok', async () => {
+  await t.test('a key that walled once and now reads spends no wall budget: every read past the day cap is still ok', async (st) => {
     const walls = freshWalls();
+    // O9: a day cap of 2 in this part's own rules, so "past the cap" takes 6 renders, not
+    // 16 (the shipped 12 ran this part 65-152 s against node:test's 240 s limit). Written
+    // before the first fetch: the rules hash is part of the key's fingerprint. The next
+    // part never reads it: this part ends on a walls dir of its own, pass or fail.
+    const CAP = 2;
+    fs.mkdirSync(walls, { recursive: true });
+    fs.writeFileSync(path.join(walls, 'rules.json'), JSON.stringify({ schema: 1, budgets: { attemptsPerKeyPerDay: CAP } }));
+    st.after(() => freshWalls());
     process.env.DISPLAY = process.env.DISPLAY || ':0';
     const name = wallSessionName(base);
     const clearance = path.join(sessions, `${name}.json`);
@@ -609,6 +617,8 @@ test('web_fetch wall handling (2/3): a key that walled once and now reads spends
     assert.equal(first.fetchStatus, 'ok');
     assert.equal(solves, 1);
     const cap = WR.effectiveBudgets(WR.loadRuleSet()).attemptsPerKeyPerDay;
+    // A rules file that failed to load is ignored with a log line: the cap would quietly be 12.
+    assert.equal(cap, CAP, 'the part\'s own day cap is in force');
     for (let i = 0; i < cap + 3; i++) {
       const r = await fetchUrl({ url: `${base}/k1/a?i=${i}` }, { trust: 'stdio' }, solve, { notify: () => {} });
       assert.equal(r.fetchStatus, 'ok', `read ${i}: ${r.wallState ?? ''} ${r.error ?? ''}`);
@@ -619,6 +629,14 @@ test('web_fetch wall handling (2/3): a key that walled once and now reads spends
     assert.equal(k.attempts.length, 1, 'only the walled render is counted');
     assert.equal(k.winner.rung, 'baseline', 'the rung that rendered, never a human rung');
     assert.ok(walls);
+    // And the reads above went past fetchUrl's own cap, not only the one read here: with
+    // the key's day spent, the next fetch of it sends nothing.
+    const sent = hits.filter((u) => u.startsWith('/k1/')).length;
+    assert.equal(WL.reserveRender(new URL(base).host, '/k1/', Date.now(), cap), 'ok');
+    const spent = await fetchUrl({ url: `${base}/k1/a?spent` }, { trust: 'stdio' }, solve, { notify: () => {} });
+    assert.notEqual(spent.fetchStatus, 'ok');
+    assert.equal(hits.filter((u) => u.startsWith('/k1/')).length, sent, 'a spent key sends nothing');
+    assert.equal(solves, 1);
   });
 
 });
