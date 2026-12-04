@@ -233,9 +233,11 @@ export async function fetchUrl(
   if (gate.kind === 'cooldown') {
     return cooldownResult(opts, gate.until, gate.cls === 'rate-limit' ? 'rate-limit' : gate.noWindow ? 'no-display' : 'rest');
   }
-  if (!trusted || opts.session) return fetchOnce(opts, undefined, ctx);
-  // wall_rules `disable` (O6): one plain render, no correction, no window, nothing recorded.
-  if (gate.disabled) return fetchOnce(opts, undefined, ctx);
+  // A read by a saved clearance's name, a caller with no stdio trust, and a host
+  // wall_rules disabled (O6) get one plain render: no correction and no window. It is
+  // still a render of this key like any other (security O6 F3-1): reserved within the
+  // day's budget and the hard cap below, and recorded when it walls.
+  const plainOnly = !trusted || Boolean(opts.session) || gate.disabled === true;
   const exhaust = (cls: WallClass, reason: ExhaustReason, vendor?: string) =>
     exhaustedResult(opts, setExhausted(keyHost, shape, now(), fp, cls, reason, vendor));
 
@@ -249,6 +251,20 @@ export async function fetchUrl(
   const reservedAt = now();
   const reserved = gate.known && !gate.corrupt;
   if (reserved && reserveRender(keyHost, shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
+  if (plainOnly) {
+    const r = await fetchOnce(opts, undefined, ctx);
+    const m = wallMeta.get(r);
+    if (m?.cls === 'rate-limit' && !gate.corrupt) {
+      return cooldownResult(opts, setCooldown(keyHost, shape, now(), now() + rateCooldownMs(m.retryAfter, now()), 'rate-limit'), 'rate-limit');
+    }
+    if (!walled.has(r)) {
+      if (reserved) releaseRender(keyHost, shape, reservedAt, now());
+      return r;
+    }
+    const c: WallClass = m?.cls && m.cls !== 'rate-limit' ? m.cls : 'unknown-wall';
+    if (!gate.corrupt) recordWall(keyHost, shape, now(), c, 'baseline', !gate.known, { status: m?.status, cfMitigated: m?.cfMitigated });
+    return withSearch(r, c, host, m?.vendor);
+  }
 
   const saved = fs.existsSync(sessionFilePath(wall));
   // The solve-profile rung (O4): the host's identity profile, when a human solve
@@ -523,6 +539,24 @@ export async function fetchUrl(
   // A real browser got the page and this one was refused right after: every
   // correction this server has is spent for this host and kind of path.
   return harvested() ?? exhaust(cls, 'solved-still-walled', meta?.vendor);
+}
+
+/**
+ * wall_report's verification read (O6, security F1-1): one plain render in a separate
+ * short-lived browser that can reach no refused site on any hop (the walled site, and
+ * hosts whose keys web_fetch stopped for). No gate, no ladder, no window, nothing
+ * learned. `touched` is true when a main-frame navigation went toward a refused site:
+ * the caller does not count that read, whatever it returned.
+ */
+export async function verificationRead(
+  url: string,
+  refuse: (hostname: string) => boolean,
+  refuseNames: readonly string[],
+): Promise<{ result: FetchResult; touched: boolean }> {
+  const launch: RungLaunch = { rung: 'baseline', gpu: false, refuse, refuseNames };
+  // Its own cache key: a plain read of the same URL elsewhere is never reused for it.
+  const result = await fetchOnce({ url, linkScope: 'outbound' }, undefined, undefined, launch);
+  return { result, touched: launch.leftSite === true };
 }
 
 /** Said on a result read from the human's own window (human-harvest, O5; the user's Q4 decision). Constant server text. */
@@ -1061,13 +1095,16 @@ interface RungLaunch {
   host?: string;
   /** headed-virtual (O5): the identity profile, headed on a private Xvfb (src/xvfb.ts). */
   virtual?: boolean;
-  /** Set by the render: a main-frame navigation off the walled site was refused. */
+  /** Set by the render: a main-frame navigation off the walled site was refused (or, with `refuse`, toward a refused site). */
   leftSite?: boolean;
+  /** wall_report's verification read: sites no hop may reach (openRungContext). */
+  refuse?: (hostname: string) => boolean;
+  refuseNames?: readonly string[];
 }
 
 async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch): Promise<FetchResult> {
   const url = canonicalUrl(opts.url);
-  const cached = cache.get(`${url}|links=${opts.links ? 1 : 0}|scope=${opts.linkScope ?? 'outbound'}|session=${opts.session ?? ''}${launch ? `|rung=${launch.rung}` : ''}`);
+  const cached = cache.get(`${url}|links=${opts.links ? 1 : 0}|scope=${opts.linkScope ?? 'outbound'}|session=${opts.session ?? ''}${launch ? `|rung=${launch.rung}${launch.refuse ? "|verify" : ""}` : ''}`);
   if (cached) return cached;
   // ctx: a cancelled fetch leaves the render queue, and a long wait heartbeats.
   const { value, note } = await withRender('web_fetch', () => renderOnce(opts, wallAdvice, launch), { signal: ctx?.signal, progress: ctx?.progress });
@@ -1087,7 +1124,7 @@ async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolCont
 async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: RungLaunch): Promise<FetchResult> {
   const url = canonicalUrl(opts.url);
   const linkScope: LinkScope = opts.linkScope ?? 'outbound';
-  const cacheKey = `${url}|links=${opts.links ? 1 : 0}|scope=${linkScope}|session=${opts.session ?? ''}${launch ? `|rung=${launch.rung}` : ''}`;
+  const cacheKey = `${url}|links=${opts.links ? 1 : 0}|scope=${linkScope}|session=${opts.session ?? ''}${launch ? `|rung=${launch.rung}${launch.refuse ? "|verify" : ""}` : ''}`;
   const cached = cache.get(cacheKey);
   if (cached) return cached;
 
@@ -1123,7 +1160,15 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     if (launch) {
       // A wall rung: its own short-lived browser, never the shared profile, closed
       // with the page. Nothing is written back from it.
-      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState, profileDir: launch.profileDir, host: launch.host, virtual: launch.virtual });
+      const rung = await openRungContext({
+        gpu: launch.gpu,
+        storageState: launch.storageState,
+        profileDir: launch.profileDir,
+        host: launch.host,
+        virtual: launch.virtual,
+        refuse: launch.refuse,
+        refuseNames: launch.refuseNames,
+      });
       cleanup = () => {
         if (rung.leftSite?.()) launch.leftSite = true;
         return rung.close();

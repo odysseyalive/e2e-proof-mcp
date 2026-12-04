@@ -534,3 +534,121 @@ test('the MCP instructions name wall_report on the bot-wall line, only when it i
     await server.close();
   }
 });
+
+// ── Security O6 re-dispatch: F3-1, F1-1, F3-2 ─────────────────────────────────
+
+test('wall_rules reset never lifts a rate limit before its time (F3-2)', () => {
+  freshWalls();
+  const host = seedExhausted();
+  const now = T0 + 5000;
+  WL.setCooldown(host, '*.json', now, now + 120_000, 'rate-limit');
+  WL.setCooldown(host, '/r/', now, now + 120_000, 'fingerprint');
+  assert.equal(wallRules({ action: 'reset', host }, now).ok, true);
+  const rules = WR.loadRuleSet();
+  const fp = WL.fingerprintKey(rules);
+  const g = WL.gateFor(WALLED_URL, now + 60_000, rules, fp);
+  assert.equal(g.kind, 'cooldown', 'the 429 rest stands');
+  assert.equal(g.cls, 'rate-limit');
+  assert.equal(WL.gateFor('https://walled.example/r/sub/', now + 60_000, rules, fp).kind, 'open', 'a rest of our own is cleared');
+  assert.equal(WL.gateFor(WALLED_URL, now + 120_001, rules, fp).kind, 'open', 'and the 429 ends on time');
+});
+
+test('security O6 (BROWSER=1): disable never lifts the day budget or the hard cap (F3-1); a redirect toward the walled site sends it nothing and does not count (F1-1); reset keeps a Retry-After (F3-2)', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  const { closeBrowser } = await import('../dist/browser.js');
+  const { fetchUrl } = await import('../dist/tools/web-fetch.js');
+  const { setGpuProbe } = await import('../dist/stealth.js');
+  setGpuProbe({ platform: 'darwin' });
+  const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  process.env.DISPLAY = display.DISPLAY || ':0';
+  t.after(async () => {
+    Object.assign(process.env, display);
+    for (const k of Object.keys(display)) if (display[k] === undefined) delete process.env[k];
+    await wall.close();
+    await closeBrowser();
+  });
+  let windows = 0;
+  const opener = async () => {
+    windows++;
+    return { name: 'x', path: '', capturedAt: '', mode: 'challenge', ok: true };
+  };
+  const ctx = { trust: 'stdio' };
+  const seams = (now) => ({ notify: () => {}, now, boundMs: 2_000, sleep: async () => {} });
+  const budgets = WR.effectiveBudgets(WR.loadRuleSet());
+  const port = new URL(wall.base).port;
+  const host = `127.0.0.1:${port}`;
+  const t0 = Date.now();
+
+  await t.test('F3-1, the PoC shape: the day budget full, reset + disable, 35 fetches send nothing and every result is blocked', async () => {
+    freshWalls();
+    const url = `${wall.base}/always-f31a/a`;
+    const { shape } = WL.wallKeyOf(url);
+    WL.recordWall(host, shape, t0, 'fingerprint', 'baseline', true);
+    const { WALL_VENDOR_LABELS } = await import('../dist/extract.js');
+    WR.updateHostState(host, t0, (s) => {
+      while (s.keys[shape].attempts.length < budgets.attemptsPerKeyPerDay) s.keys[shape].attempts.push(t0 - s.keys[shape].attempts.length);
+    }, WALL_VENDOR_LABELS);
+    assert.equal(wallRules({ action: 'reset', host }, t0).ok, true);
+    assert.equal(wallRules({ action: 'disable', host }, t0).ok, true);
+    const before = wall.hitsOn('/always-f31a/');
+    for (let i = 0; i < 35; i++) {
+      const r = await fetchUrl({ url }, ctx, opener, seams(t0 + 1000 + i));
+      assert.equal(r.fetchStatus, 'blocked', `fetch ${i}`);
+      assert.ok(r.wallState, `fetch ${i}: a wall state, nothing sent`);
+    }
+    assert.equal(wall.hitsOn('/always-f31a/') - before, 0, 'no request past the day budget');
+    assert.equal(windows, 0);
+  });
+
+  await t.test('F3-1: a disabled host from a fresh day renders within the day budget, never past the hard cap, then stops', async () => {
+    freshWalls();
+    windows = 0;
+    const url = `${wall.base}/always-f31b/a`;
+    const { shape } = WL.wallKeyOf(url);
+    WL.recordWall(host, shape, t0, 'fingerprint', 'baseline', true); // the host walled here once: wall_rules may act on it
+    assert.equal(wallRules({ action: 'reset', host }, t0).ok, true);
+    assert.equal(wallRules({ action: 'disable', host }, t0).ok, true);
+    let stoppedAt;
+    for (let i = 0; i < 35; i++) {
+      const r = await fetchUrl({ url }, ctx, opener, seams(t0 + 1000 + i));
+      assert.equal(r.fetchStatus, 'blocked');
+      if (r.wallState && stoppedAt === undefined) stoppedAt = wall.hitsOn('/always-f31b/');
+      if (stoppedAt !== undefined) assert.equal(wall.hitsOn('/always-f31b/'), stoppedAt, `fetch ${i}: nothing more is sent`);
+    }
+    const hits = wall.hitsOn('/always-f31b/');
+    assert.ok(stoppedAt !== undefined, 'it stops');
+    assert.ok(hits <= budgets.attemptsPerKeyPerDay, `hits ${hits} <= ${budgets.attemptsPerKeyPerDay}`);
+    assert.ok(hits <= WR.HARD_CAPS.attemptsPerKeyPerDay);
+    assert.equal(windows, 0, 'disabled: no window');
+  });
+
+  await t.test('F1-1, the PoC shape: a finding that redirects toward the exhausted walled site sends it nothing and does not count', async () => {
+    freshWalls();
+    const walledUrl = `http://victim.co.localhost:${port}/sibling/fine?q=PRIVATEQUERY#frag`;
+    const k = WL.wallKeyOf(walledUrl);
+    const now = Date.now();
+    WL.recordWall(k.host, k.shape, now - 5000, 'fingerprint', 'baseline', true, { status: 403, cfMitigated: true });
+    WL.setExhausted(k.host, k.shape, now - 4000, WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'solved-still-walled', 'Cloudflare');
+    const before = wall.hits.length;
+    const r = await wallReport({ host: k.host, findings: [{ url: `${wall.base}/sibling/start`, finding: 'a redirector' }] }, { allowLoopbackForTest: true, now });
+    const reached = wall.hits.slice(before).map((h) => h.headers.host);
+    assert.equal(r.ok, false);
+    assert.deepEqual(r.rejected.map((x) => x.why), ['reached-walled-site']);
+    assert.equal(reached.filter((h) => /co\.localhost/.test(h)).length, 0, `no hop reached the walled site: ${reached.join(', ')}`);
+    assert.equal(wall.hitsOn('/sibling/fine'), 0);
+  });
+
+  await t.test('F3-2: a 429 with Retry-After 120, then reset: a fetch inside the 120 s sends nothing', async () => {
+    freshWalls();
+    const url = `${wall.base}/rate/x.json`;
+    const before = wall.hitsOn('/rate/');
+    const first = await fetchUrl({ url }, ctx, opener, seams(t0));
+    assert.equal(first.wallState, 'cooldown');
+    assert.equal(wall.hitsOn('/rate/') - before, 1);
+    assert.equal(wallRules({ action: 'reset', host }, t0 + 1000).ok, true);
+    const again = await fetchUrl({ url }, ctx, opener, seams(t0 + 60_000));
+    assert.equal(again.wallState, 'cooldown');
+    assert.equal(wall.hitsOn('/rate/') - before, 1, 'nothing sent inside the Retry-After');
+    assert.equal(windows, 0);
+  });
+});

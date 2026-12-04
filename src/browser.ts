@@ -933,7 +933,21 @@ async function seedFromSession(context: BrowserContext, dir: string, file: strin
  * so the only difference from the baseline render is the correction itself.
  * Closed by the caller once the render is done; close() never throws.
  */
-export async function openRungContext(opts: { gpu: boolean; storageState?: string; profileDir?: string; host?: string; virtual?: boolean }): Promise<SessionContext> {
+export async function openRungContext(opts: {
+  gpu: boolean;
+  storageState?: string;
+  profileDir?: string;
+  host?: string;
+  virtual?: boolean;
+  /**
+   * wall_report's verification read (O6, security F1-1): sites this browser must never
+   * reach, on any hop. `refuseNames` (DNS names) fail in the resolver, so a redirect
+   * hop onto one is never sent; `refuse` aborts any routed request to a matching host
+   * (an IP literal included) and marks a main-frame navigation toward one as leftSite.
+   */
+  refuse?: (hostname: string) => boolean;
+  refuseNames?: readonly string[];
+}): Promise<SessionContext> {
   if (opts.profileDir && opts.virtual) {
     // headed-virtual (O5): the identity rung, headed, on a private Xvfb; never the user's display.
     const display = await startVirtualDisplay();
@@ -952,13 +966,45 @@ export async function openRungContext(opts: { gpu: boolean; storageState?: strin
     }
   }
   if (opts.profileDir) return openIdentityRung(opts.profileDir, opts.gpu, opts.host ?? '');
-  const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: stealthArgs(opts.gpu) });
+  const names = (opts.refuseNames ?? []).filter((d) => /^[a-z0-9.-]+$/.test(d) && !/^[\d.]+$/.test(d));
+  const rules = names.flatMap((d) => [`MAP ${d} ~NOTFOUND`, `MAP *.${d} ~NOTFOUND`]).join(', ');
+  const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: [...stealthArgs(opts.gpu), ...(rules ? [`--host-resolver-rules=${rules}`] : [])] });
   const handle = trackBrowser({ kind: 'wall-rung', close: () => browser.close() });
   try {
     const context = await browser.newContext({ ...stealthContextOptions, ...(opts.storageState ? { storageState: opts.storageState } : {}) });
+    let touched = false;
+    const refuse = opts.refuse;
+    if (refuse) {
+      const refused = (url: string) => {
+        try {
+          const u = new URL(url);
+          return (u.protocol === 'http:' || u.protocol === 'https:') && refuse(u.hostname.toLowerCase().replace(/^\[|\]$/g, ''));
+        } catch {
+          return true; // cannot tell: the safe side
+        }
+      };
+      await context.route('**/*', (route) => {
+        if (!refused(route.request().url())) return route.fallback();
+        try {
+          if (route.request().isNavigationRequest() && !route.request().frame().parentFrame()) touched = true;
+        } catch {
+          touched = true;
+        }
+        return route.abort('blockedbyclient');
+      });
+      // A redirect hop is never routed, but it is announced: the read touched a refused site.
+      context.on('request', (req) => {
+        try {
+          if (req.isNavigationRequest() && !req.frame().parentFrame() && refused(req.url())) touched = true;
+        } catch {
+          /* a request whose frame is gone */
+        }
+      });
+    }
     await context.addInitScript(STEALTH_INIT);
     return {
       context,
+      ...(refuse ? { leftSite: () => touched } : {}),
       close: async () => {
         await context.close().catch(() => {});
         await browser.close().catch(() => {});

@@ -1270,3 +1270,27 @@ test('headed-virtual (O5): the identity rung runs headed on a real private Xvfb,
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('openRungContext refuse (O6, security F1-1): a redirect hop toward a refused name is never sent, the main-frame navigation is marked, and the rung browser is untracked on close', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async () => {
+  const { createServer } = http;
+  const { openRungContext } = await import('../dist/browser.js');
+  const hosts = [];
+  const server = createServer((req, res) => {
+    hosts.push(req.headers.host);
+    if (req.url === '/start') return res.writeHead(302, { location: `http://refused.localhost:${server.address().port}/x` }).end();
+    res.writeHead(200, { 'content-type': 'text/html' }).end('<title>ok</title>');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const rung = await openRungContext({ gpu: false, refuse: (h) => h === 'refused.localhost', refuseNames: ['refused.localhost'] });
+  try {
+    const page = await rung.context.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}/start`).catch(() => {});
+    assert.deepEqual(hosts.filter((h) => h.startsWith('refused.')), [], 'the hop was never sent');
+    assert.equal(rung.leftSite(), true, 'the read is marked as having gone toward a refused site');
+    assert.ok(trackedBrowsers().some((b) => b.kind === 'wall-rung'));
+  } finally {
+    await rung.close();
+    await new Promise((r) => server.close(r));
+  }
+  assert.ok(!trackedBrowsers().some((b) => b.kind === 'wall-rung'), 'untracked on close');
+});

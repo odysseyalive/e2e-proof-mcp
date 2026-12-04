@@ -30,8 +30,7 @@ import { secretInventory } from '../secrets.js';
 import { CHROME_MAJOR, hostGpu } from '../stealth.js';
 import { browserKind, fingerprintKey, gateFor, pinWalls, resetWalls, serverVersion, setWallsDisabled, wallHost, wallHosts } from '../wall-ladder.js';
 import { DAY_MS, HUMAN_RUNGS, PATH_SHAPE, RUNG_IDS, learnedPath, loadRuleSet, readHostState, rulesHash, userRulesPath, type HostState, type RungId } from '../wall-rules.js';
-import { fetchUrl, type FetchResult } from './web-fetch.js';
-import type { LoginResult } from './session.js';
+import { verificationRead, type FetchResult } from './web-fetch.js';
 
 /** At most this many findings are verified per call: each is one render. */
 export const MAX_FINDINGS = 5;
@@ -69,13 +68,16 @@ export type FindingRejection =
   | 'walled-site'
   | 'refused-by-guard'
   | 'its-host-is-walled'
-  | 'not-read-ok';
+  | 'not-read-ok'
+  /** The read went (or redirected) toward the walled site or a host web_fetch stopped for: it does not count. */
+  | 'reached-walled-site';
 
 export interface ReportSeams {
-  /** Replaces the verification read (tests). The default is fetchUrl's plain render. */
-  fetch?: (url: string) => Promise<FetchResult>;
-  /** Handed to fetchUrl as its window opener, so a test can count windows: the plain render never calls it. */
-  openWindow?: (o: { identity?: string }) => Promise<LoginResult>;
+  /**
+   * Replaces the verification read (tests). The default is verificationRead: a plain
+   * render in a short-lived browser that can reach no refused site on any hop.
+   */
+  fetch?: (url: string, refuse: (hostname: string) => boolean, refuseNames: readonly string[]) => Promise<FetchResult | { result: FetchResult; touched: boolean }>;
   now?: number;
   /**
    * Lets a finding on a loopback address count. Only the tests set it, by calling
@@ -127,9 +129,10 @@ function reportBody(host: string, state: HostState, now: number): string {
 /**
  * Verify the findings and build the report. Refuses (constant text) unless at least
  * one finding is an http(s) URL off the walled site that passes the outbound guard
- * and that web_fetch reads `ok`. The read is fetchUrl with NO tool context: a plain
- * render that opens no window, walks no ladder and writes no learned state (and a
- * finding whose own host and path are exhausted, a policy or resting gets no request).
+ * and that web_fetch reads `ok`. The read is verificationRead (src/tools/web-fetch.ts):
+ * a plain render in a short-lived browser that opens no window, walks no ladder, writes
+ * no learned state and can reach the walled site, or a host web_fetch has stopped for,
+ * on no hop; a finding whose own key is not open gets no request at all.
  */
 export async function wallReport(args: Record<string, unknown>, seams: ReportSeams = {}): Promise<ReportResult> {
   const now = seams.now ?? Date.now();
@@ -149,7 +152,18 @@ export async function wallReport(args: Record<string, unknown>, seams: ReportSea
   const raw = Array.isArray(args.findings) ? args.findings.slice(0, MAX_FINDINGS) : [];
   const rules = loadRuleSet();
   const fp = fingerprintKey(rules);
-  const read_ = seams.fetch ?? ((url: string) => fetchUrl({ url }, undefined, seams.openWindow));
+  // The sites no hop of a verification read may reach (security O6 F1-1): the walled
+  // site (its hostname and registrable domain), and every host with a key web_fetch
+  // has stopped for (exhausted, policy, cooldown). Hashed store names have no host to name.
+  const walledSite = registrableDomain(walledName);
+  const stopped = new Set(
+    wallHosts(now)
+      .filter((h) => !h.host.startsWith('_h-') && h.keys.some((k) => k.state !== 'open'))
+      .map((h) => h.host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '')),
+  );
+  const refuse = (h: string) => h === walledName || registrableDomain(h) === walledSite || stopped.has(h);
+  const refuseNames = [walledSite, ...stopped];
+  const read_ = seams.fetch ?? ((url: string) => verificationRead(url, refuse, refuseNames));
   const found: { url: string; title: string; finding: string }[] = [];
   for (const [index, f] of raw.entries()) {
     const o = (f ?? {}) as { url?: unknown; finding?: unknown };
@@ -188,7 +202,21 @@ export async function wallReport(args: Record<string, unknown>, seams: ReportSea
       rejected.push({ index, why: 'its-host-is-walled' });
       continue;
     }
-    const r = await read_(u.href);
+    const got = await read_(u.href, refuse, refuseNames);
+    const { result: r, touched } = 'result' in got ? got : { result: got, touched: false };
+    // Judged where the read ended too, not only where it began: a redirect onto the
+    // walled site or a stopped key never counts.
+    let endedOffLimits = touched;
+    try {
+      const end = new URL(r.url);
+      endedOffLimits ||= refuse(end.hostname.toLowerCase().replace(/^\[|\]$/g, '')) || gateFor(end.href, now, rules, fp).kind !== 'open';
+    } catch {
+      endedOffLimits = true;
+    }
+    if (endedOffLimits) {
+      rejected.push({ index, why: 'reached-walled-site' });
+      continue;
+    }
     if (r.fetchStatus !== 'ok') {
       rejected.push({ index, why: 'not-read-ok', fetchStatus: r.fetchStatus });
       continue;
@@ -334,9 +362,9 @@ const rulesDefinition: Tool = {
   description:
     'See and manage what web_fetch learned about bot walls on this machine. list: every walled host with each path ' +
     'shape\'s state (open, cooldown, policy, exhausted) and until, winner, pin, renders in 24 h. inspect {host}: one ' +
-    'host. reset {host[, pathShape]}: clears exhausted, policy, cooldown, failures, winner and pin (the 24 h render ' +
+    'host. reset {host[, pathShape]}: clears exhausted, policy, a rest, failures, winner and pin (a rate limit, and the 24 h render ' +
     'and window counts stay, so the day\'s caps still hold). disable/enable {host}: no corrections and no window for ' +
-    'it. pin {host, pathShape, rung}: fix the correction. Only hosts that walled here; it never writes headers or ' +
+    'it (its renders still count against the day\'s caps). pin {host, pathShape, rung}: fix the correction. Only hosts that walled here; it never writes headers or ' +
     'text (the user does, with `e2e-proof-mcp walls edit`).',
   inputSchema: {
     type: 'object',

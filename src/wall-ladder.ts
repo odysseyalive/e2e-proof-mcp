@@ -527,8 +527,8 @@ function manage(host: string, now: number, fn: (s: HostState) => boolean, shape?
 }
 
 /**
- * Reset a host (or one path shape of it): its exhausted, policy, cooldown, rung
- * failures, winner, pin and last-seen labels are cleared. Its rolling-24 h walled
+ * Reset a host (or one path shape of it): its exhausted, policy, cooldown (but never
+ * a rate limit still in force), rung failures, winner, pin and last-seen labels are cleared. Its rolling-24 h walled
  * renders and human windows are NOT: they are what the hard caps count, so no
  * number of reset-and-fetch cycles gets past the day's caps (the user: "there should
  * not be an endless loop of retrying fixes").
@@ -539,7 +539,10 @@ export function resetWalls(host: string, now: number, shape?: string): ManageRes
     if (!shapes.length && shape !== undefined) return false;
     for (const sh of shapes) {
       const k = s.keys[sh];
-      s.keys[sh] = { attempts: k.attempts, failures: {} };
+      // A rate limit is the site's own answer (HTTP 429, Retry-After): a reset never
+      // lifts it before its time (security O6 F3-2). Any other rest is cleared.
+      const rate = k.lastClass === 'rate-limit' && k.cooldownUntil !== undefined && now < k.cooldownUntil;
+      s.keys[sh] = { attempts: k.attempts, failures: {}, ...(rate ? { cooldownUntil: k.cooldownUntil, lastClass: 'rate-limit' as const } : {}) };
     }
     return true;
   }, shape);
