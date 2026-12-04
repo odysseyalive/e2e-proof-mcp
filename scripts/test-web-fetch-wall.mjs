@@ -1479,3 +1479,97 @@ test('web_fetch identity (O4): the window solves in the identity profile once a 
     fs.rmSync(path.join(dir, 'SingletonLock'), { force: true });
   }
 });
+
+// ── O5: one window per host across processes (DESIGN §7.1) ────────────────────
+// A child process stands in for a second e2e-proof-mcp server: it takes the host's
+// window marker exactly as fetchUrl does, then holds it until it is killed.
+async function markerHolder(wallsDir, host) {
+  const { spawn } = await import('node:child_process');
+  const code =
+    `const WR = await import(${JSON.stringify(new URL('../dist/wall-rules.js', import.meta.url).href)});` +
+    `const m = WR.takeWindowMarker(${JSON.stringify(host)}, Date.now(), ${WALL_WINDOW_MS});` +
+    `process.stdout.write(m.taken ? 'taken\\n' : 'refused\\n'); setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+    env: { ...process.env, E2E_PROOF_MCP_WALLS: wallsDir },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const said = await new Promise((resolve, reject) => {
+    child.stdout.once('data', (b) => resolve(String(b).trim()));
+    child.once('exit', () => reject(new Error('the marker holder exited early')));
+  });
+  const gone = new Promise((r) => child.once('exit', r));
+  return { said, pid: child.pid, kill: async () => { child.kill('SIGKILL'); await gone; } };
+}
+
+test('window marker (O5): another live process holds the host\'s window; a dead or overdue holder is taken over; release removes only its own', async (t) => {
+  const walls = freshWalls();
+  const host = 'marker.example';
+  const holder = await markerHolder(walls, host);
+  t.after(() => holder.kill());
+  assert.equal(holder.said, 'taken');
+  const file = WR.windowMarkerPath(host);
+  assert.equal(path.dirname(file), path.join(walls, 'windows'));
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'owner-only');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).pid, holder.pid);
+  // Two processes never both hold it.
+  assert.equal(WR.windowOpenElsewhere(host, Date.now(), WALL_WINDOW_MS), true);
+  assert.equal(WR.takeWindowMarker(host, Date.now(), WALL_WINDOW_MS).taken, false);
+  // The holder dies without releasing (a crashed server): its marker is stale and taken over.
+  await holder.kill();
+  assert.equal(WR.windowOpenElsewhere(host, Date.now(), WALL_WINDOW_MS), false);
+  const mine = WR.takeWindowMarker(host, Date.now(), WALL_WINDOW_MS);
+  assert.equal(mine.taken, true, 'a dead holder\'s marker is taken over');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).pid, process.pid);
+  mine.release();
+  assert.equal(fs.existsSync(file), false, 'released');
+  // A live holder past its window's deadline plus the grace is stale too.
+  const overdue = Date.now() - WALL_WINDOW_MS - WR.WINDOW_MARKER_GRACE_MS - 1;
+  fs.writeFileSync(file, JSON.stringify({ pid: process.ppid, at: overdue }), { mode: 0o600 });
+  assert.equal(WR.windowOpenElsewhere(host, Date.now(), WALL_WINDOW_MS), false);
+  const late = WR.takeWindowMarker(host, Date.now(), WALL_WINDOW_MS);
+  assert.equal(late.taken, true, 'an overdue marker is taken over');
+  // A marker taken over after ours went stale is never removed by our late release.
+  const other = JSON.stringify({ pid: process.ppid, at: Date.now() });
+  fs.writeFileSync(file, other, { mode: 0o600 });
+  late.release();
+  assert.equal(fs.readFileSync(file, 'utf8'), other, 'only its own marker is removed');
+  // A page or a host never names a path outside windows/.
+  assert.equal(path.dirname(WR.windowMarkerPath('../../etc')), path.join(walls, 'windows'));
+  fs.rmSync(file, { force: true });
+});
+
+test('web_fetch window marker (O5): a window held by another process opens none here and spends no budget; once that process is gone one opens, and its marker goes when it ends', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  // A display is claimed so a window "can" open; the opener seam is all that runs.
+  process.env.DISPLAY = display.DISPLAY || ':0';
+  const walls = freshWalls();
+  const host = new URL(wall.base).hostname;
+  const holder = await markerHolder(walls, host);
+  t.after(async () => {
+    Object.assign(process.env, display);
+    for (const k of Object.keys(display)) if (display[k] === undefined) delete process.env[k];
+    await holder.kill();
+    await wall.close();
+    await closeBrowser();
+  });
+  let windows = 0;
+  let markerDuring;
+  const opener = async () => {
+    windows++;
+    markerDuring = JSON.parse(fs.readFileSync(WR.windowMarkerPath(host), 'utf8')).pid;
+    return { name: wallSessionName(wall.base), path: '', capturedAt: '', mode: 'challenge', ok: false, cancelled: true, error: 'closed' };
+  };
+  const seams = { notify: () => {}, boundMs: 5_000, sleep: async () => {} };
+  const held = await fetchUrl({ url: `${wall.base}/always-mk/a` }, { trust: 'stdio' }, opener, seams);
+  assert.equal(windows, 0, 'no second window while another process holds one');
+  assert.equal(held.fetchStatus, 'awaiting-human');
+  assert.equal(held.error, awaitingHumanAdvice(host, wallSessionName(wall.base), WALL_WINDOW_MS));
+  assert.equal(WR.readHostState(host, Date.now()).state.windows.length, 0, 'no window budget spent');
+  await holder.kill();
+  const opened = await fetchUrl({ url: `${wall.base}/always-mk/a` }, { trust: 'stdio' }, opener, seams);
+  assert.equal(windows, 1, 'the holder is gone: one window opens');
+  assert.equal(markerDuring, process.pid, 'held by this process while it was open');
+  assert.match(opened.error, /closed before the wall cleared/);
+  assert.equal(fs.existsSync(WR.windowMarkerPath(host)), false, 'the marker goes when the window ends');
+});

@@ -34,7 +34,7 @@ import {
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
 import { isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
-import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
+import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, takeWindowMarker, windowOpenElsewhere, type WindowMarker, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
 import {
   attemptsFreeAt,
   autoRungBudget,
@@ -238,7 +238,7 @@ export async function fetchUrl(
   // A key that walled before is rendered only within its day's budget, reserved
   // before the render so concurrent fetches (and servers) cannot overrun it.
   const spentRender = (): FetchResult => {
-    if (solving.has(wall)) return errorResult(canonicalUrl(opts.url), 'awaiting-human', awaitingHumanAdvice(host, wall, WALL_WINDOW_MS), opts.links);
+    if (solving.has(wall) || windowOpenElsewhere(host, now(), WALL_WINDOW_MS)) return errorResult(canonicalUrl(opts.url), 'awaiting-human', awaitingHumanAdvice(host, wall, WALL_WINDOW_MS), opts.links);
     if (windowsSpent(host, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(keyHost, shape, now()), 'attempts-spent');
     return cooldownResult(opts, setCooldown(keyHost, shape, now(), attemptsFreeAt(keyHost, shape, now()), gateClass(keyHost, shape, now())), 'rest');
   };
@@ -401,7 +401,20 @@ export async function fetchUrl(
   // in this server is joined, never a new one).
   // Counted in the HOSTNAME's file, whatever the port: windows are per host (DESIGN
   // §7.1), and a caller cycling ports must not get a window budget per port.
-  if (!solving.has(wall) && !reserveWindow(host, now(), budgets.windowsPerHostPerDay)) return exhaust(cls, 'windows-spent', meta?.vendor);
+  // Across processes too (O5): another server's window for this host, marked on disk,
+  // is joined the way this server's own is, with no window and no budget spent.
+  let marker: WindowMarker | undefined;
+  if (!solving.has(wall)) {
+    marker = takeWindowMarker(host, now(), WALL_WINDOW_MS);
+    if (!marker.taken) return { ...first, fetchStatus: 'awaiting-human', error: awaitingHumanAdvice(host, wall, WALL_WINDOW_MS) };
+    if (!reserveWindow(host, now(), budgets.windowsPerHostPerDay)) {
+      marker.release();
+      return exhaust(cls, 'windows-spent', meta?.vendor);
+    }
+  }
+  const releaseMarker = () => {
+    if (marker?.taken) marker.release();
+  };
 
   // The capture gets no `progress`: its own heartbeat would keep this call open for as
   // long as the window is, which is the hang this bound exists to end. This call
@@ -427,12 +440,16 @@ export async function fetchUrl(
       // stopped waiting: refused is a learned policy for this kind of path (no
       // request, no window, for a week); a 429 rests the key a minute and is never
       // a policy. The window itself was already counted against the day's budget.
+      // The marker goes when the window ends, on every path: cleared, closed, refused, thrown.
       () =>
-        open().then((r) => {
-          if (r.refusedInRealBrowser === 'blocked') setPolicy(opts.url, now(), fp);
-          else if (r.refusedInRealBrowser === 'rate-limited') setCooldown(keyHost, shape, now(), now() + MIN_RATE_COOLDOWN_MS, 'rate-limit');
-          return r;
-        }),
+        Promise.resolve()
+          .then(open)
+          .then((r) => {
+            if (r.refusedInRealBrowser === 'blocked') setPolicy(opts.url, now(), fp);
+            else if (r.refusedInRealBrowser === 'rate-limited') setCooldown(keyHost, shape, now(), now() + MIN_RATE_COOLDOWN_MS, 'rate-limit');
+            return r;
+          })
+          .finally(releaseMarker),
       seams.boundMs,
     );
   } finally {

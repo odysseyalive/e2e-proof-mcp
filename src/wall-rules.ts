@@ -851,6 +851,110 @@ function withHostLock<T>(host: string, fn: () => T): { got: true; value: T } | {
   }
 }
 
+// ── One window per host, across processes (O5, DESIGN §7.1) ───────────────────
+
+/**
+ * A window marker older than its window's own deadline plus this is stale whoever
+ * holds it: the window it stood for has closed by then, whatever became of its server.
+ */
+export const WINDOW_MARKER_GRACE_MS = 10 * 60_000;
+
+/** Where the open-window markers live: one file per hostname, beside `learned/`. */
+export function windowsDir(): string {
+  return path.join(wallsDir(), 'windows');
+}
+
+export function windowMarkerPath(host: string): string {
+  return path.join(windowsDir(), hostFileName(host));
+}
+
+/** A window this process now holds for a host; `release` is idempotent and removes only its own marker. */
+export type WindowMarker = { taken: true; release: () => void } | { taken: false };
+
+/**
+ * Whether a marker file stands for a window that may still be open: its pid is
+ * alive and is not this process, and it is younger than `windowMs` plus the grace.
+ * This process's own pid is never live here: fetchUrl takes a marker only when it
+ * has no window of its own for the host, so one carrying its pid is a leftover. An
+ * unreadable or invalid file is live only while it is fresh (it may be mid-write).
+ */
+function markerLive(file: string, now: number, windowMs: number): { live: boolean; text?: string } {
+  let text: string;
+  let mtime: number;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+    mtime = fs.statSync(file).mtimeMs;
+  } catch {
+    return { live: false };
+  }
+  let pid: unknown;
+  let at: unknown;
+  try {
+    ({ pid, at } = JSON.parse(text) as { pid?: unknown; at?: unknown });
+  } catch {
+    /* checked below */
+  }
+  if (!isInt(pid) || pid <= 0 || !isInt(at)) return { live: Date.now() - mtime < LOCK_STALE_MS, text };
+  const live = pid !== process.pid && pidAlive(pid) && now - at < windowMs + WINDOW_MARKER_GRACE_MS && at <= now + LOCK_STALE_MS;
+  return { live, text };
+}
+
+/** Whether another process holds a window open for this host right now (a read; takes nothing). */
+export function windowOpenElsewhere(host: string, now: number, windowMs: number): boolean {
+  return markerLive(windowMarkerPath(host), now, windowMs).live;
+}
+
+/**
+ * Take the one window this machine may have open for `host` (O_EXCL create,
+ * owner-only, holding this pid and the time). A live marker of another server
+ * means its window is up: not taken, and the caller opens none. A stale one (its
+ * pid gone, or past `windowMs` plus the grace) is taken over. A walls dir that
+ * cannot be made fails closed: not taken.
+ */
+export function takeWindowMarker(host: string, now: number, windowMs: number): WindowMarker {
+  const file = windowMarkerPath(host);
+  try {
+    ownerOnlyDir(wallsDir());
+    ownerOnlyDir(windowsDir());
+  } catch {
+    return { taken: false };
+  }
+  const mine = JSON.stringify({ pid: process.pid, at: now, nonce: crypto.randomBytes(8).toString('hex') });
+  for (let tries = 0; tries < 3; tries++) {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(file, 'wx', 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return { taken: false };
+    }
+    if (fd !== undefined) {
+      try {
+        fs.writeSync(fd, mine);
+      } finally {
+        fs.closeSync(fd);
+      }
+      let released = false;
+      return {
+        taken: true,
+        release: () => {
+          if (released) return;
+          released = true;
+          try {
+            // Only our own: a marker taken over after ours went stale is another window's.
+            if (fs.readFileSync(file, 'utf8') === mine) fs.rmSync(file, { force: true });
+          } catch {
+            /* gone already */
+          }
+        },
+      };
+    }
+    const seen = markerLive(file, now, windowMs);
+    if (seen.live) return { taken: false };
+    if (seen.text !== undefined) breakStale(file, seen.text);
+  }
+  return { taken: false };
+}
+
 function writeHostState(host: string, state: HostState): boolean {
   const file = learnedPath(host);
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
