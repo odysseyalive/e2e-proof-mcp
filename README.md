@@ -179,7 +179,7 @@ A user rule in `walls/rules.json` can lower a ceiling or raise a floor. It can n
 - A kill or shutdown mid-render can leave the walled site's own refreshed cookies in its identity profile.
 - A CDN-dependent page reads degraded in the identity rung because every request off the walled host is aborted by `--host-resolver-rules` and a route, so off-site subresources are never loaded.
 - An apex/www redirect (e.g. `example.com` redirecting to `www.example.com`) fails the identity rung because the scope is exact-host.
-- A trailing-dot host (e.g. `example.com.`) and an IPv4-mapped IPv6 literal (e.g. `::ffff:127.0.0.1`) canonicalize to the bare host, so they share its budget and identity. Hosts written with a trailing dot or as an IPv4-mapped address are the same host as the bare spelling.
+- A trailing-dot host (e.g. `example.com.`) and an IPv4-mapped IPv6 literal (e.g. `::ffff:127.0.0.1`) canonicalize to the bare host for budgets, store keys and clearance names, so they share one budget across spellings. The identity rung still fails closed for a trailing-dot URL: `hostResolverRules` excludes the bare host, so Chrome's resolver drops a name that carries the dot.
 - Clearances saved before this release kept a two-label scope until the next solve.
 - The proxy case (a machine behind an HTTP proxy) is unverified.
 - Hosts with bundled Chromium but no Chrome still use the headless shell (`new-headless` rung deferred).
