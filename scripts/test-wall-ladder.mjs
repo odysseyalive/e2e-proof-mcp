@@ -98,6 +98,8 @@ test('the ladder walk: promote, start at the winner, demote, budgets, host-heade
   const { setGpuProbe } = await import('../dist/stealth.js');
   const rungLive = () => lifetime.trackedBrowsers().some((b) => b.kind === 'wall-rung');
   let serveRung = true;
+  // When set, a request to /redir/ that carries the rule header is redirected here.
+  let redirectTo;
   const reqs = [];
   const PAGE = `<html><head><title>Item</title></head><body><h1>Item</h1><p>${'Real item text. '.repeat(60)}</p></body></html>`;
   const WALL = '<html><head><title>Example Store</title></head><body><h1>Access Denied</h1></body></html>';
@@ -105,6 +107,7 @@ test('the ladder walk: promote, start at the winner, demote, budgets, host-heade
     if (req.url === '/favicon.ico') return res.writeHead(404).end();
     const viaRung = rungLive();
     reqs.push({ path: req.url, viaRung, header: req.headers['x-wall-test'] });
+    if (req.url.startsWith('/redir/') && req.headers['x-wall-test'] && redirectTo) return res.writeHead(302, { location: redirectTo }).end();
     const ok = req.url.startsWith('/hdr/') ? req.headers['x-wall-test'] === '1' : serveRung && viaRung;
     res.writeHead(ok ? 200 : 403, { 'content-type': 'text/html' }).end(ok ? PAGE : WALL);
   });
@@ -200,6 +203,58 @@ test('the ladder walk: promote, start at the winner, demote, budgets, host-heade
       assert.deepEqual(paced, [min - 500], 'the rest of the interval, before the first render');
       await fetchUrl({ url: `${base}/pace-c/1` }, ctx, undefined, s(t0 + 500 + min + 1));
       assert.deepEqual(paced, [min - 500], 'nothing once the interval has passed');
+    } finally {
+      serveRung = true;
+      setGpuProbe({});
+    }
+  });
+
+  await t.test('N1: a rule header never reaches a redirect hop to another host (cross-host 302 with a canary)', async () => {
+    // Host B (`localhost`) records every header it receives.
+    const seenAtB = [];
+    const b = http.createServer((req, res) => {
+      seenAtB.push({ path: req.url, headers: { ...req.headers } });
+      res.writeHead(200, { 'content-type': 'text/html' }).end(PAGE);
+    });
+    await new Promise((r) => b.listen(0, '127.0.0.1', r));
+    const landing = `http://localhost:${b.address().port}/landing`;
+    redirectTo = landing;
+    const dir = freshWalls();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { paths: [{ match: '/redir/**', headers: { set: { 'X-Wall-Test': 'CANARY-not-a-secret' } } }] } } }));
+    try {
+      const i = reqs.length;
+      const r = await fetchUrl({ url: `${base}/redir/1` }, ctx, undefined, seams(t0, { rungAvailable: (id) => (id === 'gpu' ? false : undefined) }));
+      // The rule's host got the header on the rung; the redirect went to B without it.
+      assert.deepEqual(since(i).map((x) => [x.viaRung, x.header ?? null]), [[false, null], [true, 'CANARY-not-a-secret']]);
+      assert.ok(seenAtB.some((x) => x.path === '/landing'), 'the redirect was followed to the other host');
+      for (const x of seenAtB) assert.equal(x.headers['x-wall-test'], undefined, `no canary at ${x.path}`);
+      assert.ok(!JSON.stringify(seenAtB).includes('CANARY'), 'the canary is nowhere at the other host');
+      assert.equal(r.fetchStatus, 'ok', r.error);
+    } finally {
+      redirectTo = undefined;
+      await new Promise((r) => b.close(r));
+    }
+  });
+
+  await t.test('N2: a pacing wait ends at once when the fetch is cancelled, and nothing is sent or recorded', async () => {
+    freshWalls();
+    serveRung = false;
+    setGpuProbe({ platform: 'darwin' });
+    try {
+      await fetchUrl({ url: `${base}/cancel-a/1` }, ctx, undefined, { notify: () => {}, now: t0, rungAvailable: () => undefined, sleep: async () => {} });
+      const ac = new AbortController();
+      const started = Date.now();
+      setTimeout(() => ac.abort(), 50);
+      const i = reqs.length;
+      // Another path on the same host (pacing is per host), on the same clock: the whole
+      // minIntervalMs (2 s by default) is left to wait, with the real sleep.
+      const r = await fetchUrl({ url: `${base}/cancel-b/1` }, { trust: 'stdio', signal: ac.signal }, undefined, { notify: () => {}, now: t0, rungAvailable: () => undefined });
+      assert.ok(Date.now() - started < 1_500, `ended early: ${Date.now() - started} ms`);
+      assert.equal(r.fetchStatus, 'blocked');
+      assert.match(r.error, /cancelled while it waited/);
+      assert.equal(since(i).length, 0, 'nothing was sent');
+      assert.equal(WR.readHostState(host, t0).state.keys['/cancel-b/'], undefined, 'nothing recorded for the cancelled fetch');
     } finally {
       serveRung = true;
       setGpuProbe({});

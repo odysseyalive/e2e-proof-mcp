@@ -214,6 +214,11 @@ test('budgets: a rule only lowers a ceiling; hard caps and floors hold whatever 
   assert.equal(W.effectiveBudgets({ shipped, user: shy }).attemptsPerKeyPerDay, 1, 'at least the one render a fetch is');
   assert.equal(W.effectiveBudgets({ shipped }, 10).minIntervalMs, 350);
   assert.equal(W.effectiveBudgets({ shipped }, 5000).minIntervalMs, 5000);
+  // N2: no rule can raise one pacing wait past the hard cap.
+  assert.equal(W.HARD_CAPS.minIntervalMs, 60_000);
+  assert.equal(W.effectiveBudgets({ shipped }, 3_600_000).minIntervalMs, 60_000, 'a host pacing rule');
+  const slow = W.checkRules({ schema: 1, budgets: { minIntervalMs: 7 * 86_400_000 } }, 'user').rules;
+  assert.equal(W.effectiveBudgets({ shipped, user: slow }).minIntervalMs, 60_000, 'a user budget');
   // No shipped file at all: the strictest built-ins, never unbounded.
   const none = W.effectiveBudgets({});
   assert.equal(none.autoRungsPerFetch, 0);

@@ -98,6 +98,11 @@ export const HARD_CAPS = {
   autoMsPerFetch: 120_000,
   attemptsPerKeyPerDay: 30,
   windowsPerHostPerDay: 3,
+  /**
+   * The most one pacing wait can be, whatever a rule says (security O3 follow-up
+   * N2): a fetch never sleeps longer than this between two renders of a walled host.
+   */
+  minIntervalMs: 60_000,
 } as const;
 
 /**
@@ -401,12 +406,12 @@ export function ladderOf(set: RuleSet): RungId[] {
  * The budgets in force. A ceiling (a count, or the automatic wall-clock) is the
  * least of the shipped value, the user's value and HARD_CAPS: a rule only lowers it.
  * A floor (cooldown, interval) is the user's value, else the shipped one, never
- * under HARD_FLOORS. `hostInterval` is a user host rule's `pacing`.
+ * under HARD_FLOORS; the interval is also never over HARD_CAPS.minIntervalMs. `hostInterval` is a user host rule's `pacing`.
  */
 export function effectiveBudgets(set: RuleSet, hostInterval?: number): Budgets {
   const shipped = { ...FALLBACK_BUDGETS, ...(set.shipped?.budgets ?? {}) };
   const user = set.user?.budgets ?? {};
-  const ceil = (k: keyof typeof HARD_CAPS) => Math.min(HARD_CAPS[k], shipped[k], user[k] ?? Infinity);
+  const ceil = (k: Exclude<keyof typeof HARD_CAPS, 'minIntervalMs'>) => Math.min(HARD_CAPS[k], shipped[k], user[k] ?? Infinity);
   const floor = (k: keyof typeof HARD_FLOORS, v: number | undefined) => Math.max(HARD_FLOORS[k], v ?? shipped[k]);
   return {
     autoRungsPerFetch: ceil('autoRungsPerFetch'),
@@ -414,7 +419,7 @@ export function effectiveBudgets(set: RuleSet, hostInterval?: number): Budgets {
     attemptsPerKeyPerDay: Math.max(1, ceil('attemptsPerKeyPerDay')),
     windowsPerHostPerDay: ceil('windowsPerHostPerDay'),
     cooldownMs: floor('cooldownMs', user.cooldownMs),
-    minIntervalMs: floor('minIntervalMs', hostInterval ?? user.minIntervalMs),
+    minIntervalMs: Math.min(HARD_CAPS.minIntervalMs, floor('minIntervalMs', hostInterval ?? user.minIntervalMs)),
   };
 }
 

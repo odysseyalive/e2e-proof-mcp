@@ -258,7 +258,24 @@ export async function fetchUrl(
           ...(id === 'host-headers' && rule.headers ? { headers: rule.headers } : {}),
           ...(saved ? { storageState: sessionFilePath(wall) } : {}),
         });
-  const sleep = seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref()));
+  // A pacing wait ends at once when the call is cancelled (or the client's timeout
+  // cancels it): nothing waits on a fetch nobody is waiting for (N2).
+  const sleep =
+    seams.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        if (ctx?.signal?.aborted) return resolve();
+        const timer = setTimeout(done, ms);
+        timer.unref();
+        function done() {
+          clearTimeout(timer);
+          ctx?.signal?.removeEventListener('abort', done);
+          resolve();
+        }
+        ctx?.signal?.addEventListener('abort', done, { once: true });
+      }));
+  const cancelled = () =>
+    errorResult(canonicalUrl(opts.url), 'blocked', 'the fetch was cancelled while it waited between renders of a walled host; nothing was sent after that', opts.links);
   const tick = seams.tick ?? Date.now;
   // Pacing (DESIGN §7.1): a host that has walled is rendered at least minIntervalMs
   // after its last walled render. This fetch WAITS out what is left (never more than
@@ -268,6 +285,10 @@ export async function fetchUrl(
   if (since !== undefined) {
     const wait = Math.min(budgets.minIntervalMs, since + budgets.minIntervalMs - now());
     if (wait > 0) await sleep(wait);
+    if (ctx?.signal?.aborted) {
+      if (reserved) releaseRender(keyHost, shape, reservedAt, now());
+      return cancelled();
+    }
   }
   const firstRung = order[0];
   const first = await renderRung(firstRung);
@@ -300,6 +321,10 @@ export async function fetchUrl(
     const at = now();
     if (reserveRender(keyHost, shape, at, budgets.attemptsPerKeyPerDay) !== 'ok') break;
     await sleep(budgets.minIntervalMs);
+    if (ctx?.signal?.aborted) {
+      releaseRender(keyHost, shape, at, now());
+      return cancelled();
+    }
     const r = await renderRung(id);
     const m = wallMeta.get(r);
     if (!walled.has(r) && m?.cls !== 'rate-limit') {
@@ -1288,28 +1313,48 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
 }
 
 /**
- * The `host-headers` rung: a user rule's `set` / `remove` applied to the main-frame
- * navigation to the URL's own host, and to nothing else (no subresource, no other
- * host a redirect reaches). The rule was validated (src/wall-rules.ts): no cookie,
- * credential or framing header, no CR/LF.
+ * The `host-headers` rung: a user rule's `set` / `remove` applied to main-frame
+ * document requests whose scheme and hostname are the rule URL's own, and to
+ * nothing else: no subresource, no frame, and no redirect hop to another host or
+ * scheme. The rule was validated (src/wall-rules.ts): no cookie, credential or
+ * framing header, no CR/LF.
+ *
+ * Not Playwright's `route.continue({ headers })`: Playwright re-applies those
+ * headers to every redirect hop the request starts, and its handler sees only the
+ * first URL of a chain, so a 302 to another host received the rule's headers
+ * (security O3 follow-up N1, reproduced). Chrome's own Fetch domain is used
+ * instead, inside Chrome's network stack: `Fetch.continueRequest`'s header
+ * override covers that one request only ("the overrides do not extend to
+ * subsequent redirect hops", CDP Fetch domain), and every hop is paused again and
+ * judged on its own URL here.
  */
 async function routeRuleHeaders(page: Page, url: string, rule: HeaderRule): Promise<void> {
-  const host = new URL(url).hostname;
-  await page.route('**/*', (route) => {
-    const req = route.request();
-    let sameHost = false;
+  const target = new URL(url);
+  const cdp = await page.context().newCDPSession(page);
+  const tree = (await cdp.send('Page.getFrameTree')) as { frameTree: { frame: { id: string } } };
+  const mainFrame = tree.frameTree.frame.id;
+  cdp.on('Fetch.requestPaused', (e: { requestId: string; frameId: string; request: { url: string; headers: Record<string, string> } }) => {
+    let ours = false;
     try {
-      sameHost = new URL(req.url()).hostname === host;
+      const hop = new URL(e.request.url);
+      ours = hop.protocol === target.protocol && hop.hostname === target.hostname && e.frameId === mainFrame;
     } catch {
       /* not a URL this rule covers */
     }
-    if (!sameHost || !req.isNavigationRequest() || req.frame() !== page.mainFrame()) return route.continue();
-    const headers: Record<string, string> = {};
+    if (!ours) {
+      void cdp.send('Fetch.continueRequest', { requestId: e.requestId }).catch(() => {});
+      return;
+    }
     const drop = new Set((rule.remove ?? []).map((n) => n.toLowerCase()));
-    for (const [k, v] of Object.entries(req.headers())) if (!drop.has(k.toLowerCase())) headers[k] = v;
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(e.request.headers)) if (!drop.has(k.toLowerCase())) headers[k.toLowerCase()] = v;
     for (const [k, v] of Object.entries(rule.set ?? {})) headers[k.toLowerCase()] = v;
-    return route.continue({ headers });
+    void cdp
+      .send('Fetch.continueRequest', { requestId: e.requestId, headers: Object.entries(headers).map(([name, value]) => ({ name, value })) })
+      .catch(() => {});
   });
+  // Documents only: subresources are never paused, so they never wait on this.
+  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }] });
 }
 
 /** A PDF's header may sit anywhere in its first kilobyte (PDF 1.7, 7.5.2 note). */
