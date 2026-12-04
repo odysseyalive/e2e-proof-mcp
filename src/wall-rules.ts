@@ -552,11 +552,19 @@ export interface KeyState {
   /** A rung fixed for this key by wall_rules `pin` (an enumerated id only). A user rule's pin wins over it. */
   pin?: RungId;
   /**
-   * When this key was answered with a rate limit, since its last `ok` read (rolling 24 h).
-   * RATE_LIMITS_TO_EXHAUST of them exhaust the key (src/wall-ladder.ts recordRateLimit).
-   * A reset keeps them, as it keeps the rate limit itself.
+   * The key's run of rate-limit answers with no `ok` read between (src/wall-ladder.ts
+   * recordRateLimit): how many, when the last came and when its rest ended. An answer
+   * more than a day after the last one's rest ended starts a new run. A reset keeps it,
+   * as it keeps the rate limit itself.
    */
-  rateLimits?: number[];
+  rateStreak?: RateStreak;
+}
+
+export interface RateStreak {
+  count: number;
+  lastAt: number;
+  /** When the last answer's rest ended (its cooldown, from Retry-After). */
+  lastUntil: number;
 }
 
 export interface HostState {
@@ -598,7 +606,7 @@ function checkStamps(v: unknown, where: string): number[] {
 
 function checkKeyState(v: unknown, where: string, vendors: readonly string[]): KeyState {
   need(isObj(v), where);
-  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin', 'rateLimits'], where);
+  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin', 'rateStreak'], where);
   const out: KeyState = { attempts: checkStamps(v.attempts, `${where}.attempts`), failures: {} };
   need(isObj(v.failures), `${where}.failures`);
   for (const [rung, at] of Object.entries(v.failures)) {
@@ -653,7 +661,11 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
     need(oneOf(RUNG_IDS, v.pin) && !HUMAN_RUNGS.includes(v.pin), `${where}.pin`);
     out.pin = v.pin;
   }
-  if (v.rateLimits !== undefined) out.rateLimits = checkStamps(v.rateLimits, `${where}.rateLimits`);
+  if (v.rateStreak !== undefined) {
+    const r = v.rateStreak;
+    need(isObj(r) && Object.keys(r).length === 3 && isInt(r.count) && r.count >= 1 && r.count < 100 && isTime(r.lastAt) && isTime(r.lastUntil) && r.lastUntil >= r.lastAt, `${where}.rateStreak`);
+    out.rateStreak = { count: r.count, lastAt: r.lastAt, lastUntil: r.lastUntil };
+  }
   return out;
 }
 
@@ -773,13 +785,11 @@ export function pruneHostState(s: HostState, now: number): void {
     if (k.policy && k.policy.until <= now) delete k.policy;
     if (k.exhausted && k.exhausted.until <= now) delete k.exhausted;
     if (k.failedPassAt !== undefined && now - k.failedPassAt >= DAY_MS) delete k.failedPassAt;
-    if (k.rateLimits) {
-      k.rateLimits = recent(k.rateLimits);
-      if (!k.rateLimits.length) delete k.rateLimits;
-    }
+    // A run whose last rest ended more than a day ago is over: the next answer starts a new one.
+    if (k.rateStreak && now - k.rateStreak.lastUntil > DAY_MS) delete k.rateStreak;
     const empty =
       !k.attempts.length && !Object.keys(k.failures).length && !k.winner && k.cooldownUntil === undefined && !k.policy && !k.exhausted &&
-      k.failedPassAt === undefined && k.pin === undefined && k.rateLimits === undefined;
+      k.failedPassAt === undefined && k.pin === undefined && k.rateStreak === undefined;
     if (!empty) live.push([shape, k, Math.max(0, ...k.attempts, k.winner?.at ?? 0, k.policy?.since ?? 0, k.exhausted?.since ?? 0)]);
   }
   live.sort((a, b) => b[2] - a[2]);

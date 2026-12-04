@@ -330,7 +330,7 @@ test('the ladder walk: promote, start at the winner, demote, budgets, host-heade
 // The user, 2026-12-03: "there should not be an endless loop of retrying fixes. There does
 // need to be a time where we call it quits and ask the user to submit a bug report."
 
-test('rate limits (O8): 3 in 24 h with no ok read between exhaust the key; an ok read, or a spread over more than a day, does not', () => {
+test('rate limits (O8): 3 in a row with no ok read between exhaust the key; an ok read, or answers more than their rest + 24 h apart, do not', () => {
   const fp = WL.fingerprintKey(WR.loadRuleSet());
   const url = 'https://rl.example/r/mcp/search.json?q=x';
   const T = Date.UTC(2026, 11, 4, 12);
@@ -364,11 +364,42 @@ test('rate limits (O8): 3 in 24 h with no ok read between exhaust the key; an ok
   assert.equal(WL.recordRateLimit(host, shape, T + 800_000, rest(T + 800_000), fp, 429).exhausted, undefined);
   assert.equal(WL.gateFor(url, T + 1_000_000, WR.loadRuleSet(), fp).kind, 'open');
 
-  // Spread over more than 24 h: never 3 in one rolling day.
+  // Answers more than (their rest + 24 h) apart are separate runs: never exhausted, however many.
   freshWalls();
-  for (const t of [T, T + 13 * 3_600_000, T + 26 * 3_600_000, T + 39 * 3_600_000]) {
-    assert.equal(WL.recordRateLimit(host, shape, t, rest(t), fp, 429).exhausted, undefined, `at +${(t - T) / 3_600_000} h`);
+  const apart = 120_000 + DAY + 1;
+  for (let i = 0; i < 6; i++) {
+    const t = T + i * apart;
+    assert.equal(WL.recordRateLimit(host, shape, t, rest(t), fp, 429).exhausted, undefined, `answer ${i + 1}, ${apart} ms after the last`);
   }
+  // Exactly (rest + 24 h) apart is still in a row: the 3rd exhausts.
+  freshWalls();
+  const edge = 120_000 + DAY;
+  WL.recordRateLimit(host, shape, T, rest(T), fp, 429);
+  WL.recordRateLimit(host, shape, T + edge, rest(T + edge), fp, 429);
+  assert.equal(WL.recordRateLimit(host, shape, T + 2 * edge, rest(T + 2 * edge), fp, 429).exhausted?.reason, 'rate-limited');
+});
+
+test('rate limits (O8 R1): a Retry-After of 12 h or a full day still ends in exhausted on the 3rd answer', () => {
+  const fp = WL.fingerprintKey(WR.loadRuleSet());
+  const url = 'https://rl3.example/r/mcp/search.json';
+  const T = Date.UTC(2026, 11, 4, 12);
+  const { host, shape } = WL.wallKeyOf(url);
+  const H = 3_600_000;
+  for (const cooldown of [12 * H, DAY]) {
+    freshWalls();
+    // Each answer comes an hour after the last one's rest ended: more than 24 h apart from the one before it.
+    const at = [T, T + cooldown + H, T + 2 * (cooldown + H)];
+    assert.equal(WL.recordRateLimit(host, shape, at[0], at[0] + cooldown, fp, 429).exhausted, undefined);
+    assert.equal(WL.recordRateLimit(host, shape, at[1], at[1] + cooldown, fp, 429).exhausted, undefined);
+    const third = WL.recordRateLimit(host, shape, at[2], at[2] + cooldown, fp, 429);
+    assert.equal(third.exhausted?.reason, 'rate-limited', `Retry-After ${cooldown / H} h: exhausted on the 3rd`);
+    assert.equal(WL.gateFor(url, at[2] + cooldown + 1, WR.loadRuleSet(), fp).kind, 'exhausted');
+  }
+  // A 24 h rest, then the next answer more than a day after it ended: a new run.
+  freshWalls();
+  WL.recordRateLimit(host, shape, T, T + DAY, fp, 429);
+  WL.recordRateLimit(host, shape, T + DAY + H, T + 2 * DAY + H, fp, 429);
+  assert.equal(WL.recordRateLimit(host, shape, T + 3 * DAY + 2 * H + 1, T + 4 * DAY, fp, 429).exhausted, undefined, 'more than rest + 24 h after the 2nd');
 });
 
 test('rate limits (O8): a reset lifts the exhausted state but keeps the day\'s rate-limit answers, so the next one exhausts again; a corrupt file records nothing', () => {
@@ -381,7 +412,7 @@ test('rate limits (O8): a reset lifts the exhausted state but keeps the day\'s r
   assert.equal(WL.gateFor(url, T + 600_000, WR.loadRuleSet(), fp).kind, 'exhausted');
   assert.deepEqual(WL.resetWalls(host, T + 600_000), { ok: true });
   assert.equal(WL.gateFor(url, T + 600_001, WR.loadRuleSet(), fp).kind, 'open', 'reset lifted it');
-  assert.equal(WR.readHostState(host, T + 600_001).state.keys[shape].rateLimits.length, 3, 'the answers stay');
+  assert.equal(WR.readHostState(host, T + 600_001).state.keys[shape].rateStreak.count, 3, 'the run stays');
   const again = WL.recordRateLimit(host, shape, T + 700_000, T + 820_000, fp, 429);
   assert.equal(again.exhausted?.reason, 'rate-limited', 'one more 429 after a reset exhausts it again');
 
@@ -391,8 +422,12 @@ test('rate limits (O8): a reset lifts the exhausted state but keeps the day\'s r
   fs.writeFileSync(WR.learnedPath(host), '{"schema":1,');
   for (const t of [T, T + 200_000, T + 400_000]) assert.deepEqual(WL.recordRateLimit(host, shape, t, t + 120_000, fp, 429), { until: t + 120_000 });
   assert.equal(fs.readFileSync(WR.learnedPath(host), 'utf8'), '{"schema":1,');
-  // A stored rateLimits that is not a list of times makes the file corrupt (strict check).
-  assert.equal(WR.checkHostState({ schema: 1, windows: [], keys: { '*.json': { attempts: [], failures: {}, rateLimits: ['x'] } } }), undefined);
+  // A stored run that is not exactly {count, lastAt, lastUntil} in range makes the file corrupt (strict check).
+  const key = (rateStreak) => ({ schema: 1, windows: [], keys: { '*.json': { attempts: [], failures: {}, rateStreak } } });
+  for (const bad of [['x'], { count: 0, lastAt: T, lastUntil: T }, { count: 1, lastAt: T, lastUntil: T - 1 }, { count: 1.5, lastAt: T, lastUntil: T }, { count: 1, lastAt: T, lastUntil: T, extra: 1 }]) {
+    assert.equal(WR.checkHostState(key(bad)), undefined, JSON.stringify(bad));
+  }
+  assert.ok(WR.checkHostState(key({ count: 2, lastAt: T, lastUntil: T + 1 })), 'a good run validates');
 });
 
 // ── O8 item 4: one host, one spelling ──────────────────────────────────────────

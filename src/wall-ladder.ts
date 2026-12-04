@@ -56,12 +56,15 @@ export const MIN_RATE_COOLDOWN_MS = 60_000;
 /** And at most this long. */
 export const MAX_RATE_COOLDOWN_MS = DAY_MS;
 /**
- * This many rate-limit answers for one key within a rolling 24 h, with no `ok` read
- * between them, exhaust it (`rate-limited`). Waiting is the only answer to a rate limit
- * (DESIGN §5), and three waits that each ended in another refusal say waiting is not
- * working: the user, 2026-12-03, "there should not be an endless loop of retrying
- * fixes". Three, as the day allows at most 2 windows and 12 renders a key (§7.1): it
- * stops well inside them, and a site whose Retry-After is a day still stops in 3 days.
+ * This many rate-limit answers for one key in a row exhaust it (`rate-limited`). In a
+ * row: no `ok` read between, and each came at most a day after the previous answer's
+ * rest ended (its Retry-After cooldown, 60 s to 24 h). So a site whose Retry-After is
+ * 12 h or a full day still ends in "exhausted" on the third answer, at most about 3
+ * days in; answers more than a day apart after their rests are separate runs.
+ * Waiting is the only answer to a rate limit (DESIGN §5), and three waits that each
+ * ended in another refusal say waiting is not working: the user, 2026-12-03, "there
+ * should not be an endless loop of retrying fixes". Three, as the day allows at most
+ * 2 windows and 12 renders a key (§7.1): it stops well inside them.
  */
 export const RATE_LIMITS_TO_EXHAUST = 3;
 
@@ -320,7 +323,7 @@ export function recordSuccess(host: string, shape: string, now: number, rung: Ru
       if (!k) return;
       k.winner = { rung, at: now, fp };
       delete k.winnerMisses;
-      delete k.rateLimits;
+      delete k.rateStreak;
       delete k.failures[rung];
       delete k.lastClass;
     },
@@ -338,7 +341,7 @@ export function endRateStreak(host: string, shape: string, now: number): void {
     host,
     now,
     (s) => {
-      if (s.keys[shape]) delete s.keys[shape].rateLimits;
+      if (s.keys[shape]) delete s.keys[shape].rateStreak;
     },
     WALL_VENDOR_LABELS,
   );
@@ -347,9 +350,9 @@ export function endRateStreak(host: string, shape: string, now: number): void {
 /**
  * The one place a rate-limit answer is recorded (an HTTP 429, a Retry-After, a 503
  * with no wall markers, or a window whose real Chrome got a 429): the key rests until
- * `until`, the answer is counted in its rolling day, and the HTTP status is kept for
- * wall_report. The RATE_LIMITS_TO_EXHAUST-th in 24 h with no `ok` read between exhausts
- * the key (`rate-limited`): the same result as any other exhausted key. A store that
+ * `until`, the answer extends the key's run (RATE_LIMITS_TO_EXHAUST) or starts a new
+ * one, and the HTTP status is kept for wall_report. The RATE_LIMITS_TO_EXHAUST-th in a
+ * row exhausts the key (`rate-limited`): the same result as any other exhausted key. A store that
  * cannot be written records nothing and returns the rest alone, as setCooldown does.
  */
 export function recordRateLimit(
@@ -368,9 +371,11 @@ export function recordRateLimit(
       k.cooldownUntil = Math.max(k.cooldownUntil ?? 0, until);
       k.lastClass = 'rate-limit';
       if (Number.isInteger(status) && (status as number) >= 100 && (status as number) <= 599) k.lastStatus = status;
-      k.rateLimits = [...(k.rateLimits ?? []).filter((t) => now - t < DAY_MS && t <= now), now];
+      const run = k.rateStreak;
+      const inRow = run !== undefined && run.lastAt <= now && now - run.lastUntil <= DAY_MS;
+      k.rateStreak = { count: inRow ? Math.min(99, run.count + 1) : 1, lastAt: now, lastUntil: Math.max(until, now) };
       if (k.exhausted && k.exhausted.fp === fp && k.exhausted.since <= now && now < k.exhausted.until) return k.exhausted;
-      if (k.rateLimits.length < RATE_LIMITS_TO_EXHAUST) return undefined;
+      if (k.rateStreak.count < RATE_LIMITS_TO_EXHAUST) return undefined;
       const ex: Exhausted = { since: now, until: now + EXHAUSTED_TTL_MS, fp, cls: 'rate-limit', reason: 'rate-limited' };
       k.exhausted = ex;
       return ex;
@@ -591,7 +596,7 @@ function manage(host: string, now: number, fn: (s: HostState) => boolean, shape?
 /**
  * Reset a host (or one path shape of it): its exhausted, policy, cooldown (but never
  * a rate limit still in force), rung failures, winner, pin and last-seen labels are cleared. Its rolling-24 h walled
- * renders, rate-limit answers and human windows are NOT: they are what the hard caps count, so no
+ * renders, run of rate-limit answers and human windows are NOT: they are what the hard caps count, so no
  * number of reset-and-fetch cycles gets past the day's caps (the user: "there should
  * not be an endless loop of retrying fixes").
  */
@@ -604,11 +609,11 @@ export function resetWalls(host: string, now: number, shape?: string): ManageRes
       // A rate limit is the site's own answer (HTTP 429, Retry-After): a reset never
       // lifts it before its time (security O6 F3-2). Any other rest is cleared.
       const rate = k.lastClass === 'rate-limit' && k.cooldownUntil !== undefined && now < k.cooldownUntil;
-      // The day's rate-limit answers stay too: after a reset, the key's next one exhausts it again.
+      // The run of rate-limit answers stays too: after a reset, the key's next one exhausts it again.
       s.keys[sh] = {
         attempts: k.attempts,
         failures: {},
-        ...(k.rateLimits?.length ? { rateLimits: k.rateLimits } : {}),
+        ...(k.rateStreak ? { rateStreak: k.rateStreak } : {}),
         ...(rate ? { cooldownUntil: k.cooldownUntil, lastClass: 'rate-limit' as const } : {}),
       };
     }
