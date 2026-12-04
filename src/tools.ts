@@ -70,6 +70,7 @@ import {
 import { termStartTool, termStopTool, termKeysTool, termShotTool, termSettleTool } from './tools/term.js';
 import { proofRunTool } from './proof.js';
 import { playwrightMcpMigrateTool } from './tools/playwright-mcp-migrate.js';
+import { wallReportTool } from './tools/walls.js';
 
 const registry: CustomTool[] = [
   webFetch,
@@ -97,6 +98,7 @@ const registry: CustomTool[] = [
   termStopTool,
   proofRunTool,
   playwrightMcpMigrateTool,
+  wallReportTool,
 ];
 
 export const customTools: Tool[] = registry.map((t) => t.definition);

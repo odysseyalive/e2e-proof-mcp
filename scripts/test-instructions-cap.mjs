@@ -38,6 +38,7 @@ test('instructions fit the cap now, and still fit with one more single-tool pref
     assert.ok(text.includes(line), 'the live instructions carry the generated count line');
     assert.match(line, new RegExp(`^Tools \\(${names.length}\\): `), 'the count is exact');
     assert.ok(names.includes('playwright_mcp_migrate'), 'measured with playwright_mcp_migrate registered');
+    assert.ok(names.includes('wall_report'), 'measured with the wall tools registered (O6)');
     assert.ok(text.length <= CAP, `instructions are ${text.length} chars`);
     const grown = text.replace(line, toolCountLine([...names, 'zzzz_next_tool']));
     assert.ok(grown.length <= CAP, `one more single-tool prefix: ${grown.length} chars`);

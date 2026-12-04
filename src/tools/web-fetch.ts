@@ -129,7 +129,7 @@ export interface FetchResult {
   wallState?: 'exhausted' | 'policy' | 'cooldown';
   /** When the key may be fetched again (ISO), with `wallState`. */
   retryAt?: string;
-  /** With `exhausted`: the web search to run first, from enumerated labels and the host only. */
+  /** With `exhausted`, or a `fingerprint` wall returned `blocked`: the web search to run first, from enumerated labels and the host only. */
   searchQuery?: string;
 }
 
@@ -349,8 +349,8 @@ export async function fetchUrl(
   const cls: WallClass = meta?.cls && meta.cls !== 'rate-limit' ? meta.cls : 'unknown-wall';
   // A learned file that cannot be read: every budget counts as spent (fail closed),
   // so this fetch opens no window and records nothing.
-  if (gate.corrupt) return { ...first, fetchStatus: 'blocked', error: `${first.error ?? 'a bot check was returned instead of page content.'} ${CORRUPT_STATE_ADVICE}` };
-  recordWall(keyHost, shape, now(), cls, firstRung, !gate.known);
+  if (gate.corrupt) return withSearch({ ...first, fetchStatus: 'blocked', error: `${first.error ?? 'a bot check was returned instead of page content.'} ${CORRUPT_STATE_ADVICE}` }, cls, host, meta?.vendor);
+  recordWall(keyHost, shape, now(), cls, firstRung, !gate.known, { status: meta?.status, cfMitigated: meta?.cfMitigated });
   // Once per fetch, per hostname: the second walled fetch gives the host its own
   // browser identity (O4, DESIGN §8), which the window below already solves in.
   noteWalledFetch(host, now());
@@ -381,7 +381,7 @@ export async function fetchUrl(
       const until = now() + rateCooldownMs(m.retryAfter, now());
       return cooldownResult(opts, setCooldown(keyHost, shape, now(), until, 'rate-limit'), 'rate-limit');
     }
-    recordWall(keyHost, shape, now(), cls, id, false);
+    recordWall(keyHost, shape, now(), cls, id, false, { status: m?.status, cfMitigated: m?.cfMitigated });
   }
 
   if (!canShowWindow()) {
@@ -473,7 +473,7 @@ export async function fetchUrl(
   }
   const solved = waited.result;
   if (solved.refusedInRealBrowser) {
-    return {
+    return withSearch({
       ...first,
       fetchStatus: 'blocked',
       error:
@@ -481,16 +481,16 @@ export async function fetchUrl(
         (solved.refusedInRealBrowser === 'rate-limited'
           ? REFUSED_RATE_LIMITED_ADVICE
           : refusedInRealBrowserAdvice(dataPath)),
-    };
+    }, cls, host, meta?.vendor);
   }
   if (!solved.ok) {
-    return {
+    return withSearch({
       ...first,
       error:
         `a bot check was returned instead of page content; a window opened for the human to clear it, ` +
         `and it ${solved.cancelled ? 'was closed before the wall cleared' : 'ended without clearing it'}. ` +
         'Retry web_fetch to open it again.',
-    };
+    }, cls, host, meta?.vendor);
   }
   // The retry with what the human earned is a render of this key like any other.
   // human-harvest (O5): the page the window itself showed once it cleared, read
@@ -529,6 +529,21 @@ export const HARVEST_NOTE = "read from the human's window";
 /** Said on a result a correction other than baseline read. Constant text: the rung id is an enumerated label. */
 function rungNote(id: RungId): string {
   return `read on the "${id}" bot-wall correction (a separate short-lived browser), which this host is now remembered to need`;
+}
+
+/**
+ * Said on a `blocked` result whose wall reads as bot detection (DESIGN §9a): the
+ * agent searches before it proposes a fix or a report. Constant server text.
+ */
+export const FINGERPRINT_SEARCH_ADVICE =
+  'This wall reads as bot detection (a fingerprint check). Before you propose a fix or a bug report you MUST run ' +
+  'your own web search on it (the suggested query is in `searchQuery`) and read the top results with web_fetch; ' +
+  'to report it, call wall_report({host, findings}) with what you found.';
+
+/** A `fingerprint`-class `blocked` result carries the search the agent must run first, and says so. */
+function withSearch(r: FetchResult, cls: WallClass, host: string, vendor?: string): FetchResult {
+  if (cls !== 'fingerprint' || r.fetchStatus !== 'blocked' || r.wallState) return r;
+  return { ...r, error: `${r.error ?? ''} ${FINGERPRINT_SEARCH_ADVICE}`.trim(), searchQuery: searchQueryFor(host, cls, vendor) };
 }
 
 /** The class last seen on a key, for a result built without a render. */
@@ -586,7 +601,8 @@ export function exhaustedResult(opts: FetchOptions, ex: Exhausted): FetchResult 
     `kind of path until ${until}: until then every fetch of it returns this at once, with no request and no window. ` +
     `${why[ex.reason]} ` +
     'You MUST first run your own web search on this wall (the suggested query is in `searchQuery`) and read the top ' +
-    'results with web_fetch. Then ask the user to file a bug report for e2e-proof-mcp with what you found. ' +
+    'results with web_fetch. Then ask the user to file a bug report: call wall_report({host, findings}) with the URLs ' +
+    'you read and one line each on what they say; it returns the report text and where the user files it. ' +
     resetSentence(key?.host);
   return quietResult(opts, error, {
     wallState: 'exhausted',
@@ -739,6 +755,9 @@ interface WallMeta {
   cls?: ReturnType<typeof classifyWall>;
   retryAfter?: string;
   vendor?: string;
+  /** The main-frame HTTP status, and whether a `cf-mitigated` header came (never its value): for wall_report. */
+  status?: number;
+  cfMitigated?: boolean;
 }
 const wallMeta = new WeakMap<FetchResult, WallMeta>();
 
@@ -1400,6 +1419,8 @@ function pageResult(
     wallMeta.set(result, {
       cls,
       retryAfter: headers['retry-after'],
+      status,
+      cfMitigated: headers['cf-mitigated'] !== undefined,
       ...(vendor && WALL_VENDOR_LABELS.includes(vendor) ? { vendor } : {}),
     });
   }
@@ -1735,7 +1756,7 @@ const definition: Tool = {
     'segment): a refusal the real Chrome got too, a rate limit, or every correction spent is remembered, and fetches of ' +
     'it return "blocked" at once with wallState ("policy", "cooldown" until retryAt, or "exhausted") and no request ' +
     'and no window. On "exhausted" you MUST run your own web search (searchQuery) and read the top results with ' +
-    'web_fetch, then ask the user to file a bug report; for a data path, fetch the HTML page of the same listing instead. ' +
+    'web_fetch, then call wall_report with what you found for the user to file; for a data path, fetch the HTML page of the same listing instead. ' +
     'A page that lists posts (subreddit listings and searches) returns one entry per post as its text: title, ' +
     'url, date, author, in page order, only the posts rendered without scrolling. ' +
     'fetchStatus:"unreachable" means the network, DNS or host failed before any site answered: not a wall, retry later. ' +

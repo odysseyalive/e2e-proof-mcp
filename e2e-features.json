@@ -125,7 +125,8 @@
         "src/wall-ladder.ts",
         "templates/wall-rules/defaults.json",
         "src/render-lane.ts",
-        "src/cache.ts"
+        "src/cache.ts",
+        "src/tools/walls.ts"
       ],
       "features": [
         {
@@ -180,6 +181,17 @@
             {
               "runner": "node",
               "file": "scripts/test-wall-ladder.mjs"
+            }
+          ]
+        },
+        {
+          "id": "web-fetch.walls",
+          "title": "Bot-wall management and bug report: wall_report, wall_rules, the walls CLI",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-walls.mjs"
             }
           ]
         },

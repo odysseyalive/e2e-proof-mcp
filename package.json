@@ -19,6 +19,10 @@
     "docs:check": "node scripts/check-docs.mjs",
     "gate": "npm run build && npm test && npm run smoke"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/odysseyalive/e2e-proof-mcp.git"
+  },
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",

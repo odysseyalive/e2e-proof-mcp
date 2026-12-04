@@ -211,13 +211,24 @@ export function attemptsFreeAt(host: string, shape: string, now: number): number
  * file is written for a host until it walls, since the host list is history). A
  * winner that fails twice in a row is cleared (DESIGN §6.3, demote).
  */
-export function recordWall(host: string, shape: string, now: number, cls: WallClass, rung: RungId, countAttempt: boolean): void {
+export function recordWall(
+  host: string,
+  shape: string,
+  now: number,
+  cls: WallClass,
+  rung: RungId,
+  countAttempt: boolean,
+  seen: { status?: number; cfMitigated?: boolean } = {},
+): void {
   updateHostState(
     host,
     now,
     (s) => {
       const k = (s.keys[shape] ??= emptyKeyState());
       if (countAttempt) k.attempts.push(now);
+      // What wall_report says about the wall: an HTTP status in range, and cf-mitigated as yes/no.
+      if (Number.isInteger(seen.status) && (seen.status as number) >= 100 && (seen.status as number) <= 599) k.lastStatus = seen.status;
+      if (typeof seen.cfMitigated === 'boolean') k.cfMitigated = seen.cfMitigated;
       k.failures[rung] = now;
       k.lastClass = cls;
       s.lastRenderAt = now;

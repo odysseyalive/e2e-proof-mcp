@@ -268,10 +268,16 @@ test('learned state is strict: unknown keys, bad shapes or labels make it corrup
     { ...ok, keys: { '*.json': { attempts: [], failures: { teleport: 1 } } } },
     { ...ok, keys: { '*.json': { attempts: [], failures: {}, note: 'page text' } } },
     { ...ok, keys: { '*.json': { attempts: [], failures: {}, exhausted: { since: 1, until: 2, fp: 'f', cls: 'fingerprint', reason: 'windows-spent', vendor: 'Evil Co' } } } },
+    // O6: the report's HTTP status is an integer in range, cf-mitigated a yes/no only (never the header's value).
+    { ...ok, keys: { '*.json': { attempts: [], failures: {}, lastStatus: 99 } } },
+    { ...ok, keys: { '*.json': { attempts: [], failures: {}, lastStatus: 403.5 } } },
+    { ...ok, keys: { '*.json': { attempts: [], failures: {}, lastStatus: '403' } } },
+    { ...ok, keys: { '*.json': { attempts: [], failures: {}, cfMitigated: 'challenge' } } },
   ];
   for (const b of bad) assert.equal(W.checkHostState(b, ['Cloudflare']), undefined, JSON.stringify(b));
   const vend = { ...ok, keys: { '*.json': { attempts: [], failures: {}, exhausted: { since: 1, until: 2, fp: 'f', cls: 'challenge', reason: 'windows-spent', vendor: 'Cloudflare' } } } };
   assert.ok(W.checkHostState(vend, ['Cloudflare']));
+  assert.ok(W.checkHostState({ ...ok, keys: { '*.json': { attempts: [], failures: {}, lastStatus: 403, cfMitigated: true } } }));
 });
 
 test('a corrupt learned file fails closed for a day after it was written, then is replaced', () => {

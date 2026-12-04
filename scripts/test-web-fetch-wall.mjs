@@ -670,7 +670,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     // Every correction is spent for this key: exhausted, with the search the agent must run first.
     assert.equal(r.wallState, 'exhausted');
     assert.match(r.error, /You MUST first run your own web search/);
-    assert.doesNotMatch(r.error, /wall_report/);
+    assert.match(r.error, /call wall_report\(\{host, findings\}\)/, 'names the report tool (O6)');
   });
 
   await t.test('a refusal after a solve exhausts the key on disk: a new run sends nothing and opens no window there, another path still can', async () => {
@@ -997,7 +997,8 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.equal(last.fetchStatus, 'blocked');
     assert.match(last.error, /You MUST first run your own web search/);
     assert.match(last.error, /bug report/);
-    assert.doesNotMatch(last.error, /wall_report|always-2|https?:/, 'names no tool that does not exist, and no path');
+    assert.match(last.error, /call wall_report\(\{host, findings\}\)/, 'names the report tool (O6)');
+    assert.doesNotMatch(last.error, /always-2|https?:/, 'no path, no URL');
     assert.match(last.searchQuery, /^"?[^/?]*127\.0\.0\.1 headless Chrome Playwright/);
     assert.doesNotMatch(last.searchQuery, /always|\//);
     assert.doesNotMatch(last.searchQuery, /:\d/, 'the hostname only, never the port');

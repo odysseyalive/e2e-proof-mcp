@@ -544,6 +544,10 @@ export interface KeyState {
    * pass rests the key for cooldownMs; the next one, after that rest, exhausts it.
    */
   failedPassAt?: number;
+  /** The main-frame HTTP status of the last walled render (an integer 100-599), for wall_report. */
+  lastStatus?: number;
+  /** Whether that render carried a `cf-mitigated` header (yes/no only, never its value), for wall_report. */
+  cfMitigated?: boolean;
 }
 
 export interface HostState {
@@ -580,7 +584,7 @@ function checkStamps(v: unknown, where: string): number[] {
 
 function checkKeyState(v: unknown, where: string, vendors: readonly string[]): KeyState {
   need(isObj(v), where);
-  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt'], where);
+  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated'], where);
   const out: KeyState = { attempts: checkStamps(v.attempts, `${where}.attempts`), failures: {} };
   need(isObj(v.failures), `${where}.failures`);
   for (const [rung, at] of Object.entries(v.failures)) {
@@ -622,6 +626,14 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
   if (v.failedPassAt !== undefined) {
     need(isTime(v.failedPassAt), `${where}.failedPassAt`);
     out.failedPassAt = v.failedPassAt;
+  }
+  if (v.lastStatus !== undefined) {
+    need(isInt(v.lastStatus) && v.lastStatus >= 100 && v.lastStatus <= 599, `${where}.lastStatus`);
+    out.lastStatus = v.lastStatus;
+  }
+  if (v.cfMitigated !== undefined) {
+    need(typeof v.cfMitigated === 'boolean', `${where}.cfMitigated`);
+    out.cfMitigated = v.cfMitigated;
   }
   return out;
 }

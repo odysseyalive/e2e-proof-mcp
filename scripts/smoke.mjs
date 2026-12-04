@@ -55,7 +55,7 @@ console.log(budgetOk ? `instructions: ${instructions.length}/${INSTRUCTIONS_BUDG
 
 const { tools } = await client.listTools();
 const names = new Set(tools.map((t) => t.name));
-const expectedCustom = ['web_fetch', 'session_login', 'session_status', 'session_scaffold_tests', 'suite_scaffold', 'suite_audit', 'suite_methodology', 'suite_select', 'browser_lease_acquire', 'browser_lease_release', 'browser_status', 'movie_script_save', 'movie_script_list', 'movie_record', 'movie_list', 'movie_clean', 'term_start', 'term_keys', 'term_shot', 'term_settle', 'term_stop', 'proof_run', 'playwright_mcp_migrate'];
+const expectedCustom = ['web_fetch', 'session_login', 'session_status', 'session_scaffold_tests', 'suite_scaffold', 'suite_audit', 'suite_methodology', 'suite_select', 'browser_lease_acquire', 'browser_lease_release', 'browser_status', 'movie_script_save', 'movie_script_list', 'movie_record', 'movie_list', 'movie_clean', 'term_start', 'term_keys', 'term_shot', 'term_settle', 'term_stop', 'proof_run', 'playwright_mcp_migrate', 'wall_report'];
 const removed = ['web_search', 'deep_research'];
 const missing = expectedCustom.filter((n) => !names.has(n));
 const resurrected = removed.filter((n) => names.has(n));

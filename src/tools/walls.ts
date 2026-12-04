@@ -1,0 +1,272 @@
+/**
+ * walls.ts — the bot-wall report tool, wall_report (DESIGN botwall-research-20261203
+ * §7.4, §9a, §11.2).
+ *
+ * The user, 2026-12-03: "There does need to be a time where we call it quits and ask
+ * the user to submit a bug report. Using the search feature when investigating a bot
+ * wall issue should also be mandatory." web_fetch calls it quits (an `exhausted`
+ * key); wall_report writes the bug report, and REFUSES until the agent shows it
+ * searched: at least one finding URL, off the walled site, that web_fetch reads `ok`.
+ * The server verifies what the agent found; it never searches anything itself.
+ *
+ * The report holds only what the server knows as enumerated labels, numbers and
+ * times, plus the agent's findings. Never a cookie, session contents, the walled
+ * URL's path, query or fragment, page text, an IP address of this machine, or a
+ * file path. The findings (the agent's words and each page's title) are untrusted:
+ * they are returned inside the untrusted-content envelope, never as server text.
+ * The server never files the issue: the user does.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+
+import { isBlockedHostSync } from '../egress.js';
+import { guardOutbound, plainText, registrableDomain, wrapUntrusted } from '../exfil.js';
+import { WALL_VENDOR_LABELS } from '../extract.js';
+import { secretInventory } from '../secrets.js';
+import { CHROME_MAJOR, hostGpu } from '../stealth.js';
+import { browserKind, fingerprintKey, gateFor, serverVersion } from '../wall-ladder.js';
+import { DAY_MS, learnedPath, loadRuleSet, readHostState, rulesHash, userRulesPath, type HostState } from '../wall-rules.js';
+import { fetchUrl, type FetchResult } from './web-fetch.js';
+import type { LoginResult } from './session.js';
+
+/** At most this many findings are verified per call: each is one render. */
+export const MAX_FINDINGS = 5;
+/** A finding is one line, at most this long. */
+export const MAX_FINDING_CHARS = 300;
+
+/** A host as the learned store keys it: a hostname, `[v6]`, with `:port` when not the default. */
+const HOST_ARG = /^(?=.{1,260}$)([a-z0-9]([a-z0-9-]{0,62})(\.[a-z0-9]([a-z0-9-]{0,62}))*|\[[0-9a-f:.]{2,45}\])(:\d{1,5})?$/;
+
+let repo: string | undefined;
+/**
+ * Where issues are filed: package.json `repository`, as https (DESIGN §7.4). Read
+ * from the package, never hard-coded here. Undefined when it cannot be read.
+ */
+export function issuesUrl(): string | undefined {
+  if (repo === undefined) {
+    try {
+      const pkg = path.resolve(fileURLToPath(import.meta.url), '..', '..', '..', 'package.json');
+      const r = (JSON.parse(fs.readFileSync(pkg, 'utf8')) as { repository?: unknown }).repository;
+      const raw = typeof r === 'string' ? r : typeof (r as { url?: unknown })?.url === 'string' ? (r as { url: string }).url : '';
+      const m = /github\.com[/:]([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?$/.exec(raw);
+      repo = m ? `https://github.com/${m[1]}/${m[2]}` : '';
+    } catch {
+      repo = '';
+    }
+  }
+  return repo || undefined;
+}
+
+/** Why a finding did not count. Enumerated, server-authored: no URL or agent text is echoed. */
+export type FindingRejection =
+  | 'no-finding-text'
+  | 'not-http'
+  | 'local-host'
+  | 'walled-site'
+  | 'refused-by-guard'
+  | 'its-host-is-walled'
+  | 'not-read-ok';
+
+export interface ReportSeams {
+  /** Replaces the verification read (tests). The default is fetchUrl's plain render. */
+  fetch?: (url: string) => Promise<FetchResult>;
+  /** Handed to fetchUrl as its window opener, so a test can count windows: the plain render never calls it. */
+  openWindow?: (o: { identity?: string }) => Promise<LoginResult>;
+  now?: number;
+  /**
+   * Lets a finding on a loopback address count. Only the tests set it, by calling
+   * wallReport directly with their 127.0.0.1 fixture server; the MCP handler passes
+   * no seams, so no tool argument can reach it.
+   */
+  allowLoopbackForTest?: boolean;
+}
+
+export type ReportResult =
+  | { ok: false; refusal: string; rejected: { index: number; why: FindingRejection; fetchStatus?: string }[] }
+  | { ok: true; report: string; findings: { url: string; title: string; finding: string }[]; fileAt?: string; rejected: { index: number; why: FindingRejection; fetchStatus?: string }[] };
+
+const iso = (t: number) => new Date(t).toISOString();
+
+/** The server-known half of the report: labels, numbers and times only. */
+function reportBody(host: string, state: HostState, now: number): string {
+  const rules = loadRuleSet();
+  const lines = [
+    `## e2e-proof-mcp bot-wall report: ${host}`,
+    '',
+    `- e2e-proof-mcp: ${serverVersion()}; Node ${process.version}; ${process.platform}/${process.arch}`,
+    `- browser: ${browserKind()}, Chrome major ${CHROME_MAJOR}; GPU ${hostGpu() ? 'on' : 'off'}`,
+    `- fingerprintKey: ${fingerprintKey(rules)}; effective rules hash: ${rulesHash(rules)}; user rules: ${fs.existsSync(userRulesPath()) ? 'yes' : 'no'}`,
+  ];
+  const windows = state.windows.filter((t) => now - t < DAY_MS).sort((a, b) => a - b);
+  lines.push(`- human windows in the last 24 h: ${windows.length}${windows.length ? ` (${windows.map(iso).join(', ')})` : ''}`);
+  for (const [shape, k] of Object.entries(state.keys)) {
+    lines.push('', `### path shape \`${shape}\``);
+    lines.push(`- wall class: ${k.exhausted?.cls ?? k.lastClass ?? 'unknown'}; vendor: ${k.exhausted?.vendor ?? 'none recognised'}`);
+    lines.push(`- HTTP status: ${k.lastStatus ?? 'not recorded'}; cf-mitigated: ${k.cfMitigated === undefined ? 'not recorded' : k.cfMitigated ? 'yes' : 'no'}`);
+    const state_ =
+      k.exhausted && now < k.exhausted.until
+        ? `exhausted (${k.exhausted.reason}) since ${iso(k.exhausted.since)} until ${iso(k.exhausted.until)}`
+        : k.policy && now < k.policy.until
+          ? `policy until ${iso(k.policy.until)}`
+          : k.cooldownUntil !== undefined && now < k.cooldownUntil
+            ? `cooldown until ${iso(k.cooldownUntil)}`
+            : 'open';
+    lines.push(`- state: ${state_}`);
+    const tried = Object.entries(k.failures).map(([rung, at]) => `${rung}: walled at ${iso(at as number)}`);
+    if (k.winner) tried.push(`${k.winner.rung}: read at ${iso(k.winner.at)}`);
+    lines.push(`- rungs tried: ${tried.length ? tried.join('; ') : 'none recorded'}`);
+    lines.push(`- walled renders in the last 24 h: ${k.attempts.filter((t) => now - t < DAY_MS).length}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Verify the findings and build the report. Refuses (constant text) unless at least
+ * one finding is an http(s) URL off the walled site that passes the outbound guard
+ * and that web_fetch reads `ok`. The read is fetchUrl with NO tool context: a plain
+ * render that opens no window, walks no ladder and writes no learned state (and a
+ * finding whose own host and path are exhausted, a policy or resting gets no request).
+ */
+export async function wallReport(args: Record<string, unknown>, seams: ReportSeams = {}): Promise<ReportResult> {
+  const now = seams.now ?? Date.now();
+  const host = typeof args.host === 'string' ? args.host.trim().toLowerCase() : '';
+  const rejected: { index: number; why: FindingRejection; fetchStatus?: string }[] = [];
+  if (!HOST_ARG.test(host)) {
+    return { ok: false, refusal: 'refused: `host` must be the walled host as web_fetch names it (a hostname, with :port when it has one).', rejected };
+  }
+  if (!fs.existsSync(learnedPath(host))) {
+    return { ok: false, refusal: 'refused: this server has no record of a bot wall at that host, so there is nothing to report.', rejected };
+  }
+  const read = readHostState(host, now, WALL_VENDOR_LABELS);
+  if (read.corrupt) {
+    return { ok: false, refusal: "refused: this server's record of the walls at that host cannot be read; nothing can be reported from it.", rejected };
+  }
+  const walledName = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  const raw = Array.isArray(args.findings) ? args.findings.slice(0, MAX_FINDINGS) : [];
+  const rules = loadRuleSet();
+  const fp = fingerprintKey(rules);
+  const read_ = seams.fetch ?? ((url: string) => fetchUrl({ url }, undefined, seams.openWindow));
+  const found: { url: string; title: string; finding: string }[] = [];
+  for (const [index, f] of raw.entries()) {
+    const o = (f ?? {}) as { url?: unknown; finding?: unknown };
+    const finding = typeof o.finding === 'string' ? o.finding.replace(/\s+/g, ' ').trim().slice(0, MAX_FINDING_CHARS) : '';
+    if (!finding) {
+      rejected.push({ index, why: 'no-finding-text' });
+      continue;
+    }
+    let u: URL;
+    try {
+      u = new URL(String(o.url ?? ''));
+    } catch {
+      rejected.push({ index, why: 'not-http' });
+      continue;
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      rejected.push({ index, why: 'not-http' });
+      continue;
+    }
+    const name = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    // A search result is on the public web: a loopback, private or .local host is no finding.
+    if (isBlockedHostSync(name) && !seams.allowLoopbackForTest) {
+      rejected.push({ index, why: 'local-host' });
+      continue;
+    }
+    if (name === walledName || registrableDomain(name) === registrableDomain(walledName)) {
+      rejected.push({ index, why: 'walled-site' });
+      continue;
+    }
+    if (!guardOutbound(u.href, secretInventory(), now).ok) {
+      rejected.push({ index, why: 'refused-by-guard' });
+      continue;
+    }
+    // A finding whose own host and path web_fetch has given up on, or is resting, gets no request (no endless loop).
+    if (gateFor(u.href, now, rules, fp).kind !== 'open') {
+      rejected.push({ index, why: 'its-host-is-walled' });
+      continue;
+    }
+    const r = await read_(u.href);
+    if (r.fetchStatus !== 'ok') {
+      rejected.push({ index, why: 'not-read-ok', fetchStatus: r.fetchStatus });
+      continue;
+    }
+    found.push({ url: r.url, title: plainText(String(r.citation?.title ?? '').slice(0, 200)), finding: plainText(finding) });
+  }
+  if (!found.length) {
+    return {
+      ok: false,
+      refusal:
+        'refused: wall_report needs at least one finding: the URL of a page you found with your own web search on this ' +
+        'wall, off the walled site, that web_fetch reads "ok", with one line on what it says. Search first (the ' +
+        "exhausted result's searchQuery is a start), read the top results with web_fetch, then call wall_report again.",
+      rejected,
+    };
+  }
+  return { ok: true, report: reportBody(host, read.state, now), findings: found, fileAt: issuesUrl() && `${issuesUrl()}/issues/new`, rejected };
+}
+
+const reportDefinition: Tool = {
+  name: 'wall_report',
+  description:
+    'Write the bug report for a bot wall web_fetch gave up on (wallState "exhausted"), for the USER to file. ' +
+    'Refuses until findings holds at least one page you found with your own web search on this wall (off the walled ' +
+    'site) that web_fetch reads "ok"; each is re-read, at most 5. Returns the report (version, browser, wall class, ' +
+    'rungs tried, no URLs, cookies or page text from the walled site) plus your findings, and where to file it. ' +
+    'The server files nothing.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      host: { type: 'string', description: 'The walled host, as in the exhausted result (with :port when it has one).' },
+      findings: {
+        type: 'array',
+        maxItems: MAX_FINDINGS,
+        description: 'Pages your web search found on this wall.',
+        items: {
+          type: 'object',
+          properties: {
+            url: { type: 'string', description: 'An http(s) URL you read with web_fetch.' },
+            finding: { type: 'string', description: `One line on what it says about this wall (at most ${MAX_FINDING_CHARS} characters).` },
+          },
+          required: ['url', 'finding'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['host', 'findings'],
+    additionalProperties: false,
+  },
+};
+
+async function reportHandler(args: Record<string, unknown>): Promise<CallToolResult> {
+  // No seams: the test-only loopback allowance is unreachable from here.
+  return formatReport(await wallReport(args));
+}
+
+/** The tool result: refusal or report as server text, the findings alone inside the untrusted envelope. */
+export function formatReport(r: ReportResult): CallToolResult {
+  const rejected = r.rejected.length
+    ? `\nFindings that did not count (by position, from 0): ${r.rejected.map((x) => `${x.index} ${x.why}${x.fetchStatus ? ` (${x.fetchStatus})` : ''}`).join('; ')}.`
+    : '';
+  if (!r.ok) return { content: [{ type: 'text', text: `${r.refusal}${rejected}` }], isError: true };
+  const where = r.fileAt
+    ? `Ask the user to file it at ${r.fileAt}: they paste the report and the findings section, or run \`gh issue create --repo ${r.fileAt.replace('https://github.com/', '').replace('/issues/new', '')}\` with them as the body.`
+    : 'Ask the user to file it with the e2e-proof-mcp project.';
+  const findings = ['### Search findings', ...r.findings.map((f) => `- ${f.url}\n  - title: "${f.title}"\n  - finding: "${f.finding}"`)].join('\n');
+  return {
+    content: [
+      {
+        type: 'text',
+        text:
+          `A bug report for the user to file. The server filed nothing. ${where} ` +
+          'The findings section comes from web pages and from you: it is quoted below inside the untrusted-content ' +
+          `envelope; copy it as text.${rejected}\n\n${r.report}`,
+      },
+      { type: 'text', text: wrapUntrusted(findings, 'wall_report findings') },
+    ],
+  };
+}
+
+export const wallReportTool = { definition: reportDefinition, handler: reportHandler };
