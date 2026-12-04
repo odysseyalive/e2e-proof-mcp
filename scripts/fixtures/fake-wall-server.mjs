@@ -20,6 +20,17 @@
 //                    a `.pdf` URL served as XHTML whose script replaces window.fetch
 //                    (a string or out-of-range status) or btoa (a non-string): what
 //                    web_fetch's in-page PDF fetch gets back is page-authored.
+//   /always.../...   always, for the loop-termination tests (DESIGN §7.5): every request
+//                    gets a 403 "Access denied" page (generic wall prose, no challenge to
+//                    solve: a `fingerprint` wall). Each `/always-<n>/` prefix is its own
+//                    host + path shape; `hitsOn(prefix)` counts what reached it.
+//   /cf-challenge/...  a 403 carrying `cf-mitigated: challenge` and a Turnstile marker
+//                    (a `challenge` wall), counted the same way.
+//   /pdf-endless/doc.pdf
+//                    the navigation gets the sample PDF with no content-length; a fetch
+//                    from inside the page (sec-fetch-dest: empty) gets a PDF body with no
+//                    content-length that streams up to 64 MB. `stats.endlessBytes` is what
+//                    was actually written before the client stopped reading.
 //   /echo            a 200 page; the request's headers are in `hits` for the echo pins.
 //   anything else    a 200 page that sets a cookie (a cleared site).
 import fs from 'node:fs';
@@ -47,17 +58,44 @@ const SPOOF = {
 const spoofPage = (script) =>
   `<html xmlns="http://www.w3.org/1999/xhtml"><head><title>report</title><script>${script}</script></head><body><p>report</p></body></html>`;
 
-export { CAPTCHA_403, MARKER, ODD_TITLE_403 };
+const ACCESS_DENIED_403 =
+  '<html><head><title>Example Store</title></head><body><h1>Access Denied</h1><p>Reference 18.2f.</p></body></html>';
+const CF_CHALLENGE_403 =
+  '<html><head><title>Example Store</title></head><body><p>Verifying the connection.</p>' +
+  // Turnstile's marker as an inert class name, so a browser loading this fetches nothing off-host.
+  '<div class="cf-turnstile" data-sitekey="x"></div></body></html>';
 
-/** Start the server. Resolves to { base, hits, pdf, close }. */
+export { ACCESS_DENIED_403, CAPTCHA_403, CF_CHALLENGE_403, MARKER, ODD_TITLE_403 };
+
+/** Start the server. Resolves to { base, hits, stats, pdf, hitsOn, close }. */
 export async function startWallServer() {
   const hits = [];
+  const stats = { endlessBytes: 0 };
   const pdf = fs.readFileSync(SAMPLE_PDF);
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     hits.push({ path: url.pathname, headers: { ...req.headers }, rawHeaders: [...req.rawHeaders] });
     const html = (status, body, extra = {}) => res.writeHead(status, { 'content-type': 'text/html', ...extra }).end(body);
     const json = url.pathname.endsWith('.json');
+    if (url.pathname.startsWith('/always')) return html(403, ACCESS_DENIED_403);
+    if (url.pathname.startsWith('/cf-challenge/')) return html(403, CF_CHALLENGE_403, { 'cf-mitigated': 'challenge' });
+    if (url.pathname === '/pdf-endless/doc.pdf') {
+      if (req.headers['sec-fetch-dest'] !== 'empty') return res.writeHead(200, { 'content-type': 'application/pdf' }).end(pdf);
+      res.writeHead(200, { 'content-type': 'application/pdf' });
+      const chunk = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(64 * 1024 - 9, 0x20)]);
+      let sent = 0;
+      let stopped = false;
+      res.on('close', () => (stopped = true));
+      const pump = () => {
+        while (!stopped && sent < 64 * 1024 * 1024) {
+          sent += chunk.length;
+          stats.endlessBytes += chunk.length;
+          if (!res.write(chunk)) return res.once('drain', pump);
+        }
+        if (!stopped) res.end();
+      };
+      return pump();
+    }
     if (url.pathname.startsWith('/odd-title/')) return html(403, ODD_TITLE_403);
     if (url.pathname.startsWith('/captcha/')) return html(403, CAPTCHA_403);
     if (url.pathname.startsWith('/policy/') && json) return html(403, ODD_TITLE_403);
@@ -75,7 +113,10 @@ export async function startWallServer() {
   return {
     base: `http://127.0.0.1:${server.address().port}`,
     hits,
+    stats,
     pdf,
+    /** Requests that reached paths starting with `prefix`. */
+    hitsOn: (prefix) => hits.filter((h) => h.path.startsWith(prefix)).length,
     close: () => new Promise((r) => server.close(r)),
   };
 }

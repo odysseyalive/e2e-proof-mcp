@@ -155,6 +155,51 @@ export function wallVendor(html: string): string | undefined {
   return WALL_VENDORS.find(([tell]) => tell.test(head))?.[1];
 }
 
+/** Every vendor label wallVendor can return: the only vendor names wall state may store. */
+export const WALL_VENDOR_LABELS: readonly string[] = [...new Set(WALL_VENDORS.map(([, label]) => label))];
+
+/**
+ * Markup of a challenge a person can solve in the page: a Cloudflare managed
+ * challenge or Turnstile box, hCaptcha, reCAPTCHA, DataDome's captcha. Matched in
+ * the raw HTML (these are script and widget markers, not prose).
+ */
+const INTERACTIVE_WIDGET =
+  /_cf_chl_opt|cf-chl-(?!widget)|challenges\.cloudflare\.com|cf-turnstile|h-captcha|hcaptcha\.com|g-recaptcha|google\.com\/recaptcha|recaptcha\/api|captcha-delivery\.com|\.lsrecap\/recaptcha/i;
+
+/** What kind of wall a response is (DESIGN botwall-research-20261203 §5). */
+export type WallClassLabel = 'rate-limit' | 'challenge' | 'fingerprint' | 'unknown-wall';
+
+/**
+ * Classify a response the health check called a wall, or a rate limit. Pure: the
+ * status, two response headers, and the same markers classifyHealth and wallVendor
+ * read. The output is an enumerated label and nothing else, so nothing a page wrote
+ * can be stored or reflected through it. A `policy` class comes from a rule or from
+ * a real Chrome refused too, never from one response, so it is not returned here.
+ *
+ * - rate-limit: HTTP 429; a Retry-After on any error status; a 503 that is no wall.
+ * - challenge: Cloudflare's `cf-mitigated: challenge`, or a solvable widget's markup.
+ * - fingerprint: a wall with wall prose or a vendor's block page and nothing to solve
+ *   (a 403 "access denied" is one: a human window cannot clear what it never shows).
+ * - unknown-wall: walled, with no other signal.
+ * Anything not walled and not rate-limited is undefined.
+ */
+export function classifyWall(o: {
+  status: number;
+  headers: Record<string, string>;
+  html: string;
+  fetchStatus: FetchStatus;
+}): WallClassLabel | undefined {
+  const walledPage = o.fetchStatus === 'blocked';
+  if (o.status === 429) return 'rate-limit';
+  if (o.status >= 400 && (o.headers['retry-after'] ?? '').trim()) return 'rate-limit';
+  if (o.status === 503 && !walledPage) return 'rate-limit';
+  if (!walledPage) return undefined;
+  const head = o.html.slice(0, 60_000);
+  if (/^\s*challenge\s*$/i.test(o.headers['cf-mitigated'] ?? '') || INTERACTIVE_WIDGET.test(head)) return 'challenge';
+  if (BLOCK_TELL.test(visibleText(o.html).slice(0, 60_000)) || wallVendor(o.html)) return 'fingerprint';
+  return 'unknown-wall';
+}
+
 /** A vendor wall whose marker holds however long the page is (the `anyLength` entries). */
 function strongWallVendor(html: string): boolean {
   const head = html.slice(0, 60_000);

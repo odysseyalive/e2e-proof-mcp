@@ -30,7 +30,24 @@ import {
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
-import { forgetRefusal, isDataPath, isKnownRefusal, REFUSAL_TTL_MS, rememberRefusal } from '../wall-refusals.js';
+import { isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
+import { effectiveBudgets, effectiveRule, loadRuleSet, readHostState, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
+import {
+  attemptsFreeAt,
+  fingerprintKey,
+  gateFor,
+  MIN_RATE_COOLDOWN_MS,
+  rateCooldownMs,
+  recordSuccess,
+  recordWall,
+  reserveRender,
+  reserveWindow,
+  searchQueryFor,
+  setCooldown,
+  setExhausted,
+  setPolicy,
+  windowsSpent,
+} from '../wall-ladder.js';
 
 const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:web_fetch]', ...args);
 import {
@@ -43,6 +60,8 @@ import {
   extractListing,
   formatListing,
   extractPdfText,
+  classifyWall,
+  WALL_VENDOR_LABELS,
   jarWorthKeeping,
   nearEmpty,
   wallVendor,
@@ -87,6 +106,17 @@ export interface FetchResult {
    * Truncated by `briefly` before it ever gets here.
    */
   errorDetail?: string;
+  /**
+   * Set when the learned wall state decided this result and nothing was sent
+   * (src/wall-ladder.ts): `exhausted` (every correction spent; search, then ask the
+   * user for a bug report), `policy` (the site refuses this kind of path to every
+   * anonymous browser), `cooldown` (resting until `retryAt`). Server-authored.
+   */
+  wallState?: 'exhausted' | 'policy' | 'cooldown';
+  /** When the key may be fetched again (ISO), with `wallState`. */
+  retryAt?: string;
+  /** With `exhausted`: the web search to run first, from enumerated labels and the host only. */
+  searchQuery?: string;
 }
 
 export interface FetchOptions {
@@ -149,53 +179,88 @@ export async function fetchUrl(
   // Replaces opening the window, so the solved-then-still-walled path is testable
   // without a human. The real opener stays below as the one solveChallenge call.
   openWindow?: () => Promise<LoginResult>,
-  // The wait bound and the desktop notice, so the awaiting-human paths are testable
-  // in milliseconds and without a real notification on the user's screen.
+  // The wait bound, the desktop notice and the clock, so the awaiting-human and
+  // learned-state paths are testable in milliseconds, without a real notification
+  // on the user's screen, and across days.
   seams: WallSeams = {},
 ): Promise<FetchResult> {
   const trusted = ctx?.trust === 'stdio';
   const wall = wallSessionName(opts.url);
   // A caller-named session never opens the window (see above), so a wall it meets
   // has to say what happened and how to get back in. A `wall-<host>` name is a
-  // saved clearance, where "it may have lapsed" is the whole story.
+  // saved clearance, where "it may have lapsed" is the whole story. It also passes
+  // no gate and writes no learned state: the learned state is the anonymous
+  // read's, and a login is exactly what the exhausted and policy advice offer.
   if (opts.session && !opts.session.toLowerCase().startsWith(WALL_SESSION_PREFIX)) {
     return fetchOnce(opts, sessionWallAdvice(opts.session, wall, trusted && canShowWindow()), ctx);
   }
-  if (!trusted || opts.session || !wall) return fetchOnce(opts, undefined, ctx);
+  const key = refusalKey(opts.url);
+  if (!trusted || opts.session || !wall || !key) return fetchOnce(opts, undefined, ctx);
+
+  const now = () => seams.now ?? Date.now();
+  const { host, shape } = key;
+  const rules = loadRuleSet();
+  const fp = fingerprintKey(rules);
+  const budgets = effectiveBudgets(rules, effectiveRule(rules, opts.url).minIntervalMs);
+  const dataPath = isDataPath(opts.url);
+
+  // The gate: what is known already decides, and nothing is sent (DESIGN §6.2 step 1).
+  const gate = gateFor(opts.url, now(), rules, fp);
+  if (gate.kind === 'policy') return policyResult(opts, gate.source, gate.advice);
+  if (gate.kind === 'exhausted') return exhaustedResult(opts, gate.exhausted);
+  if (gate.kind === 'cooldown') return cooldownResult(opts, gate.until, gate.cls === 'rate-limit' ? 'rate-limit' : 'rest');
+  const exhaust = (cls: WallClass, reason: ExhaustReason, vendor?: string) =>
+    exhaustedResult(opts, setExhausted(host, shape, now(), fp, cls, reason, vendor));
+
+  // A key that walled before is rendered only within its day's budget, reserved
+  // before the render so concurrent fetches (and servers) cannot overrun it.
+  const spentRender = (): FetchResult => {
+    if (solving.has(wall)) return errorResult(canonicalUrl(opts.url), 'awaiting-human', awaitingHumanAdvice(host, wall, WALL_WINDOW_MS), opts.links);
+    if (windowsSpent(host, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(host, shape, now()), 'attempts-spent');
+    return cooldownResult(opts, setCooldown(host, shape, now(), attemptsFreeAt(host, shape, now()), gateClass(host, shape, now())), 'rest');
+  };
+  if (gate.known && !gate.corrupt && reserveRender(host, shape, now(), budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
 
   const saved = fs.existsSync(sessionFilePath(wall));
   const first = await fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx);
+  const meta = wallMeta.get(first);
+  // A rate limit: rest the key for what the site asked (at least a minute, at most a
+  // day) and open no window, since there is nothing for a human to solve.
+  if (meta?.cls === 'rate-limit' && !gate.corrupt) {
+    const until = now() + rateCooldownMs(meta.retryAfter, now());
+    return cooldownResult(opts, setCooldown(host, shape, now(), until, 'rate-limit'), 'rate-limit');
+  }
   // An unreachable read used no clearance: nothing answered to be shown one.
   if (!walled.has(first)) {
-    // Content where a refusal was recorded (src/wall-refusals.ts): the site no
-    // longer turns this browser away there, so the next wall may open a window.
-    if (first.fetchStatus === 'ok') forgetRefusal(opts.url, seams.now);
+    if (first.fetchStatus === 'ok' && !gate.corrupt) recordSuccess(host, shape, now(), 'baseline', fp);
     return saved && first.fetchStatus !== 'unreachable'
       ? withNote(first, `read with the saved bot-wall clearance "${wall}"`)
       : first;
   }
-  // A real browser cleared this wall on an earlier run and this browser was refused
-  // again on this kind of path: a window would interrupt the human for nothing.
-  // Reddit's .json reads, 2026-12-03: every run opened one and still got nothing.
-  // Read from disk, never memory, since every run is a new server.
-  if (isKnownRefusal(opts.url, seams.now)) {
-    return {
-      ...first,
-      fetchStatus: 'blocked',
-      error: `a bot check was returned instead of page content. ${refusedRememberedAdvice(isDataPath(opts.url))}`,
-    };
-  }
-  if (!canShowWindow()) {
-    return {
-      ...first,
-      error:
-        'a bot check was returned instead of page content, and there is no display here to open the ' +
-        'window a human clears it in. Clear it from a machine with a screen using session_solve_challenge. ' +
-        SOLVE_PERMISSION_HINT,
-    };
-  }
+  const cls: WallClass = meta?.cls && meta.cls !== 'rate-limit' ? meta.cls : 'unknown-wall';
+  // A learned file that cannot be read: every budget counts as spent (fail closed),
+  // so this fetch opens no window and records nothing.
+  if (gate.corrupt) return { ...first, fetchStatus: 'blocked', error: `${first.error ?? 'a bot check was returned instead of page content.'} ${CORRUPT_STATE_ADVICE}` };
+  recordWall(host, shape, now(), cls, 'baseline', !gate.known);
 
-  const host = wall.slice(WALL_SESSION_PREFIX.length);
+  if (!canShowWindow()) {
+    // A challenge is solvable: the server is just the wrong place to solve it.
+    if (cls === 'challenge') {
+      return {
+        ...first,
+        error:
+          'a bot check was returned instead of page content, and there is no display here to open the ' +
+          'window a human clears it in. Clear it from a machine with a screen using session_solve_challenge. ' +
+          SOLVE_PERMISSION_HINT,
+      };
+    }
+    // Anything else: "no window possible" is the window budget spent.
+    return exhaust(cls, 'no-display', meta?.vendor);
+  }
+  // The day's windows for this host, reserved before one opens (a window already up
+  // in this server is joined, never a new one).
+  if (!solving.has(wall) && !reserveWindow(host, now(), budgets.windowsPerHostPerDay)) return exhaust(cls, 'windows-spent', meta?.vendor);
+
   // The capture gets no `progress`: its own heartbeat would keep this call open for as
   // long as the window is, which is the hang this bound exists to end. This call
   // heartbeats only for the wait it does itself.
@@ -213,13 +278,14 @@ export async function fetchUrl(
   try {
     waited = await awaitWallSolve(
       wall,
-      // The real Chrome was refused too: recorded as the outcome arrives, even when it
-      // arrives after this fetch stopped waiting, so the next fetch of this kind of
-      // path opens no window. An interim bridge until the learned rules store (O3).
-      // A 429 is a rate limit that passes, and is never remembered.
+      // The real Chrome's outcome is recorded as it arrives, even after this fetch
+      // stopped waiting: refused is a learned policy for this kind of path (no
+      // request, no window, for a week); a 429 rests the key a minute and is never
+      // a policy. The window itself was already counted against the day's budget.
       () =>
         open().then((r) => {
-          if (r.refusedInRealBrowser === 'blocked') rememberRefusal(opts.url, seams.now);
+          if (r.refusedInRealBrowser === 'blocked') setPolicy(opts.url, now(), fp);
+          else if (r.refusedInRealBrowser === 'rate-limited') setCooldown(host, shape, now(), now() + MIN_RATE_COOLDOWN_MS, 'rate-limit');
           return r;
         }),
       seams.boundMs,
@@ -249,7 +315,7 @@ export async function fetchUrl(
         'a bot check was returned instead of page content. ' +
         (solved.refusedInRealBrowser === 'rate-limited'
           ? REFUSED_RATE_LIMITED_ADVICE
-          : refusedInRealBrowserAdvice(isDataPath(opts.url))),
+          : refusedInRealBrowserAdvice(dataPath)),
     };
   }
   if (!solved.ok) {
@@ -261,15 +327,95 @@ export async function fetchUrl(
         'Retry web_fetch to open it again.',
     };
   }
+  // The retry with what the human earned is a render of this key like any other.
+  if (reserveRender(host, shape, now(), budgets.attemptsPerKeyPerDay) !== 'ok') return exhaust(cls, 'attempts-spent', meta?.vendor);
   // The `wall-<host>` file is kept even when this retry is walled too: it is what a
   // real browser earned, it does no harm, and other paths on the host may read with
-  // it (Reddit's HTML listings do, its .json does not). What stops the next fetch of
-  // this kind of path from opening the window again is the refusal record.
-  const retry = await fetchOnce({ ...opts, session: wall }, solvedStillWalledAdvice(isDataPath(opts.url)), ctx);
-  if (!walled.has(retry)) return withNote(retry, `bot wall cleared by the human; saved as "${wall}" for later fetches`);
-  // Keyed by the URL asked for, never the one the page redirected to.
-  rememberRefusal(opts.url, seams.now);
-  return retry;
+  // it (Reddit's HTML listings do, its .json does not).
+  const retry = await fetchOnce({ ...opts, session: wall }, solvedStillWalledAdvice(dataPath), ctx);
+  if (!walled.has(retry)) {
+    if (retry.fetchStatus === 'ok') recordSuccess(host, shape, now(), 'human-window', fp);
+    return withNote(retry, `bot wall cleared by the human; saved as "${wall}" for later fetches`);
+  }
+  recordWall(host, shape, now(), cls, 'human-window', false);
+  // A real browser got the page and this one was refused right after: every
+  // correction this server has is spent for this host and kind of path.
+  return exhaust(cls, 'solved-still-walled', meta?.vendor);
+}
+
+/** The class last seen on a key, for a result built without a render. */
+function gateClass(host: string, shape: string, now: number): WallClass {
+  const read = readHostState(host, now, WALL_VENDOR_LABELS);
+  return (!read.corrupt && read.state.keys[shape]?.lastClass) || 'unknown-wall';
+}
+
+/** Said when a host's learned wall state cannot be read. Constant text. */
+const CORRUPT_STATE_ADVICE =
+  "This server's record of the walls at this host could not be read, so no window opens and nothing else is " +
+  'tried today; the record is replaced a day after it was last written.';
+
+/** A result for a fetch that sent nothing: built from the URL asked for and server text only. */
+function quietResult(opts: FetchOptions, error: string, extra: Partial<FetchResult>): FetchResult {
+  return { ...errorResult(canonicalUrl(opts.url), 'blocked', error, opts.links), ...extra };
+}
+
+/**
+ * A key under a policy: a wall rule, or a real Chrome refused too (learned, or a
+ * record from before the learned store). No request was sent. Constant text.
+ */
+function policyResult(opts: FetchOptions, source: 'rule' | 'learned' | 'legacy', advice?: AdviceId): FetchResult {
+  const dataPath = isDataPath(opts.url);
+  const error =
+    source === 'rule'
+      ? 'No request was sent: a wall rule says this site refuses this kind of path to every anonymous browser, and no ' +
+        'clearance will fix that, so do not retry or re-solve. ' +
+        (advice === 'html-page-or-login' || (!advice && dataPath) ? DATA_PATH_ALTERNATIVE : '') +
+        LOGIN_ALTERNATIVE
+      : `No request was sent. ${refusedRememberedAdvice(dataPath)}`;
+  return quietResult(opts, error, { wallState: 'policy' });
+}
+
+/**
+ * A key whose corrections are all spent (DESIGN §7.3). Built only from what was
+ * stored, so every fetch until `until` gets the same bytes, and nothing was sent.
+ * Constant server text, with the stored date and enumerated labels only.
+ */
+export function exhaustedResult(opts: FetchOptions, ex: Exhausted): FetchResult {
+  const key = refusalKey(opts.url);
+  const dataPath = isDataPath(opts.url);
+  const alternatives = (dataPath ? DATA_PATH_ALTERNATIVE : '') + LOGIN_ALTERNATIVE;
+  const why: Record<ExhaustReason, string> = {
+    'solved-still-walled': solvedStillWalledAdvice(dataPath),
+    'windows-spent': `The windows a human may be asked to clear it in today are used up. ${alternatives}`,
+    'no-display':
+      'There is no display here to open the window a human clears it in, and this wall is not a challenge a ' +
+      `window can clear. ${alternatives}`,
+    'attempts-spent': `The renders allowed for this host and kind of path today are used up. ${alternatives}`,
+  };
+  const until = new Date(ex.until).toISOString();
+  const error =
+    'e2e-proof-mcp tried every correction it has for this site and was still refused. Do not retry this host and ' +
+    `kind of path until ${until}: until then every fetch of it returns this at once, with no request and no window. ` +
+    `${why[ex.reason]} ` +
+    'You MUST first run your own web search on this wall (the suggested query is in `searchQuery`) and read the top ' +
+    'results with web_fetch. Then ask the user to file a bug report for e2e-proof-mcp with what you found.';
+  return quietResult(opts, error, {
+    wallState: 'exhausted',
+    retryAt: until,
+    searchQuery: searchQueryFor(key?.host ?? '', ex.cls, ex.vendor),
+  });
+}
+
+/** A key resting until `until`: a rate limit, or its day's renders spent. Nothing was sent. Constant text. */
+function cooldownResult(opts: FetchOptions, until: number, why: 'rate-limit' | 'rest'): FetchResult {
+  const at = new Date(until).toISOString();
+  const error =
+    why === 'rate-limit'
+      ? 'the site is rate-limiting this browser (HTTP 429, a Retry-After, or a 503): a rate limit, not a wall a human ' +
+        `can clear. No window opened. web_fetch sends nothing to this host and kind of path until ${at}; retry after that.`
+      : 'this host and kind of path walled every render web_fetch may spend on it today. No window opened. web_fetch ' +
+        `sends nothing to it until ${at}; retry after that.`;
+  return quietResult(opts, error, { wallState: 'cooldown', retryAt: at });
 }
 
 /**
@@ -329,8 +475,7 @@ export function refusedRememberedAdvice(dataPath = false): string {
     'No window was opened: on an earlier fetch this site refused this kind of path even after a real ' +
     'browser was brought in (the human\'s real Chrome window was refused too, or this headless browser was ' +
     'refused right after the human cleared the bot check), and no clearance will fix that, so do not ' +
-    `retry or re-solve. This is remembered for up to ${REFUSAL_DAYS} days, and a fetch of this kind of path that ` +
-    'returns content clears it. ' +
+    `retry or re-solve. This is remembered for up to ${REFUSAL_DAYS} days. ` +
     (dataPath ? DATA_PATH_ALTERNATIVE : '') +
     LOGIN_ALTERNATIVE
   );
@@ -357,8 +502,8 @@ export function refusedInRealBrowserAdvice(dataPath = false): string {
 /** A 429 in the window's real Chrome: a rate limit, which passes, so nothing is remembered. Constant text. */
 const REFUSED_RATE_LIMITED_ADVICE =
   'A window opened and the site answered HTTP 429 (too many requests) to the real Chrome in it too: a rate ' +
-  'limit, not a wall a human can clear. Nothing was remembered; wait a while (minutes, not seconds) before ' +
-  'retrying this host.';
+  'limit, not a wall a human can clear. No refusal was remembered; web_fetch rests this kind of path for a ' +
+  'minute, so wait a while (minutes, not seconds) before retrying this host.';
 
 const REFUSAL_DAYS = REFUSAL_TTL_MS / 86_400_000;
 
@@ -378,6 +523,19 @@ const LOGIN_ALTERNATIVE =
 
 /** Results that rendered a bot wall. A set, not a field: it never reaches the model. */
 const walled = new WeakSet<FetchResult>();
+
+/**
+ * What the classifier made of a result (extract.ts classifyWall): an enumerated
+ * class, the site's Retry-After (parsed to a number before any use) and a vendor
+ * label from wallVendor's own table. Kept beside the result, never on it, so none
+ * of it reaches the model.
+ */
+interface WallMeta {
+  cls?: ReturnType<typeof classifyWall>;
+  retryAfter?: string;
+  vendor?: string;
+}
+const wallMeta = new WeakMap<FetchResult, WallMeta>();
 
 /** How long a fetch waits on a window it opened before returning "a window is waiting". */
 export const WALL_WAIT_MS = 90_000;
@@ -400,7 +558,7 @@ export interface WallSeams {
   boundMs?: number;
   /** Replaces notifyWallWindow. */
   notify?: (host: string, opts: { force?: boolean }) => void;
-  /** Replaces Date.now() for the refusal record (src/wall-refusals.ts). */
+  /** Replaces Date.now() for the learned wall state (src/wall-ladder.ts). */
   now?: number;
 }
 
@@ -664,6 +822,8 @@ async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolCont
   // A copy, so the cached result does not carry this call's wait; still walled if it was.
   const out = withNote(value, note);
   if (walled.has(value)) walled.add(out);
+  const meta = wallMeta.get(value);
+  if (meta) wallMeta.set(out, meta);
   return out;
 }
 
@@ -926,6 +1086,16 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
             : 'next to no readable text came back: a site error page, or a page that never filled in. ' +
               'Not a bot wall; retry later, or treat the source as unavailable';
       }
+      // A 5xx that is no wall was renamed 'blocked' just above: classified as what it was.
+      const cls = classifyWall({ status, headers, html, fetchStatus: serverError ? 'ok' : classified });
+      if (cls) {
+        const vendor = wallVendor(html);
+        wallMeta.set(result, {
+          cls,
+          retryAfter: headers['retry-after'],
+          ...(vendor && WALL_VENDOR_LABELS.includes(vendor) ? { vendor } : {}),
+        });
+      }
       if (serverError) {
         result.error = `the site answered HTTP ${status} (unavailable or rate-limited); retry shortly`;
       } else if (fetchStatus === 'blocked') {
@@ -1018,8 +1188,10 @@ function isPdf(bytes: Uint8Array): boolean {
  * puts a server-authored note on the result.
  *
  * The URL is resp.url(): the one the navigation already reached, after the outbound
- * guard (guardOutbound in renderOnce) passed the URL asked for. No size cap existed
- * on either path before this, and none is added.
+ * guard (guardOutbound in renderOnce) passed the URL asked for. Every path is capped
+ * at pdfMaxBytes; only the in-page read is streamed, so only it stops TRANSFERRING at
+ * the cap. The navigation body and the Node fallback arrive whole before the length
+ * test (bounded by FETCH_TIMEOUT_MS).
  */
 async function pdfBytes(page: Page, resp: Response): Promise<{ bytes: Uint8Array; viaNode?: true } | string> {
   const cap = pdfMaxBytes();
@@ -1047,8 +1219,28 @@ async function pdfBytes(page: Page, resp: Response): Promise<{ bytes: Uint8Array
           const r = await fetch(u, { credentials: 'include', signal: AbortSignal.timeout(ms) });
           if (!r.ok) return { status: r.status };
           if (Number(r.headers.get('content-length')) > max) return { tooLarge: true };
-          const a = new Uint8Array(await r.arrayBuffer());
-          if (a.length > max) return { tooLarge: true };
+          if (!r.body) return {};
+          // Streamed, and cancelled at the cap: a body with no content-length (or a
+          // false one) stops transferring there instead of being read whole first.
+          const reader = r.body.getReader();
+          const parts: Uint8Array[] = [];
+          let n = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            n += value.length;
+            if (n > max) {
+              await reader.cancel().catch(() => {});
+              return { tooLarge: true };
+            }
+            parts.push(value);
+          }
+          const a = new Uint8Array(n);
+          let at = 0;
+          for (const p of parts) {
+            a.set(p, at);
+            at += p.length;
+          }
           let s = '';
           for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode(...a.subarray(i, i + 0x8000));
           return { b64: btoa(s) };
@@ -1233,9 +1425,11 @@ const definition: Tool = {
     'reused by later fetches there. While the window still waits for the human, fetchStatus is ' +
     '"awaiting-human": do NOT drop that source; report the URL to your parent agent or the user and retry ' +
     'later, which reads with the clearance. fetchStatus:"blocked" is a wall no window can open for, or a refusal. ' +
-    'When the headless browser is refused again right after a human cleared the wall, that host and kind of path ' +
-    '(.json/.rss/.xml/.atom paths, or the first path segment) is remembered for 7 days: fetches of it return ' +
-    '"blocked" at once and open no window; for a data path, fetch the HTML page of the same listing instead. ' +
+    'Wall handling is bounded and learned per host and kind of path (.json/.rss/.xml/.atom paths, or the first path ' +
+    'segment): a refusal the real Chrome got too, a rate limit, or every correction spent is remembered, and fetches of ' +
+    'it return "blocked" at once with wallState ("policy", "cooldown" until retryAt, or "exhausted") and no request ' +
+    'and no window. On "exhausted" you MUST run your own web search (searchQuery) and read the top results with ' +
+    'web_fetch, then ask the user to file a bug report; for a data path, fetch the HTML page of the same listing instead. ' +
     'A page that lists posts (subreddit listings and searches) returns one entry per post as its text: title, ' +
     'url, date, author, in page order, only the posts rendered without scrolling. ' +
     'fetchStatus:"unreachable" means the network, DNS or host failed before any site answered: not a wall, retry later. ' +

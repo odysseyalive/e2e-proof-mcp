@@ -31,6 +31,7 @@ fs.writeFileSync(
 
 const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, challengeVerdict, readOutVerdict, readOutDue, MIN_READOUT_GAP_MS, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
   await import('../dist/tools/session.js');
+const { parseReadOut, READ_OUT_EXPR } = await import('../dist/tools/session.js');
 const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
   await import('../dist/secrets.js');
 // Every top-level await stays here, above the first test. node:test ends the root, running
@@ -701,6 +702,18 @@ test('challenge read-out: a failed or spoofed read is a wall, read again; never 
   // content() failed (the solve is reloading the page).
   assert.equal(readOutVerdict(403, undefined, url), 'wall');
   assert.equal(readOutVerdict(200, undefined, url), 'wall');
+});
+
+// engineering-security O2 re-review (carried into O3): the status and the HTML were two reads, so a
+// solve's reload between them paired the old 403 with the new page (a false 'blocked').
+test('challenge read-out: status and HTML come from ONE evaluate, and only a well-formed pair is read', () => {
+  assert.deepEqual(parseReadOut([403, '<html></html>']), { status: 403, html: '<html></html>' });
+  assert.deepEqual(parseReadOut([200, { toString: () => 'x' }]), { status: 200, html: undefined });
+  for (const bad of [undefined, null, '<html>', [403], [403, '<a>', 'extra'], { 0: 403, 1: '<a>' }]) {
+    assert.deepEqual(parseReadOut(bad), { status: undefined, html: undefined }, JSON.stringify(bad));
+  }
+  assert.match(READ_OUT_EXPR, /^\[performance\.getEntriesByType\('navigation'\)\[0\]\?\.responseStatus, /);
+  assert.match(READ_OUT_EXPR, /outerHTML/);
 });
 
 // engineering-security O2 review, 3e3: the url/title key is the page's to change, so the

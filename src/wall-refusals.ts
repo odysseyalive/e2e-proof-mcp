@@ -11,28 +11,29 @@
  * after a solve on every run, popping a window each time, while the HTML listing
  * `/r/forhire/new/` read fine with the same clearance.
  *
- * Server state, written only by fetchUrl after that outcome. A record is keyed by
- * the URL's hostname and a coarse path shape (refusalKey), never the query or the
- * fragment, and nothing in it ever reaches the model: the advice it triggers is
- * constant text. A file that is missing, unreadable or corrupt is no record.
+ * FOLDED into the learned wall store (src/wall-rules.ts, src/wall-ladder.ts; DESIGN
+ * botwall-research-20261203 §2 M17, O3). Nothing writes this file any more. A record
+ * already on disk is still READ until its TTL runs out, as a learned `policy` for its
+ * key, so a refusal remembered before the upgrade does not reopen a window. This file
+ * also keeps refusalKey, the host + path shape every learned key uses.
+ *
+ * A record is keyed by the URL's hostname and a coarse path shape (refusalKey), never
+ * the query or the fragment, and nothing in it ever reaches the model. A file that is
+ * missing, unreadable or corrupt is no record.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { ownerOnlyDir, ownerOnlyFile, sessionsDir } from './secrets.js';
+import { sessionsDir } from './secrets.js';
 
 /**
  * How long a record holds. Seven days: what refuses the browser is the site's own
  * policy for that kind of path, which does not change by the hour, and each window
  * the record saves is the human interrupted for nothing. A week still lets a site
- * that changed its mind be found again without anyone clearing the record by hand,
- * and any read of that key that comes back as content clears it at once.
+ * that changed its mind be found again without anyone clearing the record by hand.
  */
 export const REFUSAL_TTL_MS = 7 * 24 * 3_600_000;
-
-/** At most this many records are kept: the newest win. A bound, not a working limit. */
-const MAX_RECORDS = 256;
 
 /**
  * Data formats a site serves from the same pages a person reads as HTML. A bot
@@ -115,52 +116,18 @@ function readRecords(): Records {
   return records;
 }
 
-/** Best effort: a record that cannot be written means the window opens next time, as before. */
-function writeRecords(records: Records, now: number): void {
-  const live = [...records]
-    .filter(([, at]) => now - at < REFUSAL_TTL_MS && at <= now)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_RECORDS);
-  const file = refusalsPath();
-  const tmp = `${file}.${process.pid}.tmp`;
-  try {
-    ownerOnlyDir(path.dirname(file));
-    // A fresh file, never one already at that name (a planted symlink is not followed).
-    fs.rmSync(tmp, { force: true });
-    fs.writeFileSync(tmp, JSON.stringify({ refusals: Object.fromEntries(live) }), { mode: 0o600, flag: 'wx' });
-    ownerOnlyFile(tmp);
-    fs.renameSync(tmp, file);
-  } catch {
-    fs.rmSync(tmp, { force: true });
-  }
-}
-
 /**
- * Whether a live record says this browser is refused on this URL's host and path
- * shape even with a cleared wall. Read from disk on every call: the record is what
- * a NEW run finds, so nothing in memory may stand in for it. `now` is for tests.
+ * When a live legacy record was written for this URL's host and path shape, or
+ * undefined. Read from disk on every call. `now` is for tests.
  */
-export function isKnownRefusal(url: string, now = Date.now()): boolean {
+export function legacyRefusalAt(url: string, now = Date.now()): number | undefined {
   const key = refusalKey(url);
-  if (!key) return false;
+  if (!key) return undefined;
   const at = readRecords().get(recordName(key));
-  return at !== undefined && at <= now && now - at < REFUSAL_TTL_MS;
+  return at !== undefined && at <= now && now - at < REFUSAL_TTL_MS ? at : undefined;
 }
 
-/** Record that a solved wall was walled again on this URL's host and path shape. */
-export function rememberRefusal(url: string, now = Date.now()): void {
-  const key = refusalKey(url);
-  if (!key) return;
-  const records = readRecords();
-  records.set(recordName(key), now);
-  writeRecords(records, now);
-}
-
-/** A read of this host and path shape came back as content: whatever was recorded no longer holds. */
-export function forgetRefusal(url: string, now = Date.now()): void {
-  const key = refusalKey(url);
-  if (!key) return;
-  const records = readRecords();
-  if (!records.delete(recordName(key))) return;
-  writeRecords(records, now);
+/** Whether a live legacy record covers this URL's host and path shape. */
+export function isKnownRefusal(url: string, now = Date.now()): boolean {
+  return legacyRefusalAt(url, now) !== undefined;
 }

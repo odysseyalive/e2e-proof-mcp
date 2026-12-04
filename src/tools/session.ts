@@ -1547,6 +1547,27 @@ export function readOutVerdict(status: unknown, html: string | undefined, url: s
 }
 
 /**
+ * What the read-out evaluates in the challenge page: its main-frame status, from the
+ * navigation's own timing entry (no request is sent), and its markup, in one call so
+ * both come from the same document. A string, so this file needs no DOM types.
+ */
+export const READ_OUT_EXPR =
+  "[performance.getEntriesByType('navigation')[0]?.responseStatus, " +
+  "(document.doctype ? '<!DOCTYPE ' + document.doctype.name + '>' : '') + " +
+  '(document.documentElement ? document.documentElement.outerHTML : undefined)]';
+
+/**
+ * READ_OUT_EXPR's result, which the page's main world can shape: only a two-item
+ * array is read, and the HTML only when it is a string. Anything else is a read
+ * that failed (readOutVerdict turns that into 'wall').
+ */
+export function parseReadOut(raw: unknown): { status: unknown; html: string | undefined } {
+  if (!Array.isArray(raw) || raw.length !== 2) return { status: undefined, html: undefined };
+  const [status, html] = raw as [unknown, unknown];
+  return { status, html: typeof html === 'string' ? html : undefined };
+}
+
+/**
  * Wait until the challenge window shows the target page cleared by title and path
  * (the passive /json/list poll), then attach once and read what that page really is:
  * its main-frame status, from the navigation's own timing entry (no request is
@@ -1569,11 +1590,10 @@ async function waitChallengeCleared(port: number, targetUrl: string, w: AttachWa
         const url = page.url();
         const title = await page.title().catch(() => '');
         if (!challengeCleared(url, targetUrl, title)) continue;
-        // A string, so this file needs no DOM types. A failed read is undefined: no verdict.
-        const status: unknown = await page
-          .evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus")
-          .catch(() => undefined);
-        const html = await page.content().catch(() => undefined);
+        // ONE evaluate reads the status and the HTML of one document: two reads let a
+        // solve's reload land between them, pairing the old challenge's 403 with the new
+        // page's content (a false 'blocked'). A failed read decides nothing.
+        const { status, html } = parseReadOut(await page.evaluate(READ_OUT_EXPR).catch(() => undefined));
         verdict = readOutVerdict(status, html, url);
         key = `${url}\n${title}`;
         break;

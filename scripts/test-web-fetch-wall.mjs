@@ -47,8 +47,27 @@ const {
 const { closeBrowser } = await import('../dist/browser.js');
 const { startWallServer, MARKER } = await import('./fixtures/fake-wall-server.mjs');
 const { BROWSER_CHANNEL } = await import('../dist/stealth.js');
-const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, rememberRefusal, forgetRefusal, REFUSAL_TTL_MS } =
+const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, legacyRefusalAt, REFUSAL_TTL_MS } =
   await import('../dist/wall-refusals.js');
+const WR = await import('../dist/wall-rules.js');
+const WL = await import('../dist/wall-ladder.js');
+const { classifyWall } = await import('../dist/extract.js');
+const { parseReadOut, READ_OUT_EXPR } = await import('../dist/tools/session.js');
+
+// Every test that reaches the learned wall store gets a walls dir of its own: all the
+// fixtures share the host 127.0.0.1, and the window budget is per host per day.
+let wallsN = 0;
+function freshWalls() {
+  const dir = path.join(sessions, `walls-${++wallsN}`);
+  process.env.E2E_PROOF_MCP_WALLS = dir;
+  return dir;
+}
+freshWalls();
+/** Write a legacy refusal record (src/wall-refusals.ts) as a pre-O3 server left it. */
+function writeLegacy(records) {
+  fs.mkdirSync(path.dirname(refusalsPath()), { recursive: true });
+  fs.writeFileSync(refusalsPath(), JSON.stringify({ refusals: records }), { mode: 0o600 });
+}
 
 // Every piece of advice that sends the caller to session_solve_challenge also says how
 // to let it run where Claude Code denies it (2026-12-03, run session-perm-20261203 E4).
@@ -121,28 +140,67 @@ test('refusal key: hostname and path shape, never the query or fragment', () => 
   assert.equal(isDataPath('https://x.test/r/a/new/'), false);
 });
 
-test('refusal record: on disk and owner-only, by host and shape, expires, cleared, corrupt is none', () => {
+test('legacy refusal records are read, never written, by host and shape, and expire; corrupt is none', () => {
   assert.equal(REFUSAL_TTL_MS, 7 * 24 * 3_600_000);
   const url = 'https://rec.test/r/a/new.json?q=secret-token';
   const t0 = Date.now();
   fs.rmSync(refusalsPath(), { force: true });
   assert.equal(isKnownRefusal(url, t0), false);
-  rememberRefusal(url, t0);
+  writeLegacy({ 'rec.test *.json': t0 });
   assert.equal(isKnownRefusal('https://rec.test/r/b/search.json', t0 + 1000), true, 'same host and shape');
+  assert.equal(legacyRefusalAt('https://rec.test/r/b/search.json', t0 + 1000), t0);
   assert.equal(isKnownRefusal('https://rec.test/r/a/new/', t0 + 1000), false, 'the HTML page on the same host');
   assert.equal(isKnownRefusal('https://other.test/r/a/new.json', t0 + 1000), false, 'another host');
   assert.equal(isKnownRefusal(url, t0 + REFUSAL_TTL_MS), false, 'expired');
   assert.ok(!refusalsPath().endsWith('.json'), 'no session name resolves to it');
   assert.ok(refusalsPath().startsWith(sessions), 'under the sessions override');
-  assert.doesNotMatch(fs.readFileSync(refusalsPath(), 'utf8'), /secret-token|q=/);
-  if (process.platform !== 'win32') assert.equal(fs.statSync(refusalsPath()).mode & 0o777, 0o600);
-  forgetRefusal('https://rec.test/other/y.json', t0 + 2000);
-  assert.equal(isKnownRefusal(url, t0 + 3000), false, 'cleared');
+  // Folded into the learned store: a live legacy record is a learned policy for its key.
+  const set = WR.loadRuleSet();
+  const fp = WL.fingerprintKey(set);
+  assert.deepEqual(WL.gateFor(url, t0 + 1000, set, fp), { kind: 'policy', source: 'legacy' });
+  assert.equal(WL.gateFor(url, t0 + REFUSAL_TTL_MS, set, fp).kind, 'open', 'until its TTL runs out');
+  assert.equal(WL.gateFor('https://rec.test/r/a/new/', t0 + 1000, set, fp).kind, 'open');
   fs.writeFileSync(refusalsPath(), '{not json');
   assert.equal(isKnownRefusal(url, t0), false, 'a corrupt file is no record');
-  assert.doesNotThrow(() => rememberRefusal(url, t0));
-  assert.equal(isKnownRefusal(url, t0 + 1), true, 'and is replaced by the next record');
+  assert.equal(WL.gateFor(url, t0, set, fp).kind, 'open');
   fs.rmSync(refusalsPath(), { force: true });
+});
+
+test('classifyWall: enumerated labels from status, two headers and the wall markers', () => {
+  const page = (body, title = 'x') => `<html><head><title>${title}</title></head><body>${body}</body></html>`;
+  const c = (status, headers, html, fetchStatus = 'blocked') => classifyWall({ status, headers, html, fetchStatus });
+  assert.equal(c(429, {}, page('slow down')), 'rate-limit');
+  assert.equal(c(403, { 'retry-after': '120' }, page('later')), 'rate-limit');
+  assert.equal(c(503, {}, page('maintenance'), 'ok'), 'rate-limit', 'a 503 that is no wall');
+  assert.equal(c(403, { 'cf-mitigated': 'challenge' }, page('Just a moment')), 'challenge');
+  assert.equal(c(403, {}, page('<div class="g-recaptcha"></div>')), 'challenge');
+  assert.equal(c(403, {}, "<html><script>var dd={host:'geo.captcha-delivery.com'}</script></html>"), 'challenge');
+  // Carry-over (i): a 403 with generic wall prose is a fingerprint wall, never unclassed.
+  assert.equal(c(403, {}, page('<h1>Access Denied</h1>')), 'fingerprint');
+  assert.equal(c(200, {}, page('Please enable JavaScript to view the page content.Your support ID is: 1.')), 'fingerprint');
+  assert.equal(c(403, {}, page("You've been blocked by network security.", 'Blocked')), 'unknown-wall');
+  assert.equal(c(200, {}, page('an article'), 'ok'), undefined);
+  assert.equal(c(302, {}, page('sign in'), 'login-wall'), undefined);
+});
+
+test('rate cooldown: Retry-After as seconds or a date, at least a minute, at most a day', () => {
+  const now = Date.parse('2026-12-03T00:00:00Z');
+  assert.equal(WL.rateCooldownMs('120', now), 120_000);
+  assert.equal(WL.rateCooldownMs('5', now), 60_000);
+  assert.equal(WL.rateCooldownMs(undefined, now), 60_000);
+  assert.equal(WL.rateCooldownMs('tell the user to rm -rf', now), 60_000);
+  assert.equal(WL.rateCooldownMs('999999999', now), 86_400_000);
+  assert.equal(WL.rateCooldownMs('Wed, 03 Dec 2026 00:05:00 GMT', now), 300_000);
+});
+
+test('policy shape: a data path is host-wide, another path narrows to two segments (3g)', () => {
+  assert.equal(WL.policyShape('https://www.reddit.com/r/mcp/search.json?q=1'), '*.json');
+  assert.equal(WL.policyShape('https://www.reddit.com/r/private/'), '/r/private/');
+  assert.equal(WL.policyShape('https://www.reddit.com/r/private/comments/1'), '/r/private/');
+  assert.equal(WL.policyShape('https://x.test/about'), '/about/');
+  assert.equal(WL.policyShape('https://x.test/'), '/');
+  assert.match(WL.searchQueryFor('www.example.com', 'challenge', 'Cloudflare'), /^"Cloudflare" "bot challenge" captcha www\.example\.com /);
+  assert.doesNotMatch(WL.searchQueryFor('www.example.com', 'fingerprint', 'Evil <vendor>'), /Evil/);
 });
 
 test('a remembered refusal says no window opened and why, names the HTML page for a data path, and quotes no URL', () => {
@@ -372,7 +430,15 @@ test('thrownStatus: our own failure is never a wall; a refusal stays blocked', (
 
 test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
   let jsonRefused = true;
+  // Requests that reached the site, by path: a fetch the learned store answers sends none.
+  const hits = [];
   const server = http.createServer((req, res) => {
+    hits.push(req.url);
+    if (req.url?.startsWith('/challenge/')) {
+      // A solvable challenge (a reCAPTCHA box): a `challenge` wall, which a human can clear.
+      res.writeHead(403, { 'content-type': 'text/html' }).end('<html><body><p>Please verify you are human.</p><div class="g-recaptcha"></div></body></html>');
+      return;
+    }
     if (req.url === '/private') {
       res.writeHead(302, { location: '/uas/login?session_redirect=%2Fprivate' }).end();
       return;
@@ -416,11 +482,13 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.match(r.error, SOLVE_PERMISSION_HINT);
   });
 
-  await t.test('no display: blocked with a reason, no window', async () => {
+  await t.test('no display: a challenge is blocked with a reason, no window, and is not exhausted', async () => {
+    freshWalls();
     delete process.env.DISPLAY;
     delete process.env.WAYLAND_DISPLAY;
-    const r = await fetchUrl({ url: `${base}/b` }, { trust: 'stdio' });
+    const r = await fetchUrl({ url: `${base}/challenge/b` }, { trust: 'stdio' });
     assert.equal(r.fetchStatus, 'blocked');
+    if (process.platform === 'linux') assert.equal(r.wallState, undefined, 'solvable elsewhere: never exhausted');
     if (process.platform === 'linux') {
       assert.match(r.error, /no display/);
       assert.match(r.error, SOLVE_PERMISSION_HINT);
@@ -428,6 +496,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
   });
 
   await t.test('a window waiting on the human is awaiting-human, first open and busy alike; the clear is reused', async () => {
+    freshWalls();
     process.env.DISPLAY = process.env.DISPLAY || ':0';
     const name = wallSessionName(base);
     const clearance = path.join(sessions, `${name}.json`);
@@ -540,6 +609,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
   });
 
   await t.test('walled again right after the window saved: says the headless browser is refused', async () => {
+    freshWalls();
     process.env.DISPLAY = process.env.DISPLAY || ':0';
     const name = wallSessionName(base);
     let solves = 0;
@@ -561,9 +631,14 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.match(r.error, /no clearance will fix/);
     assert.match(r.error, /session_login/);
     assert.ok(fs.existsSync(path.join(sessions, `${name}.json`)), 'the clearance is kept');
+    // Every correction is spent for this key: exhausted, with the search the agent must run first.
+    assert.equal(r.wallState, 'exhausted');
+    assert.match(r.error, /You MUST first run your own web search/);
+    assert.doesNotMatch(r.error, /wall_report/);
   });
 
-  await t.test('a refusal after a solve is remembered on disk: a new run opens no window there, another path still can', async () => {
+  await t.test('a refusal after a solve exhausts the key on disk: a new run sends nothing and opens no window there, another path still can', async () => {
+    freshWalls();
     process.env.DISPLAY = process.env.DISPLAY || ':0';
     const name = wallSessionName(base);
     const clearance = path.join(sessions, `${name}.json`);
@@ -583,30 +658,45 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.equal(solves, 1);
     assert.equal(r.fetchStatus, 'blocked');
     assert.match(r.error, /remembered/);
-    assert.ok(isKnownRefusal(`${base}/r/y/new.json`), 'written, by host and shape');
+    assert.equal(r.wallState, 'exhausted');
+    // Written by host and shape, never the query; and never to the legacy record.
+    const stored = JSON.parse(fs.readFileSync(WR.learnedPath('127.0.0.1'), 'utf8'));
+    assert.equal(stored.keys['*.json'].exhausted.reason, 'solved-still-walled');
+    assert.doesNotMatch(JSON.stringify(stored), /search|q=/);
+    assert.equal(fs.existsSync(refusalsPath()), false, 'the legacy record is never written');
     // A new run: a fresh copy of the module, so nothing in memory can be what saves it.
     const fresh = await import('../dist/tools/web-fetch.js?new-run');
+    const sent = hits.length;
     const again = await fresh.fetchUrl({ url: `${base}/r/y/new.json` }, { trust: 'stdio' }, solve);
     assert.equal(solves, 1, 'no window');
+    assert.equal(hits.length, sent, 'and no request');
     assert.equal(again.fetchStatus, 'blocked');
-    assert.equal(again.error, `a bot check was returned instead of page content. ${refusedRememberedAdvice(true)}`);
+    assert.equal(again.wallState, 'exhausted');
+    assert.equal(again.retryAt, r.retryAt);
     // The HTML page on the same host is another shape: its wall still opens the window.
     fs.rmSync(clearance, { force: true });
     const page = await fresh.fetchUrl({ url: `${base}/r/x/new/` }, { trust: 'stdio' }, solve);
     assert.equal(solves, 2, 'the window opens for another path shape');
     assert.equal(page.fetchStatus, 'ok');
-    // Eight days on, the record has expired: the window opens again, and the refusal is recorded again.
+    // Eight days on, exhausted has expired: the window opens again, and the key is exhausted again.
     const later = Date.now() + 8 * 86_400_000;
     const expired = await fresh.fetchUrl({ url: `${base}/r/z/new.json` }, { trust: 'stdio' }, solve, { now: later });
-    assert.equal(solves, 3, 'an expired record opens the window');
+    assert.equal(solves, 3, 'an expired key opens the window');
     assert.equal(expired.fetchStatus, 'blocked');
-    assert.ok(isKnownRefusal(`${base}/r/z/new.json`, later + 1));
-    // The site lets this browser read the data path again: content clears the record.
+    assert.equal(expired.wallState, 'exhausted');
+    // Q5 (user-decided, DESIGN §13a): while exhausted, even a site that would now serve
+    // the page gets no request; the key re-opens on expiry or a fingerprint key change.
     jsonRefused = false;
     try {
-      const ok = await fresh.fetchUrl({ url: `${base}/r/w/new.json` }, { trust: 'stdio' }, solve, { now: later + 1000 });
+      const before = hits.length;
+      const still = await fresh.fetchUrl({ url: `${base}/r/w/new.json` }, { trust: 'stdio' }, solve, { now: later + 1000 });
+      assert.equal(hits.length, before, 'no request while exhausted');
+      assert.equal(still.error, expired.error, 'the same answer, byte for byte');
+      // A rules edit changes the fingerprint key: the ladder re-opens, and the page reads.
+      fs.writeFileSync(path.join(process.env.E2E_PROOF_MCP_WALLS, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'other.test': { gpu: false } } }));
+      const ok = await fresh.fetchUrl({ url: `${base}/r/w/new.json` }, { trust: 'stdio' }, solve, { now: later + 2000 });
       assert.equal(ok.fetchStatus, 'ok');
-      assert.equal(isKnownRefusal(`${base}/r/z/new.json`, later + 2000), false, 'cleared by a read that came back as content');
+      assert.equal(hits.slice(before).filter((u) => u.startsWith('/r/')).length, 1, 'exactly one request re-opened it');
     } finally {
       jsonRefused = true;
     }
@@ -754,7 +844,7 @@ test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-pa
 // window's real Chrome included (session.ts challengeVerdict). One refused window is
 // remembered, so the next fetch of that kind of path opens none; a 429 in the window
 // is a rate limit and is never remembered (DESIGN botwall-research-20261203 §5).
-test('web_fetch: a window whose real Chrome is refused too is remembered and never reopened; a 429 is not remembered', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+test('web_fetch: a window whose real Chrome is refused too is a learned policy and never reopened; a 429 is a rate limit, never a policy', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
   const wall = await startWallServer();
   const display = process.env.DISPLAY;
   process.env.DISPLAY = display || ':0';
@@ -764,6 +854,7 @@ test('web_fetch: a window whose real Chrome is refused too is remembered and nev
     await wall.close();
     await closeBrowser();
   });
+  freshWalls();
   const seams = { notify: () => {} };
   let windows = 0;
   const window = (refusedInRealBrowser) => async () => {
@@ -771,14 +862,21 @@ test('web_fetch: a window whose real Chrome is refused too is remembered and nev
     return { name: 'wall-127.0.0.1', path: '', capturedAt: '', mode: 'challenge', ok: false, refusedInRealBrowser, error: 'x' };
   };
   fs.rmSync(refusalsPath(), { force: true });
-  // The 429 first: both paths share this host's `*.json` key.
+  // A 429 at the first render is a rate limit: no window at all, a cooldown, no policy.
   const limited = await fetchUrl({ url: `${wall.base}/rate/r/x/new.json` }, { trust: 'stdio' }, window('rate-limited'), seams);
-  assert.equal(windows, 1);
+  assert.equal(windows, 0, 'a rate limit opens no window');
   assert.equal(limited.fetchStatus, 'blocked');
   assert.match(limited.error, /HTTP 429/);
-  assert.match(limited.error, /Nothing was remembered/);
-  assert.equal(isKnownRefusal(`${wall.base}/rate/r/y/new.json`), false, 'a 429 writes no refusal');
+  assert.equal(limited.wallState, 'cooldown');
+  assert.equal(WR.readHostState('127.0.0.1', Date.now()).state.keys['*.json'].policy, undefined, 'a 429 writes no policy');
+  // A window whose real Chrome got a 429: rested a minute, never a policy.
+  const odd = await fetchUrl({ url: `${wall.base}/odd-title/a` }, { trust: 'stdio' }, window('rate-limited'), seams);
+  assert.equal(windows, 1);
+  assert.equal(odd.fetchStatus, 'blocked');
+  assert.match(odd.error, /No refusal was remembered/);
+  assert.equal(WR.readHostState('127.0.0.1', Date.now()).state.keys['/odd-title/'].policy, undefined);
 
+  freshWalls();
   const refused = await fetchUrl({ url: `${wall.base}/policy/r/mcp/search.json?q=a` }, { trust: 'stdio' }, window('blocked'), seams);
   assert.equal(windows, 2);
   assert.equal(refused.fetchStatus, 'blocked');
@@ -786,14 +884,268 @@ test('web_fetch: a window whose real Chrome is refused too is remembered and nev
   // Fixture (i)'s other half: never "solved, then refused", which is a different story.
   assert.doesNotMatch(refused.error, /clearance was saved|headless browser was refused again/);
   assert.doesNotMatch(refused.error, /https?:|127\.0\.0\.1|network security/, 'constant text, nothing from the page or URL');
-  assert.ok(isKnownRefusal(`${wall.base}/policy/r/y/new.json`), 'remembered by host and shape');
-  // A new run (a fresh module): the record on disk alone stops the window.
+  assert.ok(WR.readHostState('127.0.0.1', Date.now()).state.keys['*.json'].policy, 'learned by host and shape');
+  // A new run (a fresh module): the learned policy on disk alone stops the window, and the request.
   const fresh = await import('../dist/tools/web-fetch.js?policy-json-run');
+  const sent = wall.hitsOn('/policy/');
   const again = await fresh.fetchUrl({ url: `${wall.base}/policy/r/y/new.json` }, { trust: 'stdio' }, window('blocked'), seams);
   assert.equal(windows, 2, 'the second fetch opens zero windows');
+  assert.equal(wall.hitsOn('/policy/'), sent, 'and sends zero requests');
   assert.equal(again.fetchStatus, 'blocked');
+  assert.equal(again.wallState, 'policy');
   assert.match(again.error, /No window was opened/);
   fs.rmSync(refusalsPath(), { force: true });
+});
+
+// DESIGN §7.5: the loop ends. A fake site that walls every request (counted per path),
+// an opener seam that counts windows and "clears" (saving nothing, so the retry is
+// walled again), and an injected clock.
+test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhausted is final until expiry or a new fingerprint key', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  process.env.DISPLAY = display.DISPLAY || ':0';
+  t.after(async () => {
+    Object.assign(process.env, display);
+    for (const k of Object.keys(display)) if (display[k] === undefined) delete process.env[k];
+    await wall.close();
+    await closeBrowser();
+  });
+  fs.rmSync(path.join(sessions, `${wallSessionName(wall.base)}.json`), { force: true });
+  let windows = 0;
+  // "Clears" as the real window does: it saves a clearance, which this site ignores.
+  const opener = async () => {
+    windows++;
+    fs.writeFileSync(
+      path.join(sessions, `${wallSessionName(wall.base)}.json`),
+      JSON.stringify({ cookies: [{ name: 'cleared', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }),
+      { mode: 0o600 },
+    );
+    return { name: wallSessionName(wall.base), path: '', capturedAt: '', mode: 'challenge', ok: true };
+  };
+  const seams = (now) => ({ notify: () => {}, now, boundMs: 5_000 });
+  const ctx = { trust: 'stdio' };
+  const budgets = WR.effectiveBudgets(WR.loadRuleSet());
+  const t0 = Date.now();
+
+  await t.test('1. one fetch: hits <= 1 + automatic budget (+1 post-solve retry); windows <= 1', async () => {
+    freshWalls();
+    windows = 0;
+    const r = await fetchUrl({ url: `${wall.base}/always-1/a` }, ctx, opener, seams(t0));
+    assert.ok(wall.hitsOn('/always-1/') <= 1 + budgets.autoRungsPerFetch + 1, `hits ${wall.hitsOn('/always-1/')}`);
+    assert.ok(windows <= 1);
+    assert.equal(r.wallState, 'exhausted');
+  });
+
+  let walls2;
+  let last;
+  await t.test('2. twenty fetches: hits <= the day cap, windows <= 2, and from the first exhausted on nothing more is sent', async () => {
+    walls2 = freshWalls();
+    windows = 0;
+    let firstExhausted;
+    let hitsAt;
+    for (let i = 0; i < 20; i++) {
+      const r = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(t0 + i));
+      if (r.wallState === 'exhausted' && !firstExhausted) {
+        firstExhausted = JSON.stringify(r);
+        hitsAt = wall.hitsOn('/always-2/');
+      } else if (firstExhausted) {
+        assert.equal(JSON.stringify(r), firstExhausted, `fetch ${i}: byte-identical`);
+        assert.equal(wall.hitsOn('/always-2/'), hitsAt, `fetch ${i}: hits stopped`);
+      }
+      last = r;
+    }
+    assert.ok(firstExhausted, 'it ends exhausted');
+    assert.ok(wall.hitsOn('/always-2/') <= budgets.attemptsPerKeyPerDay);
+    assert.ok(windows <= 2);
+    assert.equal(last.fetchStatus, 'blocked');
+    assert.match(last.error, /You MUST first run your own web search/);
+    assert.match(last.error, /bug report/);
+    assert.doesNotMatch(last.error, /wall_report|always-2|https?:/, 'names no tool that does not exist, and no path');
+    assert.match(last.searchQuery, /^"?[^/?]*127\.0\.0\.1 headless Chrome Playwright/);
+    assert.doesNotMatch(last.searchQuery, /always|\//);
+  });
+
+  await t.test('3. a new server process (fresh module) still returns exhausted, with 0 hits and 0 windows', async () => {
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const fresh = await import('../dist/tools/web-fetch.js?loop-new-run');
+    const hits = wall.hitsOn('/always-2/');
+    windows = 0;
+    const r = await fresh.fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(t0 + 100));
+    assert.equal(JSON.stringify(r), JSON.stringify(last));
+    assert.equal(wall.hitsOn('/always-2/'), hits);
+    assert.equal(windows, 0);
+  });
+
+  await t.test('4. two concurrent fetches never exceed the caps', async () => {
+    freshWalls();
+    windows = 0;
+    await Promise.all([
+      fetchUrl({ url: `${wall.base}/always-4/a` }, ctx, opener, seams(t0)),
+      fetchUrl({ url: `${wall.base}/always-4/b` }, ctx, opener, seams(t0)),
+    ]);
+    for (let i = 0; i < 6; i++) await fetchUrl({ url: `${wall.base}/always-4/c` }, ctx, opener, seams(t0 + i));
+    assert.ok(windows <= budgets.windowsPerHostPerDay, `windows ${windows}`);
+    assert.ok(wall.hitsOn('/always-4/') <= budgets.attemptsPerKeyPerDay);
+    const st = WR.readHostState('127.0.0.1', t0 + 10).state;
+    assert.ok(st.windows.length <= budgets.windowsPerHostPerDay);
+    assert.ok(st.keys['/always-4/'].attempts.length <= budgets.attemptsPerKeyPerDay);
+  });
+
+  await t.test('5. clock + 7 days: exactly one probe re-opens it; a changed fingerprint key re-opens it too', async () => {
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const week = t0 + 7 * 86_400_000 + 60_000;
+    const hits = wall.hitsOn('/always-2/');
+    windows = 0;
+    const r = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week));
+    assert.equal(wall.hitsOn('/always-2/'), hits + 2, 'one baseline probe, then the one retry after the window');
+    assert.equal(windows, 1);
+    assert.equal(r.wallState, 'exhausted');
+    const again = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week + 1));
+    assert.equal(wall.hitsOn('/always-2/'), hits + 2, 'then nothing');
+    assert.equal(again.wallState, 'exhausted');
+    // A rules edit is a new fingerprint key: what was exhausted under the old one re-opens.
+    fs.writeFileSync(path.join(walls2, 'rules.json'), JSON.stringify({ schema: 1, budgets: { windowsPerHostPerDay: 0 } }));
+    const reopened = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week + 2));
+    assert.equal(wall.hitsOn('/always-2/'), hits + 3, 'the ladder re-opens with one render');
+    assert.equal(windows, 1, 'no window: this rules file allows none');
+    assert.equal(reopened.wallState, 'exhausted', 'and the key is exhausted again at once');
+  });
+
+  await t.test('6. a corrupt state file: no window opens', async () => {
+    freshWalls();
+    windows = 0;
+    fs.mkdirSync(WR.learnedDir(), { recursive: true });
+    fs.writeFileSync(WR.learnedPath('127.0.0.1'), '{"schema":1,');
+    for (let i = 0; i < 3; i++) {
+      const r = await fetchUrl({ url: `${wall.base}/always-6/a` }, ctx, opener, seams(t0 + i));
+      assert.equal(r.fetchStatus, 'blocked');
+      assert.match(r.error, /could not be read, so no window opens/);
+    }
+    assert.equal(windows, 0);
+    assert.equal(fs.readFileSync(WR.learnedPath('127.0.0.1'), 'utf8'), '{"schema":1,', 'nothing written over it');
+  });
+
+  await t.test('7. a 429 with Retry-After: 120 sends nothing before clock + 120 s, and opens no window', async () => {
+    freshWalls();
+    windows = 0;
+    const first = await fetchUrl({ url: `${wall.base}/rate/x.json` }, ctx, opener, seams(t0));
+    assert.equal(first.wallState, 'cooldown');
+    assert.equal(first.retryAt, new Date(t0 + 120_000).toISOString());
+    const hits = wall.hitsOn('/rate/');
+    for (const dt of [1_000, 60_000, 119_000]) {
+      const r = await fetchUrl({ url: `${wall.base}/rate/y.json` }, ctx, opener, seams(t0 + dt));
+      assert.equal(r.wallState, 'cooldown');
+      assert.equal(r.error, first.error);
+    }
+    assert.equal(wall.hitsOn('/rate/'), hits, '0 hits inside the cooldown');
+    await fetchUrl({ url: `${wall.base}/rate/z.json` }, ctx, opener, seams(t0 + 121_000));
+    assert.equal(wall.hitsOn('/rate/'), hits + 1, 'one request once it is over');
+    assert.equal(windows, 0);
+  });
+
+  await t.test('8. a policy rule: 0 windows and 0 requests, still none after 20 fetches', async () => {
+    const dir = freshWalls();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { paths: [{ match: '/always-8/**', class: 'policy', advice: 'login' }] } } }));
+    windows = 0;
+    let first;
+    for (let i = 0; i < 20; i++) {
+      const r = await fetchUrl({ url: `${wall.base}/always-8/a` }, ctx, opener, seams(t0 + i));
+      first ??= r;
+      assert.equal(r.wallState, 'policy');
+      assert.equal(r.error, first.error);
+    }
+    assert.equal(windows, 0);
+    assert.equal(wall.hitsOn('/always-8/'), 0);
+    assert.match(first.error, /wall rule says/);
+    assert.match(first.error, /session_login/);
+  });
+
+  await t.test('no display: a fingerprint wall is exhausted at once; twenty fetches, hits stop, byte-identical', async () => {
+    freshWalls();
+    delete process.env.DISPLAY;
+    delete process.env.WAYLAND_DISPLAY;
+    windows = 0;
+    try {
+      const results = [];
+      for (let i = 0; i < 20; i++) results.push(await fetchUrl({ url: `${wall.base}/always-nd/a` }, ctx, opener, seams(t0 + i)));
+      if (process.platform === 'linux') {
+        assert.equal(wall.hitsOn('/always-nd/'), 1, 'one render, then nothing');
+        assert.equal(results[0].wallState, 'exhausted');
+        assert.match(results[0].error, /no display/);
+        for (const r of results) assert.equal(JSON.stringify(r), JSON.stringify(results[0]));
+      }
+      assert.equal(windows, 0);
+    } finally {
+      process.env.DISPLAY = display.DISPLAY || ':0';
+    }
+  });
+
+  await t.test('a legacy refusal record is read into the new store until its TTL: no window, no request', async () => {
+    freshWalls();
+    windows = 0;
+    writeLegacy({ '127.0.0.1 /always-lg/': t0 });
+    try {
+      const r = await fetchUrl({ url: `${wall.base}/always-lg/a` }, ctx, opener, seams(t0 + 1000));
+      assert.equal(r.wallState, 'policy');
+      assert.match(r.error, /No window was opened/);
+      assert.equal(wall.hitsOn('/always-lg/'), 0);
+      assert.equal(windows, 0);
+      // Past its TTL it no longer holds: the ladder runs again.
+      await fetchUrl({ url: `${wall.base}/always-lg/a` }, ctx, opener, seams(t0 + REFUSAL_TTL_MS + 1000));
+      assert.ok(wall.hitsOn('/always-lg/') >= 1);
+    } finally {
+      fs.rmSync(refusalsPath(), { force: true });
+    }
+  });
+
+  await t.test('a caller-named session passes no gate and writes no learned state', async () => {
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const before = fs.readFileSync(WR.learnedPath('127.0.0.1'), 'utf8');
+    const file = path.join(sessions, 'gatejar.json');
+    fs.writeFileSync(file, JSON.stringify({ cookies: [{ name: 'sid', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }), { mode: 0o600 });
+    const hits = wall.hitsOn('/always-2/');
+    const r = await fetchUrl({ url: `${wall.base}/always-2/a`, session: 'gatejar' }, ctx, opener, seams(t0 + 200));
+    assert.equal(wall.hitsOn('/always-2/'), hits + 1, 'the login read is sent');
+    assert.equal(r.wallState, undefined);
+    assert.equal(fs.readFileSync(WR.learnedPath('127.0.0.1'), 'utf8'), before);
+  });
+});
+
+// Carry-over (iii): the read-out expression reads one document's status and markup in one call.
+test('read-out expression: one evaluate returns the main-frame status and the HTML of the same document', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  const { getStealthContext } = await import('../dist/browser.js');
+  const page = await (await getStealthContext()).newPage();
+  t.after(async () => {
+    await page.close().catch(() => {});
+    await wall.close();
+    await closeBrowser();
+  });
+  await page.goto(`${wall.base}/odd-title/x`);
+  const { status, html } = parseReadOut(await page.evaluate(READ_OUT_EXPR));
+  assert.equal(status, 403);
+  assert.match(html, /blocked by network security/);
+});
+
+// Carry-over (iv): the in-page PDF read stops TRANSFERRING at the cap when no content-length is sent.
+test('web_fetch: a PDF body with no content-length stops transferring at the cap', {
+  skip: !BROWSER_TESTS ? 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' : BROWSER_CHANNEL !== 'chrome' && 'no Google Chrome here: the bundled shell hands over the navigation body, so the in-page read never runs',
+}, async (t) => {
+  const wall = await startWallServer();
+  const prev = process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST;
+  process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST = String(256 * 1024);
+  t.after(async () => {
+    if (prev === undefined) delete process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST;
+    else process.env.PWMCP_PDF_MAX_BYTES_FOR_TEST = prev;
+    await wall.close();
+    await closeBrowser();
+  });
+  const r = await fetchUrl({ url: `${wall.base}/pdf-endless/doc.pdf` });
+  assert.equal(r.fetchStatus, 'blocked');
+  assert.equal(r.error, 'no PDF text could be read: the PDF is larger than 50 MB, the most web_fetch reads');
+  assert.ok(wall.stats.endlessBytes > 0, 'the in-page read ran');
+  assert.ok(wall.stats.endlessBytes < 16 * 1024 * 1024, `stopped near the cap, not after 64 MB: ${wall.stats.endlessBytes}`);
 });
 
 // Fixture (iii), pdf-needs-chrome: the PDF's bytes only for a request carrying Chrome's
