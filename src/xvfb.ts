@@ -143,6 +143,28 @@ export function xauthRecord(number: string, cookie: Buffer): Buffer {
   return Buffer.concat([family, field(Buffer.alloc(0)), field(Buffer.from(number)), field(Buffer.from('MIT-MAGIC-COOKIE-1')), field(cookie)]);
 }
 
+/** The text of an X server lock file, as Xvfb writes one: the pid in ten columns and a newline. */
+export const xLockText = (pid: number) => `${String(pid).padStart(10)}\n`;
+
+/**
+ * Claim display n with this module's OWN lock file, created exclusively (O_EXCL),
+ * before Xvfb starts. Xvfb with -displayfd writes no lock and starts over a live
+ * one (measured, security O5 re-review F5), so this lock is the only thing between
+ * the free check and Xvfb's bind: a second server of ours, xvfb-run or any X server
+ * that honours locks sees it and takes another number. The fd, or undefined when the
+ * number was taken since it was checked.
+ */
+function claimDisplay(n: number): number | undefined {
+  try {
+    const fd = fs.openSync(lockPath(n), 'wx', 0o444);
+    fs.fchmodSync(fd, 0o444); // read-only for all, as Xvfb's own lock is, whatever the umask
+    fs.writeSync(fd, xLockText(process.pid));
+    return fd;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Start a private Xvfb on a free high display number and wait until it accepts connections. Throws when it cannot. */
 export async function startVirtualDisplay(): Promise<VirtualDisplay> {
   const bin = findXvfb();
@@ -159,13 +181,34 @@ export async function startVirtualDisplay(): Promise<VirtualDisplay> {
 }
 
 async function startOn(bin: string, n: number): Promise<VirtualDisplay> {
+  const lock = claimDisplay(n);
+  if (lock === undefined) throw new Error('headed-virtual: the display number was taken');
+  try {
+    return await startClaimed(bin, n, lock);
+  } finally {
+    try {
+      fs.closeSync(lock);
+    } catch {
+      /* closed already */
+    }
+    // Still naming this server: Xvfb never started on it. A lock naming Xvfb is close()'s.
+    try {
+      if (fs.readFileSync(lockPath(n), 'utf8') === xLockText(process.pid)) fs.rmSync(lockPath(n), { force: true });
+    } catch {
+      /* gone */
+    }
+  }
+}
+
+async function startClaimed(bin: string, n: number, lock: number): Promise<VirtualDisplay> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-xvfb-'));
   fs.chmodSync(dir, 0o700);
   const runtime = path.join(dir, 'runtime');
   fs.mkdirSync(runtime, { mode: 0o700 });
   const auth = path.join(dir, 'Xauthority');
   fs.writeFileSync(auth, xauthRecord(String(n), crypto.randomBytes(16)), { mode: 0o600, flag: 'wx' });
-  // The number is explicit, so Xvfb's own lock check refuses one a live server holds.
+  // The number is explicit and claimed by our own lock (claimDisplay): with -displayfd
+  // Xvfb writes no lock and does not refuse a held number itself (measured, F5).
   // -displayfd only signals readiness here: it echoes that same number.
   const args = [`:${n}`, '-displayfd', '3', '-nolisten', 'tcp', '-auth', auth, '-noreset', '-screen', '0', '1920x1080x24'];
   const child = (seams.spawn ?? spawn)(bin, args, {
@@ -175,6 +218,11 @@ async function startOn(bin: string, n: number): Promise<VirtualDisplay> {
   });
   child.on('error', () => {});
   const pid = child.pid;
+  // The lock now names our Xvfb, as Xvfb's own would: it outlives this server only with it.
+  if (pid) {
+    fs.ftruncateSync(lock, 0);
+    fs.writeSync(lock, xLockText(pid), 0);
+  }
   const exited = new Promise<void>((r) => {
     if (child.exitCode !== null || child.signalCode !== null) r();
     else child.once('exit', () => r());

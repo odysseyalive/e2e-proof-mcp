@@ -437,3 +437,98 @@ test('wall_rules reset bound (BROWSER=1): twenty reset-then-fetch cycles stay wi
   assert.equal(windows, 0, 'no window');
   assert.equal(r.fetchStatus, 'blocked');
 });
+
+// ── The walls CLI and browser_status rows (slice C) ───────────────────────────
+
+const { execFileSync, spawnSync } = await import('node:child_process');
+const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'dist', 'index.js');
+function cli(args, env = {}) {
+  const r = spawnSync(process.execPath, [BIN, 'walls', ...args], { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+test('walls CLI: validate exits 0 on a valid or absent file and 1 on an invalid one; it never starts the server', () => {
+  const walls = freshWalls();
+  let r = cli(['validate']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /no user rules file/);
+  fs.mkdirSync(walls, { recursive: true });
+  fs.writeFileSync(path.join(walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'example.org': { headers: { set: { Accept: 'application/json' } } } } }));
+  r = cli(['validate']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^valid: /);
+  fs.writeFileSync(path.join(walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'example.org': { headers: { set: { Cookie: 'x' } } } } }));
+  r = cli(['validate']);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /^invalid: hosts\[example\.org\]\.headers\.set: header name/);
+  fs.writeFileSync(path.join(walls, 'rules.json'), '{ not json');
+  assert.equal(cli(['validate']).code, 1);
+  assert.equal(cli(['nonsense']).code, 2);
+  assert.doesNotMatch(r.err + r.out, /ready \(stdio/, 'no MCP server started');
+});
+
+test('walls CLI: list, inspect and reset (which keeps the day\'s renders); edit makes the file and validates it', () => {
+  const walls = freshWalls();
+  const host = seedExhausted();
+  let r = cli(['list']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^walled\.example {2}windows in 24 h: \d+/m);
+  assert.match(r.out, /^ {2}\*\.json {2}(exhausted until \S+|open) {2}renders in 24 h: \d+/m);
+  assert.doesNotMatch(r.out, /PRIVATEQUERY|search\.json|\/r\/sub/);
+  r = cli(['inspect', host]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).host, 'walled.example');
+  assert.equal(cli(['inspect', 'never-walled.example']).code, 1);
+  const before = JSON.parse(fs.readFileSync(WR.learnedPath(host), 'utf8')).keys['*.json'].attempts.length;
+  r = cli(['reset', host, '*.json']);
+  assert.equal(r.code, 0, r.err);
+  const k = JSON.parse(fs.readFileSync(WR.learnedPath(host), 'utf8')).keys['*.json'];
+  assert.equal(k.exhausted, undefined);
+  assert.equal(k.attempts.length, before, 'the renders the caps count stay');
+  assert.equal(cli(['reset', host, '/nope/']).code, 1);
+  // edit: $EDITOR is `true` (exits 0 without touching the file): an empty valid file is made, owner-only.
+  r = cli(['edit'], { EDITOR: 'true', VISUAL: '' });
+  assert.equal(r.code, 0, r.err);
+  const file = path.join(walls, 'rules.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { schema: 1 });
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(cli(['edit'], { EDITOR: 'false', VISUAL: '' }).code, 1, 'an editor that fails is reported');
+});
+
+test('browser_status lists the walls in force: host, shape, state and until, plus disabled hosts; no page data and no paths', async () => {
+  const walls = freshWalls();
+  const host = seedExhausted();
+  const { wallStatusRows } = await import('../dist/tools/browsers.js');
+  const now = Date.now();
+  // seedExhausted's times are fixed in the past: re-mark it exhausted from now.
+  WL.setExhausted(host, '*.json', now, WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'windows-spent');
+  WL.setCooldown(host, '/r/', now, now + 60_000, 'rate-limit');
+  wallRules({ action: 'disable', host }, now);
+  const rows = wallStatusRows(now);
+  assert.deepEqual(rows.map((r) => [r.host, r.shape, r.state]), [['walled.example', undefined, 'disabled'], ['walled.example', '*.json', 'exhausted'], ['walled.example', '/r/', 'cooldown']]);
+  for (const r of rows.slice(1)) assert.match(r.until, /^\d{4}-\d\d-\d\dT/);
+  const out = JSON.stringify(rows);
+  for (const never of [walls, root, os.homedir(), 'PRIVATEQUERY', COOKIE]) assert.ok(!out.includes(never));
+  const { browserStatusTool } = await import('../dist/tools/browsers.js');
+  const status = JSON.parse((await browserStatusTool.handler()).content[0].text);
+  assert.deepEqual(status.walls, wallStatusRows());
+});
+
+test('the MCP instructions name wall_report on the bot-wall line, only when it is registered', async () => {
+  const { createOutwardServer } = await import('../dist/index.js');
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+  const server = createOutwardServer(() => ({ listTools: async () => ({ tools: [] }), callTool: async () => ({ content: [] }) }), []);
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  const client = new Client({ name: 'walls-test', version: '1' });
+  await client.connect(a);
+  try {
+    const text = client.getInstructions();
+    const line = text.split('\n').find((l) => l.startsWith('BLOCKED BY A CAPTCHA / BOT WALL'));
+    assert.ok(line.endsWith(' If web_fetch says a wall is exhausted, run your own web search on it first, then call wall_report.'), line);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});

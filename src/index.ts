@@ -60,6 +60,7 @@ import { argsRefusal, fileUrlPath } from './file-roots.js';
 import { isLoopbackUrl, loopbackWaitMs, withLoopbackWait } from './loopback-wait.js';
 import { formatSlotStatus, slotStatus, writeWrapperPointer } from './e2e-slot.js';
 import { slotMain } from './slot-cli.js';
+import { wallsMain } from './walls-cli.js';
 import { formatRenderStatus, renderNote, renderStatus, takeRender } from './render-lane.js';
 
 // package.json is the one place the version lives. dist/index.js and
@@ -105,7 +106,7 @@ function buildInstructions(
       'SHARED BROWSER, QUEUED: every browser_* call and session rebind waits its turn, one at a time. For a ' +
         'multi-step turn no other agent may interleave, browser_lease_acquire → pass `lease` on each call → ' +
         // The lane's sizing and the per-fetch page are browser_status's and web_fetch's to tell (trimmed for the
-        // 4096 cap when the wall_* tools arrived, O6).
+        // 4096 cap when the wall_* tools and the wall_report sentence arrived, O6).
         'browser_lease_release. web_fetch is not in this queue, but each render takes a slot in the machine-wide render lane.',
     );
   }
@@ -126,7 +127,8 @@ function buildInstructions(
       'BLOCKED BY A CAPTCHA / BOT WALL: session_solve_challenge opens a real Chrome window on their ' +
         'screen for the human to solve it once; credentials never pass through the model. ' +
         'web_fetch does this itself on a walled page (returns awaiting-human). NEVER drop that source: ' +
-        'report the URL and retry later; the clearance is reused.',
+        'report the URL and retry later; the clearance is reused.' +
+        (names.has('wall_report') ? ' If web_fetch says a wall is exhausted, run your own web search on it first, then call wall_report.' : ''),
     );
   }
   if (names.has('session_scaffold_tests')) {
@@ -903,6 +905,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       );
       process.exit(0);
     });
+  } else if (process.argv[2] === 'walls') {
+    // `walls list|inspect|reset|edit|validate` (src/walls-cli.ts): the human's side of the
+    // bot-wall rules. It never starts the MCP server.
+    wallsMain(process.argv.slice(3)).then((code) => process.exit(code));
   } else if (process.argv[2] === '--slot' || process.argv[2] === '--slot-status') {
     // `--slot [options] -- <command…>` runs a command holding the slot (src/slot-cli.ts);
     // `--slot-status` prints the holder and the queue. Same code as e2e-proof-mcp-slot.

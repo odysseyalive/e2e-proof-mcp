@@ -126,7 +126,8 @@
         "templates/wall-rules/defaults.json",
         "src/render-lane.ts",
         "src/cache.ts",
-        "src/tools/walls.ts"
+        "src/tools/walls.ts",
+        "src/walls-cli.ts"
       ],
       "features": [
         {

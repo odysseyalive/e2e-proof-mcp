@@ -1090,6 +1090,55 @@ test('headed-virtual (O5, F1): a display number with a lock file, a socket path 
   }
 });
 
+test('headed-virtual (O6, F5): the number is claimed with our own O_EXCL lock before Xvfb starts; a number taken between the check and the claim is skipped; the lock names our Xvfb and goes on close', { skip: !LINUX && 'Linux only' }, async () => {
+  const sb = xvfbSandbox();
+  const other = `${String(1).padStart(10)}\n`;
+  let lockWhileRunning;
+  // Another X server takes :100 right after the free check (the abstract-socket probe is its last step).
+  XV.setXvfbSeams(
+    sb.seams({
+      random: () => 0,
+      abstractLive: (n) => {
+        if (n === 100 && !fs.existsSync(path.join(sb.root, '.X100-lock'))) fs.writeFileSync(path.join(sb.root, '.X100-lock'), other);
+        return false;
+      },
+    }),
+  );
+  let vd;
+  try {
+    vd = await XV.startVirtualDisplay();
+    assert.equal(sb.seen.length, 1, 'Xvfb was started once');
+    assert.equal(sb.seen[0].args[0], ':101', 'the number taken in between was skipped, never shared');
+    const ours = path.join(sb.root, '.X101-lock');
+    lockWhileRunning = fs.readFileSync(ours, 'utf8');
+    const pid = trackedBrowsers().find((b) => b.kind === 'xvfb')?.pid;
+    assert.equal(lockWhileRunning, XV.xLockText(pid), 'the lock names our Xvfb, in Xvfb\'s own format');
+    assert.equal(fs.statSync(ours).mode & 0o777, 0o444);
+    assert.equal(fs.readFileSync(path.join(sb.root, '.X100-lock'), 'utf8'), other, 'the other server\'s lock is untouched');
+    await vd.close();
+    assert.equal(fs.existsSync(ours), false, 'our lock goes on close');
+    assert.equal(fs.readFileSync(path.join(sb.root, '.X100-lock'), 'utf8'), other);
+    assert.ok(Number(sb.seen[0].args[0].slice(1)) >= 100, 'never below 100');
+  } finally {
+    await vd?.close(); // idempotent: a failed assertion above must not leave a tracked Xvfb for the next test
+    XV.setXvfbSeams({});
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test('headed-virtual (O6, F5): an Xvfb that never starts leaves no lock of ours behind', { skip: !LINUX && 'Linux only' }, async () => {
+  const sb = xvfbSandbox();
+  XV.setXvfbSeams(sb.seams({ random: () => 0, spawn: (file, args, opts) => { sb.seen.push({ file, args }); return spawn(process.execPath, ['-e', 'process.exit(1)'], opts); } }));
+  try {
+    await assert.rejects(XV.startVirtualDisplay(), /no private display/);
+    assert.ok(sb.seen.length >= 1);
+    for (const f of fs.readdirSync(sb.root)) assert.doesNotMatch(f, /^\.X\d+-lock$/, `no lock left: ${f}`);
+  } finally {
+    XV.setXvfbSeams({});
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
 test('headed-virtual (O5, F1): a live path-only X server is never chosen and never unlinked; Xvfb gets an explicit number and no user display or bus; tracked and killed on close', { skip: !LINUX && 'Linux only' }, async () => {
   const sb = xvfbSandbox();
   // A live display 100 the way XWayland on Hyprland runs it: a lock with a live pid and a

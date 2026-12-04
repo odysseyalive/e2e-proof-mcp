@@ -24,6 +24,29 @@ import { renderStatus } from '../render-lane.js';
 import { browserStatus, idleMs } from '../lifetime.js';
 import { browserQueue } from '../queue.js';
 import { pendingWalls } from './web-fetch.js';
+import { wallHosts } from '../wall-ladder.js';
+
+/** One bot-wall row for browser_status: a host, a path shape, a state in force and until when. */
+export interface WallStatusRow {
+  host: string;
+  shape?: string;
+  state: 'exhausted' | 'policy' | 'cooldown' | 'disabled';
+  until?: string;
+}
+
+/**
+ * What web_fetch has stopped or paused for, on this machine (O6, DESIGN §11.2): the
+ * learned store's hosts and path shapes that are exhausted, a policy or cooling down,
+ * and hosts wall_rules disabled. Labels, hosts, shapes and times only: no page data, no paths.
+ */
+export function wallStatusRows(now = Date.now()): WallStatusRow[] {
+  const rows: WallStatusRow[] = [];
+  for (const h of wallHosts(now)) {
+    if (h.disabled) rows.push({ host: h.host, state: 'disabled' });
+    for (const k of h.keys) if (k.state !== 'open') rows.push({ host: h.host, shape: k.shape, state: k.state, ...(k.until ? { until: k.until } : {}) });
+  }
+  return rows;
+}
 
 const definition: Tool = {
   name: 'browser_status',
@@ -32,7 +55,8 @@ const definition: Tool = {
     '(pid, session), kind, profile, age, idle time and memory. Read-only. A browser closes on its own ' +
     `after ${Math.round(idleMs() / 60_000)} min unused and when its server exits; the next call relaunches it. ` +
     'pendingWalls lists bot-wall windows web_fetch opened that wait on the human (host, opened at, cleared, ' +
-    'fetches waiting); once cleared, retry those fetches. e2eSlot shows the machine-wide e2e suite slot: ' +
+    'fetches waiting); once cleared, retry those fetches. walls lists hosts and path shapes web_fetch has stopped ' +
+    'for (exhausted, policy, cooldown, each with until) or that wall_rules disabled. e2eSlot shows the machine-wide e2e suite slot: ' +
     'slots (configured), slotsOpen (how many may hold now: equals slots when the pressure gate is open, ' +
     '1 when it is shut), slotsNote (why, in words), workersCap, containerCpus (advisory, 2), ' +
     'holder (session/cwd, command, held for, overdue) and the queue; renderLane shows the machine-wide render ' +
@@ -58,6 +82,7 @@ async function handler(): Promise<CallToolResult> {
             browsers: rows,
             idleCloseAfterSec: Math.round(idleMs() / 1000),
             pendingWalls: walls,
+            walls: wallStatusRows(),
             e2eSlot,
             renderLane,
             // In memory, so only the server answering this call: its pid ties it to the browsers rows.

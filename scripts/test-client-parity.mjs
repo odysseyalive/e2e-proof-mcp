@@ -56,6 +56,8 @@ test('Codex and Claude Code initialize with identical full tool schemas and trut
   assert.match(guidance, /native web-search tool in Codex\/other clients \(when enabled\)/);
   assert.match(guidance, /claude.ai Artifact/);
   assert.match(guidance, /durable local copies/);
+  // O6: both clients are told to search before reporting an exhausted wall.
+  assert.match(guidance, /If web_fetch says a wall is exhausted, run your own web search on it first, then call wall_report\./);
 });
 
 for (const name of ['codex-mcp-client', 'claude-code']) {
