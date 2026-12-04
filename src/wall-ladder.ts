@@ -412,11 +412,11 @@ export function searchQueryFor(host: string, cls: WallClass, vendor?: string): s
 
 /**
  * Rungs that are enumerated but cannot run in this build: `new-headless` (O2 (d),
- * deferred until it is measured on a host without Chrome) and `headed-virtual`. The
- * walk skips them; a pin on one is read as baseline. `human-harvest` (O5) is a human
- * rung: it runs inside the window's capture, never in the walk.
+ * deferred until it is measured on a host without Chrome). The walk skips it; a pin
+ * on it is read as baseline. `human-harvest` (O5) is a human rung: it runs inside the
+ * window's capture, never in the walk.
  */
-export const UNAVAILABLE_RUNGS: readonly RungId[] = ['new-headless', 'headed-virtual'];
+export const UNAVAILABLE_RUNGS: readonly RungId[] = ['new-headless'];
 
 export interface RungHost {
   /** This host has a GPU headless Chrome can render WebGL on (stealth.ts usableGpu). */
@@ -433,6 +433,8 @@ export interface RungHost {
    * solve window holds it). Optional, so a caller that never has one says nothing.
    */
   identityProfile?: boolean;
+  /** `headed-virtual` (O5): Linux with an Xvfb on PATH (src/xvfb.ts findXvfb). Never the user's display. */
+  virtualDisplay?: boolean;
 }
 
 /** Whether a rung can run here. `human-window` is the human phase's, so it is never an automatic rung. */
@@ -441,6 +443,8 @@ export function rungAvailable(id: RungId, host: RungHost): boolean {
   if (id === 'host-headers') return host.hasHeaders;
   if (id === 'gpu') return host.gpuAllowed && host.usableGpu && !host.globalGpu;
   if (id === 'solve-profile') return host.identityProfile === true;
+  // The same identity profile, headed on a private Xvfb: unavailable while the profile is held.
+  if (id === 'headed-virtual') return host.identityProfile === true && host.virtualDisplay === true;
   return false;
 }
 

@@ -39,11 +39,16 @@ test('rungs: gpu only where a usable GPU is confirmed, not already global, not t
   assert.equal(WL.rungAvailable('gpu', { ...host, globalGpu: true }), false, 'E2E_PROOF_MCP_GPU=1 already renders baseline on it');
   assert.equal(WL.rungAvailable('gpu', { ...host, gpuAllowed: false }), false, 'a rule said gpu:false');
   for (const id of WL.UNAVAILABLE_RUNGS) assert.equal(WL.rungAvailable(id, host), false, id);
-  assert.deepEqual([...WL.UNAVAILABLE_RUNGS].sort(), ['headed-virtual', 'new-headless']);
+  assert.deepEqual([...WL.UNAVAILABLE_RUNGS].sort(), ['new-headless']);
   // O4: solve-profile runs only on an identity host whose profile exists and no Chrome holds.
   assert.equal(WL.rungAvailable('solve-profile', host), false, 'no identity profile: never');
   assert.equal(WL.rungAvailable('solve-profile', { ...host, identityProfile: false }), false, 'held or absent: never');
   assert.equal(WL.rungAvailable('solve-profile', { ...host, identityProfile: true }), true);
+  // O5: headed-virtual needs the same free identity profile AND a private Xvfb; neither alone.
+  assert.equal(WL.rungAvailable('headed-virtual', { ...host, identityProfile: true }), false, 'no Xvfb: never');
+  assert.equal(WL.rungAvailable('headed-virtual', { ...host, virtualDisplay: true }), false, 'profile held or absent: never');
+  assert.equal(WL.rungAvailable('headed-virtual', { ...host, virtualDisplay: true, identityProfile: false }), false);
+  assert.equal(WL.rungAvailable('headed-virtual', { ...host, identityProfile: true, virtualDisplay: true }), true);
   assert.equal(WL.rungAvailable('host-headers', host), false, 'only when a user rule writes headers');
   assert.equal(WL.rungAvailable('host-headers', { ...host, hasHeaders: true }), true);
   assert.equal(WL.rungAvailable('human-window', host), false, 'the human phase, never an automatic rung');

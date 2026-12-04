@@ -58,6 +58,7 @@ import {
   stealthContextOptions,
 } from './stealth.js';
 import { env } from './env.js';
+import { startVirtualDisplay, virtualDisplayEnv } from './xvfb.js';
 
 const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:browser]', ...args);
 
@@ -932,7 +933,24 @@ async function seedFromSession(context: BrowserContext, dir: string, file: strin
  * so the only difference from the baseline render is the correction itself.
  * Closed by the caller once the render is done; close() never throws.
  */
-export async function openRungContext(opts: { gpu: boolean; storageState?: string; profileDir?: string; host?: string }): Promise<SessionContext> {
+export async function openRungContext(opts: { gpu: boolean; storageState?: string; profileDir?: string; host?: string; virtual?: boolean }): Promise<SessionContext> {
+  if (opts.profileDir && opts.virtual) {
+    // headed-virtual (O5): the identity rung, headed, on a private Xvfb; never the user's display.
+    const display = await startVirtualDisplay();
+    try {
+      const rung = await openIdentityRung(opts.profileDir, opts.gpu, opts.host ?? '', display.env);
+      return {
+        ...rung,
+        close: async () => {
+          await rung.close();
+          await display.close();
+        },
+      };
+    } catch (err) {
+      await display.close();
+      throw err;
+    }
+  }
   if (opts.profileDir) return openIdentityRung(opts.profileDir, opts.gpu, opts.host ?? '');
   const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: stealthArgs(opts.gpu) });
   const handle = trackBrowser({ kind: 'wall-rung', close: () => browser.close() });
@@ -1030,7 +1048,7 @@ export function identityRungOpen(dir: string): boolean {
  * (session.ts sessionAttach). The caller has checked that no Chrome holds the
  * dir; a second launch here would fail on Chrome's lock. It never makes a profile.
  */
-async function openIdentityRung(dir: string, gpu: boolean, host: string): Promise<SessionContext> {
+async function openIdentityRung(dir: string, gpu: boolean, host: string, headedEnv?: NodeJS.ProcessEnv): Promise<SessionContext> {
   if (!fs.existsSync(dir)) throw new Error('solve-profile: no identity profile to read');
   const site = identitySite(host);
   if (!site) throw new Error('solve-profile: no walled host to hold the identity profile to');
@@ -1044,12 +1062,19 @@ async function openIdentityRung(dir: string, gpu: boolean, host: string): Promis
   try {
     clearStaleSingletons(dir);
     context = await chromium.launchPersistentContext(dir, {
-      headless: true,
+      // headed-virtual: headed, with ONLY the private display's environment (src/xvfb.ts
+      // virtualDisplayEnv), never the parent's, so the user's own display is unreachable.
+      headless: !headedEnv,
       ...STEALTH_LAUNCH,
+      // After the spread: STEALTH_LAUNCH's own env (a patched host's glibc) is kept,
+      // stripped of every display handle the same way, then given the private one.
+      ...(headedEnv
+        ? { env: virtualDisplayEnv({ ...headedEnv, ...(STEALTH_LAUNCH.env ?? {}) }, headedEnv.DISPLAY ?? '', headedEnv.XAUTHORITY ?? '') }
+        : {}),
       // Every hostname off the walled site fails to resolve, in the network stack
       // itself: that covers what a route never sees (Playwright routes only the first
       // hop of a redirect) and every frame, worker and socket. Not web-visible.
-      args: [...stealthArgs(gpu), `--host-resolver-rules=${hostResolverRules(site)}`],
+      args: [...stealthArgs(gpu), `--host-resolver-rules=${hostResolverRules(site)}`, ...(headedEnv ? ['--ozone-platform=x11'] : [])],
       ...stealthContextOptions,
       // A worker the profile kept for any site could answer requests no route sees.
       serviceWorkers: 'block',

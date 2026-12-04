@@ -1014,3 +1014,126 @@ test('solve-profile rung (F1): held to the exact walled host; a sibling under a 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ── headed-virtual (O5): a private Xvfb, never the user's display ───────────────
+const XV = await import('../dist/xvfb.js');
+
+test('headed-virtual (O5): Xvfb is detected on PATH on Linux only; the browser env carries no display of the user\'s', () => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-xvfbbin-'));
+  try {
+    fs.writeFileSync(path.join(bin, 'Xvfb'), '#!/bin/sh\n', { mode: 0o755 });
+    XV.setXvfbSeams({ platform: 'linux', pathEnv: `relative/dir${path.delimiter}${bin}` });
+    assert.equal(XV.findXvfb(), path.join(bin, 'Xvfb'));
+    XV.setXvfbSeams({ platform: 'linux', pathEnv: 'relative/dir' });
+    assert.equal(XV.findXvfb(), undefined, 'a relative PATH entry is never searched');
+    XV.setXvfbSeams({ platform: 'darwin', pathEnv: bin });
+    assert.equal(XV.findXvfb(), undefined, 'Linux only');
+  } finally {
+    XV.setXvfbSeams({});
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
+  const env = XV.virtualDisplayEnv({ DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-1', XAUTHORITY: '/home/u/.Xauthority', PATH: '/usr/bin' }, ':7', '/tmp/x/Xauthority');
+  assert.deepEqual(env, { PATH: '/usr/bin', DISPLAY: ':7', XAUTHORITY: '/tmp/x/Xauthority' });
+  // One FamilyWild MIT-MAGIC-COOKIE-1 record for display 7.
+  const rec = XV.xauthRecord('7', Buffer.alloc(16, 1));
+  assert.equal(rec.readUInt16BE(0), 0xffff);
+  assert.ok(rec.includes(Buffer.from('MIT-MAGIC-COOKIE-1')));
+  assert.equal(rec.length, 2 + 2 + 0 + 2 + 1 + 2 + 18 + 2 + 16);
+});
+
+test('headed-virtual (O5): the spawned Xvfb gets no user display, is tracked as xvfb with its pid, and is killed on close', { skip: !LINUX && 'Linux only' }, async () => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-xvfbbin-'));
+  fs.writeFileSync(path.join(bin, 'Xvfb'), '#!/bin/sh\n', { mode: 0o755 });
+  const seen = [];
+  const prev = process.env.DISPLAY;
+  process.env.DISPLAY = ':4242'; // a sentinel: it must never reach Xvfb or the browser
+  XV.setXvfbSeams({
+    platform: 'linux',
+    pathEnv: bin,
+    // A stand-in Xvfb: says display 7 on fd 3, as -displayfd does, then waits.
+    spawn: (file, args, opts) => {
+      seen.push({ file, args, env: opts.env });
+      return spawn(process.execPath, ['-e', "require('fs').writeSync(3, '7\\n'); setInterval(() => {}, 1000)"], opts);
+    },
+  });
+  try {
+    const vd = await XV.startVirtualDisplay();
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].file, path.join(bin, 'Xvfb'));
+    assert.ok(seen[0].args.includes('-displayfd') && seen[0].args.includes('-auth'));
+    assert.deepEqual(seen[0].args.slice(seen[0].args.indexOf('-nolisten'), seen[0].args.indexOf('-nolisten') + 2), ['-nolisten', 'tcp']);
+    assert.equal(seen[0].env.DISPLAY, undefined, 'Xvfb never gets the user\'s display');
+    assert.equal(vd.display, ':7');
+    assert.equal(vd.env.DISPLAY, ':7', 'the browser gets only the private display');
+    assert.notEqual(vd.env.DISPLAY, ':4242');
+    const auth = vd.env.XAUTHORITY;
+    assert.equal(fs.statSync(auth).mode & 0o777, 0o600, 'the cookie file is owner-only');
+    assert.ok(fs.readFileSync(auth).includes(Buffer.from('7')));
+    const entry = trackedBrowsers().find((b) => b.kind === 'xvfb');
+    assert.ok(entry?.pid, 'tracked as xvfb with its pid');
+    await vd.close();
+    assert.ok(!trackedBrowsers().some((b) => b.kind === 'xvfb'), 'untracked on close');
+    assert.throws(() => process.kill(entry.pid, 0), 'killed on close');
+    assert.equal(fs.existsSync(auth), false, 'its cookie file is removed');
+  } finally {
+    XV.setXvfbSeams({});
+    if (prev === undefined) delete process.env.DISPLAY;
+    else process.env.DISPLAY = prev;
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('reaper (O5): a dead server\'s Xvfb is killed only while that pid is still an Xvfb', () => {
+  const reg = fileFor(400, 7, [{ id: 'x', kind: 'xvfb', pid: 610, start: 100 }]);
+  const xvfb = { ...proc(610, 1, { comm: 'Xvfb' }), argv: ['/usr/bin/Xvfb', '-displayfd', '3'] };
+  assert.deepEqual(plan(machine(SYSTEMD, xvfb), [reg]).kill.map((k) => k.pid), [610]);
+  const reused = { ...proc(610, 1, { comm: 'bash' }), argv: ['bash'] };
+  assert.deepEqual(plan(machine(SYSTEMD, reused), [reg]).kill, [], 'a reused pid that is not an Xvfb is never killed');
+  const restarted = { ...xvfb, start: 999 };
+  assert.deepEqual(plan(machine(SYSTEMD, restarted), [reg]).kill, [], 'another process start: not ours');
+  assert.deepEqual(plan(machine(SYSTEMD, xvfb), [fileFor(400, 7, [{ id: 'x', kind: 'xvfb', pid: 610, start: 100, reapable: false }])]).kill, []);
+});
+
+test('headed-virtual (O5): the identity rung runs headed on a real private Xvfb, never the user\'s display; both are gone on close', {
+  skip: E2E_SKIP || (!XV.findXvfb() && 'no Xvfb on PATH: the real-Xvfb case cannot run here'),
+  timeout: 90_000,
+}, async () => {
+  const { openRungContext } = await import('../dist/browser.js');
+  const srv = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>t</title><p>on-site</p>'));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-identity-'));
+  const dir = path.join(root, 'wall-127.0.0.1');
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const prev = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  process.env.DISPLAY = ':4242'; // a sentinel display that does not exist
+  delete process.env.WAYLAND_DISPLAY;
+  try {
+    const rung = await openRungContext({ gpu: false, profileDir: dir, host: '127.0.0.1', virtual: true });
+    let xvfb;
+    let chrome;
+    try {
+      xvfb = trackedBrowsers().find((b) => b.kind === 'xvfb');
+      chrome = trackedBrowsers().find((b) => b.kind === 'wall-rung' && b.userDataDir === dir);
+      assert.ok(xvfb?.pid && chrome?.pid, 'both tracked with their pids');
+      const page = await rung.context.newPage();
+      await page.goto(`http://127.0.0.1:${srv.address().port}/`);
+      assert.equal(await page.textContent('p'), 'on-site');
+      assert.doesNotMatch(await page.evaluate(() => navigator.userAgent), /Headless/, 'a headed browser');
+      const env = Object.fromEntries(fs.readFileSync(`/proc/${chrome.pid}/environ`, 'utf8').split('\0').filter(Boolean).map((kv) => [kv.slice(0, kv.indexOf('=')), kv.slice(kv.indexOf('=') + 1)]));
+      assert.match(env.DISPLAY, /^:\d+$/);
+      assert.notEqual(env.DISPLAY, ':4242', 'never the parent\'s display');
+      assert.equal(env.WAYLAND_DISPLAY, undefined);
+      assert.ok(env.XAUTHORITY && !env.XAUTHORITY.startsWith(os.homedir()), 'its own cookie file');
+    } finally {
+      await rung.close();
+    }
+    assert.ok(!trackedBrowsers().some((b) => b.kind === 'xvfb' || (b.kind === 'wall-rung' && b.userDataDir === dir)), 'both untracked');
+    await new Promise((r) => setTimeout(r, 300));
+    for (const pid of [xvfb.pid, chrome.pid]) assert.throws(() => process.kill(pid, 0), `pid ${pid} is gone`);
+  } finally {
+    Object.assign(process.env, prev);
+    for (const k of Object.keys(prev)) if (prev[k] === undefined) delete process.env[k];
+    srv.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

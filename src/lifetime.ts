@@ -83,7 +83,7 @@ const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:lifetime]', ..
  * walled page (src/wall-ladder.ts, DESIGN botwall-research-20261203 §6.1), closed
  * when that one render is done. Never the shared fetch profile; never idle-closed.
  */
-export type BrowserKind = 'web_fetch' | 'read-profile' | 'browser_*' | 'movie' | 'capture' | 'solve' | 'wall-rung' | 'other';
+export type BrowserKind = 'web_fetch' | 'read-profile' | 'browser_*' | 'movie' | 'capture' | 'solve' | 'wall-rung' | 'xvfb' | 'other';
 
 /** One browser, as the registry file records it. */
 export interface BrowserEntry {
@@ -770,6 +770,12 @@ export interface ReapPlan {
  *      Playwright program, the user's own test runs included, so "the parent is
  *      not an e2e-proof-mcp server" proves nothing about who needs it.
  */
+/** Whether a process is an X virtual framebuffer server (a headed-virtual rung's display). */
+export function isXvfb(p: ProcInfo): boolean {
+  const argv0 = p.argv?.[0] ?? p.command?.split(' ')[0] ?? '';
+  return p.comm === 'Xvfb' || path.basename(argv0) === 'Xvfb';
+}
+
 export function planReap(
   table: Map<number, ProcInfo>,
   registries: { file: string; data: ServerFile }[],
@@ -794,6 +800,12 @@ export function planReap(
     for (const b of data.browsers) {
       if (b.reapable === false) continue; // the user's real profile: never ours to kill
       if (!b.pid || !sameProcess(table, b.pid, b.start)) continue;
+      // A headed-virtual rung's private Xvfb (src/xvfb.ts): no profile dir to match, so
+      // the process must still be an Xvfb, as well as the same process (pid and start).
+      if (b.kind === 'xvfb') {
+        if (isXvfb(table.get(b.pid)!)) kill.push({ pid: b.pid, start: table.get(b.pid)!.start, why: `its server (pid ${data.server.pid}) is gone` });
+        continue;
+      }
       const p = table.get(b.pid)!;
       const dir = chromeRootDir(p);
       if (dir === undefined || (b.userDataDir && !samePath(dir, b.userDataDir, platform))) continue;

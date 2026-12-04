@@ -34,6 +34,7 @@ import {
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
+import { findXvfb } from '../xvfb.js';
 import { isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
 import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, takeWindowMarker, windowOpenElsewhere, type WindowMarker, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
 import {
@@ -262,7 +263,8 @@ export async function fetchUrl(
       globalGpu: hostGpu(),
       hasHeaders: Boolean(rule.headers),
       gpuAllowed: rule.gpu !== false,
-      identityProfile: id === 'solve-profile' && identityDir() !== undefined,
+      identityProfile: (id === 'solve-profile' || id === 'headed-virtual') && identityDir() !== undefined,
+      virtualDisplay: id === 'headed-virtual' && findXvfb() !== undefined,
     });
   const order = walkOrder(ladderOf(rules), { winner: gate.winner, pin: rule.pin, failures: gate.failures, now: now(), available });
   // One render on one rung. Baseline is today's render on the shared profile with the
@@ -270,7 +272,7 @@ export async function fetchUrl(
   // carrying the same clearance, inside the same render-lane slot fetchOnce takes.
   const renderRung = (id: RungId): Promise<FetchResult> => {
     if (id === 'baseline') return fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx);
-    if (id === 'solve-profile') {
+    if (id === 'solve-profile' || id === 'headed-virtual') {
       // Checked again at the render: a window may have opened since the walk began.
       const dir = identityDir();
       if (!dir) {
@@ -280,7 +282,7 @@ export async function fetchUrl(
         return Promise.resolve(held);
       }
       const gpu = rule.gpu !== false && usableGpu() && !hostGpu();
-      const launch: RungLaunch = { rung: id, gpu, profileDir: dir, host };
+      const launch: RungLaunch = { rung: id, gpu, profileDir: dir, host, ...(id === 'headed-virtual' ? { virtual: true } : {}) };
       return fetchOnce(opts, undefined, ctx, launch).then((r) => {
         if (!launch.leftSite) return r;
         // The page tried to take the identity profile off its own site: never a read.
@@ -1032,6 +1034,8 @@ interface RungLaunch {
   /** solve-profile (O4): render IN this identity profile, held to `host`'s site, instead of a fresh browser. */
   profileDir?: string;
   host?: string;
+  /** headed-virtual (O5): the identity profile, headed on a private Xvfb (src/xvfb.ts). */
+  virtual?: boolean;
   /** Set by the render: a main-frame navigation off the walled site was refused. */
   leftSite?: boolean;
 }
@@ -1094,7 +1098,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     if (launch) {
       // A wall rung: its own short-lived browser, never the shared profile, closed
       // with the page. Nothing is written back from it.
-      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState, profileDir: launch.profileDir, host: launch.host });
+      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState, profileDir: launch.profileDir, host: launch.host, virtual: launch.virtual });
       cleanup = () => {
         if (rung.leftSite?.()) launch.leftSite = true;
         return rung.close();
