@@ -960,6 +960,9 @@ test('web_fetch: a window whose real Chrome is refused too is a learned policy a
  * display for the window, and no clearance on disk (O8: split, every subtest unchanged).
  */
 async function loopSite(t) {
+  // A walls dir of its own first: a part must never read its budgets from the rules file an
+  // earlier part left in force (part 1 ends on walls2, whose rules allow 0 windows).
+  freshWalls();
   const wall = await startWallServer();
   const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
   process.env.DISPLAY = display.DISPLAY || ':0';
