@@ -133,7 +133,7 @@ When `web_fetch` hits a CAPTCHA or bot wall, the server classifies the wall and 
 4. **solve-profile** -- launches real Chrome (when present) on the host's persistent `wall-<host>` identity profile, reusing the cookies and storage the human earned there. Runs only when no other Chrome holds that profile directory.
 5. **headed-virtual** -- runs real Chrome headed on a private Xvfb display. Linux only, requires Xvfb on PATH. The user's own display, session bus and Wayland handle are stripped from the environment; it never touches them.
 6. **human-window** -- opens a real Chrome window for the person to solve the challenge. Sends a desktop notification on Linux (critical urgency, stays until dismissed). The window stays open for up to 4 hours, is never closed for being idle, and closes with its server. If nobody solves it, the fetch returns `awaiting-human`; a later fetch to the same host notifies again, at most once per host every 5 minutes. Only one window per host is open across all servers on the machine.
-7. **human-harvest** -- reads the page from the human's window after they solved it, so its fresh cookies carry the clearance the human earned. This is a human rung: it runs inside the window's capture, never as an automatic retry.
+7. **human-harvest** -- returns the content of the page the human's window showed once it cleared, noted "read from the human's window". Used only when the retry with the saved clearance is still walled and the URL matches exactly. This is a human rung: it runs inside the window's capture, never as an automatic retry.
 
 `new-headless` is defined but deferred (not available in this build) until it is measured on a host without Chrome for Chromium's new headless mode.
 
@@ -177,9 +177,9 @@ A user rule in `walls/rules.json` can lower a ceiling or raise a floor. It can n
 **Accepted limits.**
 
 - A kill or shutdown mid-render can leave the walled site's own refreshed cookies in its identity profile.
-- A CDN-dependent page reads degraded in the identity rung (the identity profile has no CDN cookies from other sites).
+- A CDN-dependent page reads degraded in the identity rung because every request off the walled host is aborted by `--host-resolver-rules` and a route, so off-site subresources are never loaded.
 - An apex/www redirect (e.g. `example.com` redirecting to `www.example.com`) fails the identity rung because the scope is exact-host.
-- A trailing-dot host (e.g. `example.com.`) cannot use the wall system.
+- A trailing-dot host (e.g. `example.com.`) cannot use the identity rung (it fails closed).
 - Clearances saved before this release kept a two-label scope until the next solve.
 - The proxy case (a machine behind an HTTP proxy) is unverified.
 - Hosts with bundled Chromium but no Chrome still use the headless shell (`new-headless` rung deferred).
