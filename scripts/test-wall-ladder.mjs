@@ -28,6 +28,7 @@ freshWalls();
 
 const WL = await import('../dist/wall-ladder.js');
 const WR = await import('../dist/wall-rules.js');
+const WRf = await import('../dist/wall-refusals.js');
 const DAY = 86_400_000;
 const LADDER = WR.ladderOf(WR.loadRuleSet());
 
@@ -392,4 +393,39 @@ test('rate limits (O8): a reset lifts the exhausted state but keeps the day\'s r
   assert.equal(fs.readFileSync(WR.learnedPath(host), 'utf8'), '{"schema":1,');
   // A stored rateLimits that is not a list of times makes the file corrupt (strict check).
   assert.equal(WR.checkHostState({ schema: 1, windows: [], keys: { '*.json': { attempts: [], failures: {}, rateLimits: ['x'] } } }), undefined);
+});
+
+// ── O8 item 4: one host, one spelling ──────────────────────────────────────────
+
+test('canonical host (O8): a trailing dot, case and IPv6 brackets never make a second key, budget or rule miss', () => {
+  const { canonicalHost } = WRf;
+  for (const [h, want] of [['H.Example.', 'h.example'], ['h.example..', 'h.example'], ['[::1]', '[::1]'], ['::1', '[::1]'], ['127.0.0.1', '127.0.0.1'], ['127.0.0.1.', '127.0.0.1']]) {
+    assert.equal(canonicalHost(h), want, h);
+  }
+  assert.deepEqual(WL.wallKeyOf('https://H.Example./r/x'), { host: 'h.example', shape: '/r/' });
+  assert.deepEqual(WL.wallKeyOf('https://h.example.:8443/a.json'), { host: 'h.example:8443', shape: '*.json' });
+  assert.equal(WL.wallKeyOf('http://[::1]:8080/x').host, '[::1]:8080');
+
+  // One budget: a render reserved under each spelling counts against the same cap.
+  freshWalls();
+  const T = Date.UTC(2026, 11, 4, 12);
+  const dotted = WL.wallKeyOf('https://h.example./x/1');
+  const plain = WL.wallKeyOf('https://h.example/x/2');
+  assert.deepEqual(dotted, plain);
+  assert.equal(WL.reserveRender(dotted.host, dotted.shape, T, 2), 'ok');
+  assert.equal(WL.reserveRender(plain.host, plain.shape, T + 1, 2), 'ok');
+  assert.equal(WL.reserveRender(dotted.host, dotted.shape, T + 2, 2), 'spent', 'h.example. and h.example share ONE budget');
+  assert.deepEqual(fs.readdirSync(WR.learnedDir()).filter((f) => f.endsWith('.json')), ['h.example.json'], 'one learned file');
+
+  // Exhausted under one spelling is exhausted under the other.
+  const fp = WL.fingerprintKey(WR.loadRuleSet());
+  WL.setExhausted(plain.host, plain.shape, T, fp, 'fingerprint', 'windows-spent');
+  assert.equal(WL.gateFor('https://h.example./x/3', T + 10, WR.loadRuleSet(), fp).kind, 'exhausted');
+  assert.equal(WL.gateFor('https://H.EXAMPLE/x/3', T + 10, WR.loadRuleSet(), fp).kind, 'exhausted');
+
+  // A rule names a host once and matches its dotted spelling.
+  const dir = freshWalls();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'r.example': { paths: [{ match: '/p/**', class: 'policy', advice: 'login' }] } } }));
+  assert.equal(WL.gateFor('https://r.example./p/x', T, WR.loadRuleSet(), fp).kind, 'policy');
 });

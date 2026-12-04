@@ -1706,3 +1706,37 @@ test('web_fetch human-harvest (O5): the window\'s page is the result inside the 
   const none = await fetchUrl({ url: `${wall.base}/always-hv3/a` }, { trust: 'stdio' }, opener(undefined), seams);
   assert.equal(none.wallState, 'exhausted');
 });
+
+test('O8: web_fetch never follows a redirect onto a key it has stopped for: 0 requests to it, and that key\'s own result', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  freshWalls();
+  const wall = await startWallServer();
+  const port = new URL(wall.base).port;
+  // A first host (127.0.0.1, port 0 read back) whose page redirects to a SECOND host name of the wall server.
+  const start = http.createServer((req, res) => {
+    const to = { '/go': `http://localhost:${port}/always-x/a`, '/go-open': `http://localhost:${port}/docs/cleared` }[req.url];
+    res.writeHead(to ? 302 : 404, to ? { location: to } : {});
+    res.end();
+  });
+  await new Promise((resolve, reject) => start.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const startPort = start.address().port;
+  assert.ok(Number.isInteger(startPort) && startPort > 0);
+  t.after(async () => {
+    await new Promise((r) => start.close(r));
+    await wall.close();
+    await closeBrowser();
+  });
+  const fp = WL.fingerprintKey(WR.loadRuleSet());
+  const k = WL.wallKeyOf(`http://localhost:${port}/always-x/a`);
+  WL.setExhausted(k.host, k.shape, Date.now(), fp, 'fingerprint', 'windows-spent');
+  const seams = { notify: () => {}, sleep: async () => {} };
+  const r = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+  assert.equal(wall.hitsOn('/always-x/'), 0, 'the stopped key received 0 requests');
+  assert.equal(r.wallState, 'exhausted', 'the result is the stopped key\'s');
+  assert.equal(r.url, `http://127.0.0.1:${startPort}/go`);
+  assert.match(r.note ?? '', /redirected to a host and kind of path web_fetch has stopped for/);
+  // The control: a redirect to an open key on the same host is followed.
+  const open = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go-open` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+  assert.equal(open.wallState, undefined);
+  assert.ok(wall.hitsOn('/docs/') >= 1, 'the open hop was sent');
+  assert.equal(wall.hitsOn('/always-x/'), 0);
+});

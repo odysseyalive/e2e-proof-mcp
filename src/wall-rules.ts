@@ -31,6 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { env } from './env.js';
 import { ownerOnlyDir, ownerOnlyFile } from './secrets.js';
 import { configBase, statePath } from './state-path.js';
+import { canonicalHost } from './wall-refusals.js';
 
 const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:walls]', ...args);
 
@@ -496,7 +497,7 @@ export function effectiveRule(set: RuleSet, url: string): EffectiveRule {
   } catch {
     return {};
   }
-  const host = u.hostname.toLowerCase();
+  const host = canonicalHost(u.hostname);
   const shipped = layerRule(set.shipped, host, u.pathname);
   const user = layerRule(set.user, host, u.pathname);
   const out: EffectiveRule = { ...shipped, ...user };

@@ -35,7 +35,7 @@ import {
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
 import { findXvfb } from '../xvfb.js';
-import { isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
+import { canonicalHost, isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
 import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, takeWindowMarker, windowOpenElsewhere, type WindowMarker, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
 import {
   attemptsFreeAt,
@@ -258,11 +258,33 @@ export async function fetchUrl(
     if (windowsSpent(host, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(keyHost, shape, now()), 'attempts-spent');
     return cooldownResult(opts, setCooldown(keyHost, shape, now(), attemptsFreeAt(keyHost, shape, now()), gateClass(keyHost, shape, now())), 'rest');
   };
+  // Every top-level hop of every render below is gated too (O8): a redirect onto a key
+  // web_fetch has stopped for (exhausted, policy, cooldown) is failed before it is sent,
+  // and that key's own result is returned. The asked key itself passed the gate above.
+  const hops: HopStop = {
+    judge: (hop) => {
+      const k = wallKeyOf(hop.href);
+      if (!k || (k.host === keyHost && k.shape === shape)) return undefined;
+      const g = gateFor(hop.href, now(), rules, fp);
+      const at = { ...opts, url: hop.href };
+      const r =
+        g.kind === 'policy'
+          ? policyResult(at, g.source, g.advice)
+          : g.kind === 'exhausted'
+            ? exhaustedResult(at, g.exhausted)
+            : g.kind === 'cooldown'
+              ? cooldownResult(at, g.until, g.cls === 'rate-limit' ? 'rate-limit' : g.noWindow ? 'no-display' : 'rest')
+              : undefined;
+      return r && withNote({ ...r, url: canonicalUrl(opts.url) }, REDIRECT_STOPPED_NOTE);
+    },
+  };
+  const once = (o: FetchOptions, advice: string | undefined, _ctx: ToolContext | undefined, launch?: RungLaunch): Promise<FetchResult> =>
+    fetchOnce(o, advice, ctx, launch, hops).then((r) => hops.hit ?? r);
   const reservedAt = now();
   const reserved = gate.known && !gate.corrupt;
   if (reserved && reserveRender(keyHost, shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
   if (plainOnly) {
-    const r = await fetchOnce(opts, undefined, ctx);
+    const r = await once(opts, undefined, ctx);
     const m = wallMeta.get(r);
     if (m?.cls === 'rate-limit' && !gate.corrupt) return rateLimited(m);
     if (!walled.has(r)) {
@@ -298,7 +320,7 @@ export async function fetchUrl(
   // saved clearance; any other rung is a separate short-lived browser (openRungContext)
   // carrying the same clearance, inside the same render-lane slot fetchOnce takes.
   const renderRung = (id: RungId): Promise<FetchResult> => {
-    if (id === 'baseline') return fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx);
+    if (id === 'baseline') return once(saved ? { ...opts, session: wall } : opts, undefined, ctx);
     if (id === 'solve-profile' || id === 'headed-virtual') {
       // Checked again at the render: a window may have opened since the walk began.
       const dir = identityDir();
@@ -310,7 +332,7 @@ export async function fetchUrl(
       }
       const gpu = rule.gpu !== false && usableGpu() && !hostGpu();
       const launch: RungLaunch = { rung: id, gpu, profileDir: dir, host, ...(id === 'headed-virtual' ? { virtual: true } : {}) };
-      return fetchOnce(opts, undefined, ctx, launch).then((r) => {
+      return once(opts, undefined, ctx, launch).then((r) => {
         if (!launch.leftSite) return r;
         // The page tried to take the identity profile off its own site: never a read.
         const off = errorResult(canonicalUrl(opts.url), 'blocked', IDENTITY_OFF_SITE, opts.links);
@@ -318,7 +340,7 @@ export async function fetchUrl(
         return off;
       });
     }
-    return fetchOnce(opts, undefined, ctx, {
+    return once(opts, undefined, ctx, {
           rung: id,
           gpu: id === 'gpu',
           ...(id === 'host-headers' && rule.headers ? { headers: rule.headers } : {}),
@@ -532,7 +554,7 @@ export async function fetchUrl(
   // The `wall-<host>` file is kept even when this retry is walled too: it is what a
   // real browser earned, it does no harm, and other paths on the host may read with
   // it (Reddit's HTML listings do, its .json does not).
-  const retry = await fetchOnce({ ...opts, session: wall }, solvedStillWalledAdvice(dataPath), ctx);
+  const retry = await once({ ...opts, session: wall }, solvedStillWalledAdvice(dataPath), ctx);
   if (!walled.has(retry)) {
     releaseRender(keyHost, shape, retryAt, now());
     // The rung that rendered is baseline with the human's clearance: a human rung is
@@ -1042,7 +1064,8 @@ export function notifyWallWindow(
 /** The saved clearance for a host's wall. Per host, since that is what a clearance cookie covers. */
 export function wallSessionName(url: string): string | undefined {
   try {
-    const host = new URL(url).hostname.toLowerCase();
+    // One clearance, one window budget and one identity per host, however it is spelled (canonicalHost).
+    const host = canonicalHost(new URL(url).hostname);
     return host ? `${WALL_SESSION_PREFIX}${host}` : undefined;
   } catch {
     return undefined;
@@ -1114,12 +1137,25 @@ interface RungLaunch {
   refuseNames?: readonly string[];
 }
 
-async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch): Promise<FetchResult> {
+/**
+ * fetchUrl's per-hop gate (O8): judged on every main-frame document hop of a render, the
+ * first included; a result means "stop: never send it". The first stop is kept in `hit`.
+ */
+interface HopStop {
+  judge: (hop: URL) => FetchResult | undefined;
+  hit?: FetchResult;
+}
+
+/** Said on a result whose page redirected onto a stopped key. Constant server text. */
+export const REDIRECT_STOPPED_NOTE =
+  'the page redirected to a host and kind of path web_fetch has stopped for; nothing was sent there, and the result is that one\'s';
+
+async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch, stop?: HopStop): Promise<FetchResult> {
   const url = canonicalUrl(opts.url);
   const cached = cache.get(`${url}|links=${opts.links ? 1 : 0}|scope=${opts.linkScope ?? 'outbound'}|session=${opts.session ?? ''}${launch ? `|rung=${launch.rung}${launch.refuse ? "|verify" : ""}` : ''}`);
   if (cached) return cached;
   // ctx: a cancelled fetch leaves the render queue, and a long wait heartbeats.
-  const { value, note } = await withRender('web_fetch', () => renderOnce(opts, wallAdvice, launch), { signal: ctx?.signal, progress: ctx?.progress });
+  const { value, note } = await withRender('web_fetch', () => renderOnce(opts, wallAdvice, launch, stop), { signal: ctx?.signal, progress: ctx?.progress });
   if (!note) return value;
   // A copy, so the cached result does not carry this call's wait; still walled if it was.
   const out = withNote(value, note);
@@ -1133,7 +1169,7 @@ async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolCont
  * One render + extract, no wall handling. `wallAdvice` replaces the default tail of
  * a session read's wall error (see sessionWallAdvice).
  */
-async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: RungLaunch): Promise<FetchResult> {
+async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: RungLaunch, stop?: HopStop): Promise<FetchResult> {
   const url = canonicalUrl(opts.url);
   const linkScope: LinkScope = opts.linkScope ?? 'outbound';
   const cacheKey = `${url}|links=${opts.links ? 1 : 0}|scope=${linkScope}|session=${opts.session ?? ''}${launch ? `|rung=${launch.rung}${launch.refuse ? "|verify" : ""}` : ''}`;
@@ -1194,11 +1230,11 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
           // A sub-frame is never loaded: a verification read needs the page's own text, and a
           // frame in another process is a target this pause does not see.
           if (kind === 'frame') return true;
-          const refused = refuse(hop.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''));
+          const refused = refuse(canonicalHost(hop.hostname).replace(/^\[|\]$/g, ''));
           if (refused && kind === 'main') launch.leftSite = true;
           return refused;
         });
-      } else if (launch.headers) await routeRuleHeaders(page, url, launch.headers);
+      } else if (launch.headers) await routeRuleHeaders(page, url, launch.headers, stop);
     } else if (opts.session) {
       const file = sessionFilePath(opts.session);
       if (!fs.existsSync(file)) {
@@ -1272,6 +1308,8 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     );
   }
   try {
+    // fetchUrl's per-hop gate (O8). The host-headers rung judges hops in its own pause (routeRuleHeaders).
+    if (stop && !launch?.refuse && !launch?.headers) await holdRequests(page, (hop, kind) => kind === 'main' && stopHop(stop, hop), true);
     await pace();
     // Wait for the document to COMMIT, then for DOMContentLoaded separately.
     // DOMContentLoaded waits on every deferred and module script, so one stalled
@@ -1536,12 +1574,23 @@ function pageResult(
  * subsequent redirect hops", CDP Fetch domain), and every hop is paused again and
  * judged on its own URL here.
  */
-async function routeRuleHeaders(page: Page, url: string, rule: HeaderRule): Promise<void> {
+async function routeRuleHeaders(page: Page, url: string, rule: HeaderRule, stop?: HopStop): Promise<void> {
   const target = new URL(url);
   const cdp = await page.context().newCDPSession(page);
   const tree = (await cdp.send('Page.getFrameTree')) as { frameTree: { frame: { id: string } } };
   const mainFrame = tree.frameTree.frame.id;
   cdp.on('Fetch.requestPaused', (e: { requestId: string; frameId: string; request: { url: string; headers: Record<string, string> } }) => {
+    // fetchUrl's per-hop gate first (O8): a main-frame hop onto a stopped key is never sent.
+    let stopped = false;
+    try {
+      stopped = Boolean(stop) && e.frameId === mainFrame && stopHop(stop as HopStop, new URL(e.request.url));
+    } catch {
+      stopped = e.frameId === mainFrame;
+    }
+    if (stopped) {
+      void cdp.send('Fetch.failRequest', { requestId: e.requestId, errorReason: 'BlockedByClient' }).catch(() => {});
+      return;
+    }
     let ours = false;
     try {
       const hop = new URL(e.request.url);
@@ -1576,7 +1625,7 @@ async function routeRuleHeaders(page: Page, url: string, rule: HeaderRule): Prom
  * `frame` another frame's document, `other` a subresource. A URL that does not parse is
  * refused. A judge that throws refuses.
  */
-async function holdRequests(page: Page, refuse: (hop: URL, kind: 'main' | 'frame' | 'other') => boolean): Promise<void> {
+async function holdRequests(page: Page, refuse: (hop: URL, kind: 'main' | 'frame' | 'other') => boolean, documentsOnly = false): Promise<void> {
   const cdp = await page.context().newCDPSession(page);
   const tree = (await cdp.send('Page.getFrameTree')) as { frameTree: { frame: { id: string } } };
   const mainFrame = tree.frameTree.frame.id;
@@ -1592,7 +1641,15 @@ async function holdRequests(page: Page, refuse: (hop: URL, kind: 'main' | 'frame
       .send(stop ? 'Fetch.failRequest' : 'Fetch.continueRequest', stop ? { requestId: e.requestId, errorReason: 'BlockedByClient' } : { requestId: e.requestId })
       .catch(() => {});
   });
-  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', ...(documentsOnly ? { resourceType: 'Document' } : {}), requestStage: 'Request' }] });
+}
+
+/** Whether fetchUrl's per-hop gate stops this hop; the first stop's result is kept. A non-http(s) hop is not a key. */
+function stopHop(stop: HopStop, hop: URL): boolean {
+  if (hop.protocol !== 'http:' && hop.protocol !== 'https:') return false;
+  const r = stop.judge(hop);
+  if (r) stop.hit ??= r;
+  return Boolean(r);
 }
 
 /** A PDF's header may sit anywhere in its first kilobyte (PDF 1.7, 7.5.2 note). */

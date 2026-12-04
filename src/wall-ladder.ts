@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 
 import { WALL_VENDOR_LABELS } from './extract.js';
 import { BROWSER_CHANNEL, CHROME_MAJOR } from './stealth.js';
-import { legacyRefusalAt, REFUSAL_TTL_MS, refusalKey, type RefusalKey } from './wall-refusals.js';
+import { canonicalHost, legacyRefusalAt, REFUSAL_TTL_MS, refusalKey, type RefusalKey } from './wall-refusals.js';
 import {
   DAY_MS,
   HUMAN_RUNGS,
@@ -297,7 +297,7 @@ export function isIdentityHost(set: RuleSet, url: string, now: number): boolean 
   if (effectiveRule(set, url).identity === 'host') return true;
   let hostname: string;
   try {
-    hostname = new URL(url).hostname.toLowerCase();
+    hostname = canonicalHost(new URL(url).hostname);
   } catch {
     return false;
   }

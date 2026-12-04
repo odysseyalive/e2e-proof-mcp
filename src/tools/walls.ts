@@ -31,6 +31,10 @@ import { CHROME_MAJOR, hostGpu } from '../stealth.js';
 import { browserKind, fingerprintKey, gateFor, pinWalls, resetWalls, serverVersion, setWallsDisabled, wallHost, wallHosts } from '../wall-ladder.js';
 import { DAY_MS, HUMAN_RUNGS, PATH_SHAPE, RUNG_IDS, learnedPath, loadRuleSet, readHostState, rulesHash, userRulesPath, type HostState, type RungId } from '../wall-rules.js';
 import { verificationRead, type FetchResult } from './web-fetch.js';
+import { canonicalHost } from '../wall-refusals.js';
+
+/** A host in the one spelling every hold compares (canonicalHost), without IPv6 brackets. */
+const bare = (h: string) => canonicalHost(h).replace(/^\[|\]$/g, '');
 
 /** At most this many findings are verified per call: each is one render. */
 export const MAX_FINDINGS = 5;
@@ -151,20 +155,22 @@ export async function wallReport(args: Record<string, unknown>, seams: ReportSea
   if (read.corrupt) {
     return { ok: false, refusal: "refused: this server's record of the walls at that host cannot be read; nothing can be reported from it.", rejected };
   }
-  const walledName = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  const walledName = bare(host.replace(/:\d+$/, ''));
   const raw = Array.isArray(args.findings) ? args.findings.slice(0, MAX_FINDINGS) : [];
   const rules = loadRuleSet();
   const fp = fingerprintKey(rules);
-  // The sites no hop of a verification read may reach (security O6 F1-1): the walled
+  // The hosts no request of a verification read may reach (security O6 F1-1): the walled
   // site (its hostname and registrable domain), and every host with a key web_fetch
   // has stopped for (exhausted, policy, cooldown). Hashed store names have no host to name.
   const walledSite = registrableDomain(walledName);
   const stopped = new Set(
     wallHosts(now)
       .filter((h) => !h.host.startsWith('_h-') && h.keys.some((k) => k.state !== 'open'))
-      .map((h) => h.host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '')),
+      .map((h) => bare(h.host.replace(/:\d+$/, ''))),
   );
-  const refuse = (h: string) => h === walledName || registrableDomain(h) === walledSite || stopped.has(h);
+  // A host kept under a hashed file name (an IPv6 literal) has no name in that list: read its own file.
+  const stoppedByFile = (h: string) => wallHost(h.includes(':') ? `[${h}]` : h, now)?.keys.some((k) => k.state !== 'open') ?? false;
+  const refuse = (h: string) => h === walledName || registrableDomain(h) === walledSite || stopped.has(h) || stoppedByFile(h);
   const refuseNames = [walledSite, ...stopped];
   const read_ = seams.fetch ?? ((url: string) => verificationRead(url, refuse, refuseNames));
   const found: { url: string; title: string; finding: string }[] = [];
@@ -186,7 +192,7 @@ export async function wallReport(args: Record<string, unknown>, seams: ReportSea
       rejected.push({ index, why: 'not-http' });
       continue;
     }
-    const name = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const name = bare(u.hostname);
     // A search result is on the public web: a loopback, private or .local host is no finding.
     if (isBlockedHostSync(name) && !seams.allowLoopbackForTest) {
       rejected.push({ index, why: 'local-host' });
@@ -212,7 +218,7 @@ export async function wallReport(args: Record<string, unknown>, seams: ReportSea
     let endedOffLimits = touched;
     try {
       const end = new URL(r.url);
-      endedOffLimits ||= refuse(end.hostname.toLowerCase().replace(/^\[|\]$/g, '')) || gateFor(end.href, now, rules, fp).kind !== 'open';
+      endedOffLimits ||= refuse(bare(end.hostname)) || gateFor(end.href, now, rules, fp).kind !== 'open';
     } catch {
       endedOffLimits = true;
     }

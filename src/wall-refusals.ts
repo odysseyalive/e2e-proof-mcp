@@ -50,6 +50,21 @@ export interface RefusalKey {
 }
 
 /**
+ * The one spelling of a host every wall hold is keyed and compared by (O8, the
+ * security O6 re-review's "host held by spelling"): lowercase, every trailing dot
+ * stripped (`h.example.` is the same site as `h.example`), an IPv6 literal always in
+ * brackets, an IPv4 literal as it is (WHATWG URL parsing already turned `0x7f.1` and
+ * `2130706433` into `127.0.0.1`). Used for the learned store's key and so every budget,
+ * a rule's host match, the clearance name, wall_report's walled-site check and the
+ * verification read's refused set.
+ */
+export function canonicalHost(host: string): string {
+  const h = host.trim().toLowerCase().replace(/\.+$/, '');
+  const bare = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+  return bare.includes(':') ? `[${bare}]` : bare;
+}
+
+/**
  * The hostname and path shape a refusal is recorded under, from the URL the caller
  * asked for (never the one the page redirected to). Undefined for anything that is
  * not an http(s) URL.
@@ -70,7 +85,7 @@ export function refusalKey(url: string): RefusalKey | undefined {
     return undefined;
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
-  const host = u.hostname.toLowerCase();
+  const host = canonicalHost(u.hostname);
   if (!host) return undefined;
   const segments = u.pathname.split('/').filter(Boolean);
   const ext = DATA_EXT.exec(segments.at(-1) ?? '')?.[1];

@@ -47,6 +47,7 @@ import {
   type BrowserHandle,
 } from './lifetime.js';
 import { humanCapturePath, ownerOnlyDir, reassertOwnerOnly, sessionsDir, sessionsDirs } from './secrets.js';
+import { canonicalHost } from './wall-refusals.js';
 import { cacheBase, findState, statePath, stateRoots } from './state-path.js';
 import {
   BROWSER_CHANNEL,
@@ -986,7 +987,7 @@ export async function openRungContext(opts: {
       const refused = (url: string) => {
         try {
           const u = new URL(url);
-          return (u.protocol === 'http:' || u.protocol === 'https:') && refuse(u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''));
+          return (u.protocol === 'http:' || u.protocol === 'https:') && refuse(canonicalHost(u.hostname).replace(/^\[|\]$/g, ''));
         } catch {
           return true; // cannot tell: the safe side
         }
