@@ -423,7 +423,7 @@ test('chromeRootDir: a root carries the dir; a helper (one rewritten cmdline wit
 // changes these counts and fails here until it calls trackBrowser.
 test('drift: every launch site in src/ registers what it launches', () => {
   const EXPECTED = {
-    'src/browser.ts': 3, // launchStealthProfile (tracked by launch() and openSessionContext), the ephemeral read, the wall rung
+    'src/browser.ts': 4, // launchStealthProfile (tracked by launch() and openSessionContext), the ephemeral read, the wall rung, the solve-profile rung (O4, a wall-rung on the identity profile)
     'src/upstream.ts': 2, // persistent + bound browser_*, tracked in browserOwner's getContext
     'src/movie.ts': 1,
     'src/tools/session.ts': 2, // the driven capture and the attach Chrome spawn
