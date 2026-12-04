@@ -2186,6 +2186,49 @@ test('attach challenge, no profile named: still a throwaway profile, deleted aft
   assert.equal(fs.existsSync(path.join(loginProfilesDir(), 'dedicated-challenge')), false);
 });
 
+test('a challenge for a host with its own identity (O4) solves in that host\'s kept wall- profile; without one it stays throwaway', { skip: skipOnWin32 }, async () => {
+  const { solveChallenge, loginProfilesDir, wallProfileDir } = await import('../dist/tools/session.js');
+  const run = async (internal) => {
+    const report = path.join(TMP, `fake-chrome-report-identity-${internal.identity ?? 'none'}.json`);
+    fs.rmSync(report, { force: true });
+    process.env.PWMCP_FAKE_CHROME_REPORT = report;
+    try {
+      const r = await withFakeChrome('die', () => solveChallenge('wall-app.fake.test', FAKE_LOGIN_URL, { trust: 'stdio' }, undefined, undefined, undefined, internal));
+      return [r, fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')) : null];
+    } finally {
+      delete process.env.PWMCP_FAKE_CHROME_REPORT;
+    }
+  };
+  const dir = path.join(loginProfilesDir(), 'wall-app.fake.test');
+  assert.equal(wallProfileDir('wall-app.fake.test'), undefined, 'no profile until a solve makes one');
+  let launched;
+  const left = await leftoverAttachDirs(async () => {
+    const [r, l] = await run({ identity: 'wall-app.fake.test' });
+    launched = launchedOr(r, l);
+  });
+  assert.equal(uddOf(launched), dir, 'the host\'s identity profile, not a temp dir');
+  assert.deepEqual(left, [], 'no throwaway profile was made');
+  assert.ok(fs.existsSync(dir), 'kept after the window ended');
+  if (!IS_WIN32) assert.equal(fs.statSync(dir).mode & 0o777, 0o700, 'owner-only');
+  assert.equal(wallProfileDir('wall-app.fake.test'), dir);
+  assert.equal(wallProfileDir('app.fake.test'), undefined, 'only a wall- name is an identity profile');
+  for (const flag of ['--password-store=basic', '--use-mock-keychain']) assert.ok(launched.argv.includes(flag), `${flag}: the headless rung can read what the window wrote`);
+
+  // Any other host: the window is throwaway, as before, with Chrome's own defaults.
+  let other;
+  const leftOther = await leftoverAttachDirs(async () => {
+    const [r, l] = await run({});
+    other = launchedOr(r, l);
+  });
+  assert.match(path.basename(uddOf(other)), /^pwmcp-attach-/);
+  assert.deepEqual(leftOther, [], 'and removed it');
+  assert.ok(!other.argv.includes('--password-store=basic'), 'only the identity window changes its cookie store');
+
+  // The session_solve_challenge tool never reaches it: no argument carries an identity.
+  const [env2, viaTool] = await launchReport(sessionSolveChallengeTool, { name: 'identity-tool', url: FAKE_LOGIN_URL, identity: 'wall-app.fake.test' });
+  assert.match(path.basename(uddOf(launchedOr(env2, viaTool))), /^pwmcp-attach-/, 'a tool argument named identity is ignored');
+});
+
 test('profile:"temp" on a login still opts back into a throwaway profile', { skip: skipOnWin32 }, async () => {
   let launched;
   const left = await leftoverAttachDirs(async () => {

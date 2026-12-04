@@ -551,8 +551,19 @@ export interface HostState {
   /** When a human window was opened for this host (rolling 24 h). */
   windows: number[];
   lastRenderAt?: number;
+  /** Fetches of this host that met a wall, counted up to IDENTITY_AFTER_WALLS (O4). */
+  walls?: number;
+  /**
+   * When this host earned its own browser identity (O4, DESIGN §8): a challenge
+   * window solves in a persistent `wall-<host>` profile, not a throwaway one. A
+   * learned flag, set after IDENTITY_AFTER_WALLS walled fetches; never page data.
+   */
+  identity?: number;
   keys: Record<string, KeyState>;
 }
+
+/** A host that has walled this many separate fetches gets its own identity profile (DESIGN §8.1). */
+export const IDENTITY_AFTER_WALLS = 2;
 
 export const DAY_MS = 86_400_000;
 /** At most this many path shapes per host are kept (the most recently walled). A bound, not a working limit. */
@@ -619,12 +630,20 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
 export function checkHostState(raw: unknown, vendors: readonly string[] = []): HostState | undefined {
   try {
     need(isObj(raw), 'root');
-    onlyKeys(raw, ['schema', 'windows', 'lastRenderAt', 'keys'], 'root');
+    onlyKeys(raw, ['schema', 'windows', 'lastRenderAt', 'walls', 'identity', 'keys'], 'root');
     need(raw.schema === 1, 'schema');
     const out: HostState = { schema: 1, windows: checkStamps(raw.windows, 'windows'), keys: {} };
     if (raw.lastRenderAt !== undefined) {
       need(isTime(raw.lastRenderAt), 'lastRenderAt');
       out.lastRenderAt = raw.lastRenderAt;
+    }
+    if (raw.walls !== undefined) {
+      need(isInt(raw.walls) && raw.walls >= 0 && raw.walls <= IDENTITY_AFTER_WALLS, 'walls');
+      out.walls = raw.walls;
+    }
+    if (raw.identity !== undefined) {
+      need(isTime(raw.identity), 'identity');
+      out.identity = raw.identity;
     }
     need(isObj(raw.keys) && Object.keys(raw.keys).length <= MAX_KEYS * 2, 'keys');
     for (const [shape, k] of Object.entries(raw.keys)) {

@@ -28,6 +28,7 @@ import { legacyRefusalAt, REFUSAL_TTL_MS, refusalKey, type RefusalKey } from './
 import {
   DAY_MS,
   HUMAN_RUNGS,
+  IDENTITY_AFTER_WALLS,
   effectiveRule,
   emptyKeyState,
   learnedPath,
@@ -233,6 +234,43 @@ export function recordWall(host: string, shape: string, now: number, cls: WallCl
 }
 
 /**
+ * One fetch of this host met a wall (O4): counted once per fetch, whatever rungs it
+ * then tried, in the HOSTNAME's file (an identity is per hostname, as a clearance
+ * cookie is). The IDENTITY_AFTER_WALLS-th sets the learned identity flag.
+ */
+export function noteWalledFetch(hostname: string, now: number): void {
+  updateHostState(
+    hostname,
+    now,
+    (s) => {
+      if (s.identity !== undefined) return;
+      s.walls = Math.min(IDENTITY_AFTER_WALLS, (s.walls ?? 0) + 1);
+      if (s.walls >= IDENTITY_AFTER_WALLS) s.identity = now;
+    },
+    WALL_VENDOR_LABELS,
+  );
+}
+
+/**
+ * Whether a host has its own browser identity (DESIGN §8): a rule says
+ * `identity: "host"` for this URL, or the learned store has seen the host wall
+ * IDENTITY_AFTER_WALLS times. An unreadable learned file is no identity: the
+ * throwaway profile is the safe side.
+ */
+export function isIdentityHost(set: RuleSet, url: string, now: number): boolean {
+  if (effectiveRule(set, url).identity === 'host') return true;
+  let hostname: string;
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!hostname) return false;
+  const read = readHostState(hostname, now, WALL_VENDOR_LABELS);
+  return !read.corrupt && read.state.identity !== undefined;
+}
+
+/**
  * A rung read the page. Recorded only for a host that already has state: a host
  * that never walled gets no file at all.
  */
@@ -374,11 +412,10 @@ export function searchQueryFor(host: string, cls: WallClass, vendor?: string): s
 
 /**
  * Rungs that are enumerated but cannot run in this build: `new-headless` (O2 (d),
- * deferred until it is measured on a host without Chrome), `solve-profile` (O4),
- * `headed-virtual` and `human-harvest` (O5). The walk skips them; a pin on one is
- * read as baseline.
+ * deferred until it is measured on a host without Chrome), `headed-virtual` and
+ * `human-harvest` (O5). The walk skips them; a pin on one is read as baseline.
  */
-export const UNAVAILABLE_RUNGS: readonly RungId[] = ['new-headless', 'solve-profile', 'headed-virtual', 'human-harvest'];
+export const UNAVAILABLE_RUNGS: readonly RungId[] = ['new-headless', 'headed-virtual', 'human-harvest'];
 
 export interface RungHost {
   /** This host has a GPU headless Chrome can render WebGL on (stealth.ts usableGpu). */
@@ -389,6 +426,12 @@ export interface RungHost {
   hasHeaders: boolean;
   /** A rule's `gpu: false` turns the gpu rung off for this host or path. */
   gpuAllowed: boolean;
+  /**
+   * The `solve-profile` rung (O4): this is an identity host whose `wall-<host>`
+   * profile exists and no Chrome holds it (one Chrome per profile dir; an open
+   * solve window holds it). Optional, so a caller that never has one says nothing.
+   */
+  identityProfile?: boolean;
 }
 
 /** Whether a rung can run here. `human-window` is the human phase's, so it is never an automatic rung. */
@@ -396,6 +439,7 @@ export function rungAvailable(id: RungId, host: RungHost): boolean {
   if (id === 'baseline') return true;
   if (id === 'host-headers') return host.hasHeaders;
   if (id === 'gpu') return host.gpuAllowed && host.usableGpu && !host.globalGpu;
+  if (id === 'solve-profile') return host.identityProfile === true;
   return false;
 }
 

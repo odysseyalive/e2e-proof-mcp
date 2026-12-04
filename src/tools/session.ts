@@ -101,6 +101,11 @@ export interface LoginOptions {
   // "the challenge markers are gone on the SAME url". Implies attach (a wall that
   // needs a human is exactly the wall that rejects a driven browser).
   challenge?: boolean;
+  // A challenge for a host with its own browser identity (O4, DESIGN §8): the window
+  // solves in that host's persistent profile, dedicatedProfileDir(identity), not a
+  // throwaway one. Internal only: web_fetch sets it to the `wall-<host>` name it
+  // saves under; no tool argument reaches it.
+  identity?: string;
   // An OPT-IN cap on the wait. Absent is the normal case for a human login: see
   // `wait` below and resolveHumanWait().
   timeoutMs?: number;
@@ -985,6 +990,7 @@ const mkTempProfile = () => fs.mkdtempSync(path.join(os.tmpdir(), TEMP_PROFILE_M
 interface AttachProfile {
   dir: string; // the user-data-dir Chrome actually drives
   dedicated?: boolean; // e2e-proof-mcp's own per-name login profile: kept, its Chrome reaped, closed gracefully
+  identity?: boolean; // that per-name profile is a host's wall identity (O4), which a headless rung reads too
   cleanup: boolean; // rm `dir` afterwards (fresh temp + profile copies; NEVER a real profile)
   scope: boolean; // domain-scope the export (a real cookie jar is involved)
   guardDir?: string; // a running Chrome on this dir blocks the capture (SingletonLock) — driven in place only
@@ -1079,6 +1085,7 @@ function resolveAttachProfile(
   profileDirectory: string | undefined,
   trust: SurfaceTrust | undefined,
   login?: { name: string },
+  identity?: string,
 ): AttachProfile {
   // The engine's own gate: whatever front door this came through, 'system' needs stdio.
   const offSurface = systemProfileRefusal(profile, profileDirectory, trust);
@@ -1089,6 +1096,13 @@ function resolveAttachProfile(
   if (profile === 'dedicated' || (!profile && login)) {
     if (!login) throw new Error('profile:"dedicated" is for a login (session_login); a challenge uses "temp"');
     return { dir: dedicatedProfileDir(login.name), cleanup: false, scope: false, dedicated: true };
+  }
+  // A challenge on a host with its own identity (O4) solves in that host's profile,
+  // kept: what the human earns there (cookies, storage, the device it is bound to) is
+  // what the solve-profile rung reads with. Scoped like any challenge save.
+  if (!profile && identity) {
+    if (!identity.startsWith('wall-')) throw new Error('attach: an identity profile is only ever a wall-<host> one');
+    return { dir: dedicatedProfileDir(identity), cleanup: false, scope: true, dedicated: true, identity: true };
   }
   if (!profile || profile === 'temp') return { dir: mkTempProfile(), cleanup: true, scope: false };
   if (profile === 'system') {
@@ -1146,6 +1160,18 @@ export function dedicatedProfileDir(name: string): string {
     if (process.platform !== 'win32') fs.chmodSync(d, 0o700);
   }
   return dir;
+}
+
+/**
+ * A host's wall identity profile (O4) where dedicatedProfileDir would put it, or
+ * undefined when it does not exist yet. Creates nothing: the solve-profile rung only
+ * reads a profile a human solve already made.
+ */
+export function wallProfileDir(name: string): string | undefined {
+  if (!name.startsWith('wall-')) return undefined;
+  const safe = name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const dir = env('LOGIN_PROFILES') !== undefined ? path.join(loginProfilesDir(), safe) : findState(cacheBase(), 'login-profiles', safe);
+  return fs.existsSync(dir) ? dir : undefined;
 }
 
 /**
@@ -1617,6 +1643,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     opts.profileDirectory,
     opts.trust,
     opts.challenge ? undefined : { name: opts.name },
+    opts.challenge ? opts.identity : undefined,
   );
   // A capture from the user's REAL profile (a copy of 'system') is saved only when
   // the human presses "I'm signed in, save it" — for a challenge too. With their real
@@ -1644,7 +1671,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     // (an earlier login window for the same name, still open) blocks the capture.
     if (prof.dedicated && liveChromeOn(prof.dir) !== null)
       throw new Error(
-        `attach: a login window for "${opts.name}" is already open (its Chrome is still running). ` +
+        `attach: a ${opts.challenge ? 'window' : 'login window'} for "${opts.name}" is already open (its Chrome is still running). ` +
           'Finish or close that window, then retry.',
       );
     // 'system' rides the real profile's trust: copy its cookies into the fresh
@@ -1666,6 +1693,12 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     // Open the COPIED profile, not whatever the copied Local State last used (on a
     // multi-profile host that is often another profile, empty in the copy).
     if (prof.profileDirectory) args.unshift(`--profile-directory=${prof.profileDirectory}`);
+    // The identity profile is read again by a headless Playwright launch (the
+    // solve-profile rung), which always passes these two (Playwright's defaults).
+    // Chrome encrypts cookies with whichever store it was started with, so a window
+    // on the desktop keyring would leave cookies the rung cannot decrypt. Not
+    // web-visible. UNPROVEN LIVE (O4): no live wall is read in the gate.
+    if (prof.identity) args.unshift('--password-store=basic', '--use-mock-keychain');
     child = spawn(chromePath, args, { stdio: 'ignore', detached: true }); // own process group → clean tree-kill
     child.on('error', (e) => log(`attach: chrome spawn error: ${e.message}`));
     // The end signal for the unbounded wait, HINT half: the Chrome we spawned is
@@ -2748,6 +2781,8 @@ export function solveChallenge(
   profile?: LoginOptions['profile'],
   timeoutMs?: number,
   profileDirectory?: string,
+  // web_fetch only (O4): the host's `wall-<host>` identity profile; never a tool argument.
+  internal: { identity?: string } = {},
 ): Promise<LoginResult> {
   return runCapture(
     {
@@ -2757,6 +2792,7 @@ export function solveChallenge(
       attach: true,
       profile,
       profileDirectory,
+      ...(internal.identity ? { identity: internal.identity } : {}),
       timeoutMs,
       trust: ctx?.trust, // the engine refuses profile:'system' unless this is 'stdio'
       // Always human-present: the whole point is a person clearing the wall by hand.

@@ -39,7 +39,11 @@ test('rungs: gpu only where a usable GPU is confirmed, not already global, not t
   assert.equal(WL.rungAvailable('gpu', { ...host, globalGpu: true }), false, 'E2E_PROOF_MCP_GPU=1 already renders baseline on it');
   assert.equal(WL.rungAvailable('gpu', { ...host, gpuAllowed: false }), false, 'a rule said gpu:false');
   for (const id of WL.UNAVAILABLE_RUNGS) assert.equal(WL.rungAvailable(id, host), false, id);
-  assert.deepEqual([...WL.UNAVAILABLE_RUNGS].sort(), ['headed-virtual', 'human-harvest', 'new-headless', 'solve-profile']);
+  assert.deepEqual([...WL.UNAVAILABLE_RUNGS].sort(), ['headed-virtual', 'human-harvest', 'new-headless']);
+  // O4: solve-profile runs only on an identity host whose profile exists and no Chrome holds.
+  assert.equal(WL.rungAvailable('solve-profile', host), false, 'no identity profile: never');
+  assert.equal(WL.rungAvailable('solve-profile', { ...host, identityProfile: false }), false, 'held or absent: never');
+  assert.equal(WL.rungAvailable('solve-profile', { ...host, identityProfile: true }), true);
   assert.equal(WL.rungAvailable('host-headers', host), false, 'only when a user rule writes headers');
   assert.equal(WL.rungAvailable('host-headers', { ...host, hasHeaders: true }), true);
   assert.equal(WL.rungAvailable('human-window', host), false, 'the human phase, never an automatic rung');
@@ -62,6 +66,33 @@ test('walk order: baseline first, the winner first when good, failed rungs rest 
   for (const id of WL.walkOrder(LADDER, { failures: {}, now, available: () => true })) assert.ok(!['human-window', 'human-harvest'].includes(id));
   assert.equal(WL.autoRungBudget('fingerprint', 3), 3);
   assert.equal(WL.autoRungBudget('unknown-wall', 3), 1, 'half the automatic budget');
+});
+
+test('identity (O4): a rule, or a host that walled two separate fetches, gets its own profile; a corrupt file is none', () => {
+  const dir = freshWalls();
+  const now = Date.now();
+  const set = WR.loadRuleSet();
+  const url = 'https://ident.example/a/b';
+  assert.equal(WL.isIdentityHost(set, url, now), false, 'a host that never walled');
+  WL.noteWalledFetch('ident.example', now);
+  assert.equal(WL.isIdentityHost(set, url, now), false, 'one walled fetch is not enough');
+  WL.noteWalledFetch('ident.example', now + 1000);
+  assert.equal(WL.isIdentityHost(set, url, now + 2000), true, 'the second walled fetch learns it');
+  const state = WR.readHostState('ident.example', now + 2000);
+  assert.equal(state.state.identity, now + 1000, 'a learned flag with its time');
+  assert.equal(state.state.walls, 2);
+  WL.noteWalledFetch('ident.example', now + 5000);
+  assert.equal(WR.readHostState('ident.example', now + 6000).state.identity, now + 1000, 'set once, never moved');
+  assert.equal(WL.isIdentityHost(set, 'https://other.example/', now), false, 'per host');
+  assert.equal(WL.isIdentityHost(set, 'https://sub.ident.example/', now + 2000), false, 'per hostname, not per domain');
+  // A field out of range is a corrupt file: no identity (the throwaway profile is the safe side).
+  assert.equal(WR.checkHostState({ schema: 1, windows: [], walls: 3, keys: {} }), undefined);
+  assert.equal(WR.checkHostState({ schema: 1, windows: [], identity: 'x', keys: {} }), undefined);
+  fs.writeFileSync(WR.learnedPath('ident.example'), '{"schema":1,"windows":[],"identity":"page text","keys":{}}');
+  assert.equal(WL.isIdentityHost(set, url, now + 2000), false);
+  // A user rule says so without any learning.
+  fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'ruled.example': { identity: 'host' } } }));
+  assert.equal(WL.isIdentityHost(WR.loadRuleSet(), 'https://ruled.example/x', now), true);
 });
 
 test('learning: a winner counts only under the fingerprint key it won under, and only for 14 days', () => {

@@ -40,7 +40,9 @@ import {
   fingerprintKey,
   lastWalledRenderAt,
   gateFor,
+  isIdentityHost,
   MIN_RATE_COOLDOWN_MS,
+  noteWalledFetch,
   rateCooldownMs,
   recordSuccess,
   releaseRender,
@@ -186,7 +188,8 @@ export async function fetchUrl(
   ctx?: ToolContext,
   // Replaces opening the window, so the solved-then-still-walled path is testable
   // without a human. The real opener stays below as the one solveChallenge call.
-  openWindow?: () => Promise<LoginResult>,
+  // It is told whether the window solves in the host's identity profile (O4).
+  openWindow?: (o: { identity?: string }) => Promise<LoginResult>,
   // The wait bound, the desktop notice and the clock, so the awaiting-human and
   // learned-state paths are testable in milliseconds, without a real notification
   // on the user's screen, and across days.
@@ -311,6 +314,9 @@ export async function fetchUrl(
   // so this fetch opens no window and records nothing.
   if (gate.corrupt) return { ...first, fetchStatus: 'blocked', error: `${first.error ?? 'a bot check was returned instead of page content.'} ${CORRUPT_STATE_ADVICE}` };
   recordWall(keyHost, shape, now(), cls, firstRung, !gate.known);
+  // Once per fetch, per hostname: the second walled fetch gives the host its own
+  // browser identity (O4, DESIGN §8), which the window below already solves in.
+  noteWalledFetch(host, now());
 
   // The automatic ladder (DESIGN §6.2): each further rung within this fetch's rung
   // and wall-clock budgets and the key's day budget, at least minIntervalMs apart.
@@ -367,14 +373,17 @@ export async function fetchUrl(
   const notify = seams.notify ?? notifyWallWindow;
   const stop = startHeartbeat(ctx, `bot wall at ${host}`, wallHeartbeat);
   let waited: WallWait;
-  const open =
-    openWindow ??
+  // A host with its own identity (a rule, or learned after two walled fetches)
+  // solves in its kept `wall-<host>` profile; any other host in a throwaway one.
+  const identity = isIdentityHost(rules, opts.url, now()) ? wall : undefined;
+  const open = () =>
+    openWindow?.({ identity }) ??
     (() => {
       // The name, not the url: a query string can carry a token, and stderr is a log.
       log(`${wall}: bot wall; opening a window for the human to clear it`);
       notify(host, { force: true });
-      return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS);
-    });
+      return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS, undefined, identity ? { identity } : {});
+    })();
   try {
     waited = await awaitWallSolve(
       wall,
