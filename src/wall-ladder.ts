@@ -190,6 +190,32 @@ export function reserveRender(host: string, shape: string, now: number, cap: num
 }
 
 /**
+ * A redirect of some render landed on a key already stopped (O10, the user's "check after,
+ * not before"): recorded for wall_rules list (`landings`), and nothing else. The user's
+ * decision: it spends no budget, and it never touches `attempts`, the `until`, the cooldown
+ * or the class, so another site's pages can never extend or re-trigger a key's stop. Only a
+ * key the learned store already holds gets the record (an exhausted, learned policy or
+ * cooldown key; a policy from a wall rule or a legacy record has no learned key): no file
+ * and no key is created.
+ */
+export function recordLanding(url: string, g: Gate, now: number): void {
+  if (g.kind === 'open' || (g.kind === 'policy' && g.source !== 'learned')) return;
+  const key = wallKeyOf(url);
+  if (!key || !fs.existsSync(learnedPath(key.host))) return;
+  const ps = g.kind === 'policy' ? policyShape(url) : undefined;
+  updateHostState(
+    key.host,
+    now,
+    (s) => {
+      // A learned policy may be held under the wider policy shape (gateFor reads it first).
+      const k = s.keys[ps && s.keys[ps]?.policy ? ps : key.shape];
+      if (k) (k.landings ??= []).push(now);
+    },
+    WALL_VENDOR_LABELS,
+  );
+}
+
+/**
  * Give back a render reserved at `at` that came back NOT walled (content, a 404, a
  * login, an unreachable host): the day's budget counts walled renders only, so a key
  * that walled once and now reads is never starved by its own good reads.
@@ -654,6 +680,8 @@ export interface WallKeyRow {
   failed: RungId[];
   /** Walled renders in the rolling 24 h (what attemptsPerKeyPerDay counts). */
   renders24h: number;
+  /** Redirects of other renders that landed on this key while it was stopped, rolling 24 h (a record only; O10). */
+  landings24h?: number;
 }
 
 export interface WallHostRow {
@@ -683,6 +711,7 @@ export function keyRow(shape: string, k: KeyState, now: number): WallKeyRow {
     ...(k.pin ? { pin: k.pin } : {}),
     failed: (Object.entries(k.failures) as [RungId, number][]).filter(([, at]) => now - at < DAY_MS).map(([r]) => r),
     renders24h: k.attempts.filter((t) => now - t < DAY_MS).length,
+    ...(k.landings?.some((t) => now - t < DAY_MS) ? { landings24h: k.landings.filter((t) => now - t < DAY_MS).length } : {}),
   };
 }
 

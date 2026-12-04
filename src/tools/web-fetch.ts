@@ -34,13 +34,14 @@ import {
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
-import { guardRender, stoppedNote, storeHolds, type StopGuard } from '../stop-guard.js';
+import { anyStopped, guardRender, stoppedNote, type StopGuard } from '../stop-guard.js';
 import { findXvfb } from '../xvfb.js';
 import { canonicalHost, isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
 import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, takeWindowMarker, windowOpenElsewhere, type WindowMarker, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
 import {
   attemptsFreeAt,
   autoRungBudget,
+  recordLanding,
   failedPassNoWindow,
   fingerprintKey,
   lastWalledRenderAt,
@@ -260,9 +261,12 @@ export async function fetchUrl(
     if (windowsSpent(host, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(keyHost, shape, now()), 'attempts-spent');
     return cooldownResult(opts, setCooldown(keyHost, shape, now(), attemptsFreeAt(keyHost, shape, now()), gateClass(keyHost, shape, now())), 'rest');
   };
-  // Every top-level hop of every render below is gated too (O8): a redirect onto a key
-  // web_fetch has stopped for (exhausted, policy, cooldown) is failed before it is sent,
-  // and that key's own result is returned. The asked key itself passed the gate above.
+  // Every top-level hop of every render below is watched too (O8, O10): a render whose main
+  // frame goes to a key web_fetch has stopped for (exhausted, policy, cooldown) is stopped at
+  // its first request there (1 request in practice; at most 3 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops), the landing is recorded for that key (recordLanding,
+  // no budget spent) and its own result is returned. Nothing is paused to do it (the user's
+  // "check after, not before": a paused hop leaves in a non-native header order). The asked
+  // key itself passed the gate above.
   const askedPath = (() => {
     try {
       return new URL(opts.url).pathname;
@@ -278,11 +282,27 @@ export async function fetchUrl(
       const k = wallKeyOf(hop.href);
       if (!k || (k.host === keyHost && hop.pathname === askedPath)) return undefined;
       const g = gateFor(hop.href, now(), rules, fp);
-      return g.kind === 'open' ? undefined : redirectStoppedResult(opts, g);
+      if (g.kind === 'open') return undefined;
+      // Once per fetch: the first stop ends it (stopHop keeps it in `hit`). Recorded after the
+      // render, never here: a store write (its lock, its fsync) must not delay the stop.
+      if (!hops.hit) hops.landed = () => recordLanding(hop.href, g, now());
+      return redirectStoppedResult(opts, g);
     },
   };
   const once = (o: FetchOptions, advice: string | undefined, _ctx: ToolContext | undefined, launch?: RungLaunch): Promise<FetchResult> =>
-    fetchOnce(o, advice, ctx, launch, hops).then((r) => hops.hit ?? r);
+    // A stop ends the fetch: no further render sends anything (one request to the stopped key per fetch).
+    hops.hit
+      ? Promise.resolve(hops.hit)
+      : fetchOnce(o, advice, ctx, launch, hops).then((r) => {
+          const landed = hops.landed;
+          hops.landed = undefined;
+          try {
+            landed?.();
+          } catch {
+            /* a record only: a store that cannot be written loses it */
+          }
+          return hops.hit ?? r;
+        });
   const reservedAt = now();
   const reserved = gate.known && !gate.corrupt;
   if (reserved && reserveRender(keyHost, shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
@@ -1157,17 +1177,24 @@ interface RungLaunch {
 }
 
 /**
- * fetchUrl's per-hop gate (O8): judged on every main-frame document hop of a render, the
- * first included; a result means "stop: never send it". The first stop is kept in `hit`.
+ * fetchUrl's per-hop gate (O8, O10): judged on every main-frame navigation request of a
+ * render (each redirect hop, a script or meta navigation), the first included; a result
+ * means "stop the render here". The first stop is kept in `hit`. Watched, not paused
+ * (watchHops): the request it judges has usually been sent, and the stop lands about one
+ * round trip later: 1 request in practice; at most 3 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops
+ * (measured, botwall-o10 OUTPUT-S1b: a key answering in 0-10 ms got 2-3 requests in some runs,
+ * from 20 ms up always 1).
  */
 interface HopStop {
   judge: (hop: URL) => FetchResult | undefined;
   hit?: FetchResult;
+  /** The first stop's landing record (recordLanding), written once the render is over. */
+  landed?: () => void;
 }
 
 /**
- * A render whose page redirected onto a key web_fetch has stopped for (O8): nothing was
- * sent there. Built from the URL asked for and constant text: the redirect target's host
+ * A render whose page redirected onto a key web_fetch has stopped for (O8, O10): the render
+ * was stopped at its first request there. Built from the URL asked for and constant text: the redirect target's host
  * was chosen by a page, so it is never named here (security O8 review R2a); wall_rules
  * list shows it, inside the untrusted envelope. wallState and retryAt are that key's.
  */
@@ -1176,7 +1203,7 @@ export function redirectStoppedResult(opts: FetchOptions, g: Exclude<Gate, { kin
   const state = g.kind === 'exhausted' ? 'given up on (exhausted)' : g.kind === 'policy' ? 'a refusal policy for' : 'resting';
   const error =
     `The page redirected to a host and kind of path web_fetch has ${g.kind === 'cooldown' ? 'paused' : 'stopped'} for ` +
-    `(${state}${until !== undefined ? ` until ${new Date(until).toISOString()}` : ''}). No request was sent there. That ` +
+    `(${state}${until !== undefined ? ` until ${new Date(until).toISOString()}` : ''}). The render stopped at the first request there: 1 request in practice; at most 3 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops. That ` +
     'host is not named here because a page chose it; wall_rules({action: "list"}) shows it. ' +
     (g.kind === 'exhausted'
       ? 'Before you ask the user for a bug report you MUST run your own web search on that wall and read the top results ' +
@@ -1239,10 +1266,12 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
   // the place of its text (below). The jar write-back is decided on this, never on
   // the rewritten status: a sign-in page that also lists posts is still a sign-in.
   let classified: FetchStatus | undefined;
-  // The stop guard (O9, src/stop-guard.ts): no request of this render reaches a stopped key.
+  // The stop guard (O9, src/stop-guard.ts): this render's requests to a stopped key are blocked, but the accepted gaps.
   let stopGuard: StopGuard | undefined;
   // Where the page ended, read before the guard leaves it (quiet) for the jar write-back.
   let landedUrl: string | undefined;
+  // fetchUrl's per-hop gate, watching this render's main-frame navigations (O10).
+  let hopWatch: { hit: () => boolean } | undefined;
   try {
     if (launch) {
       // A wall rung: its own short-lived browser, never the shared profile, closed
@@ -1355,18 +1384,13 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     );
   }
   try {
-    // fetchUrl's per-hop gate (O8). The host-headers rung judges hops in its own pause (routeRuleHeaders).
-    // Every render but wall_report's verification read, which refuses through its own judge
-    // (above). It also carries fetchUrl's per-hop gate (O8) for main-frame hops; the
-    // host-headers rung judges those in routeRuleHeaders' own pause as before.
-    // Unguarded when the store holds no stopped key at all (anyStopped: a route changes
-    // the headers a site sees), with O8's per-hop gate alone, as before O9. And that gate's
-    // pause only while some key is stopped or resting (storeHolds, O10): a CDP Fetch pause
-    // on the page reorders a redirect hop's headers, which a site's edge tells apart.
-    const holds = launch?.refuse ? undefined : storeHolds(Date.now(), loadRuleSet());
-    if (holds === 'stopped') {
-      stopGuard = await guardRender(page, url, stop && !launch?.headers ? (hop) => stopHop(stop, hop) : undefined);
-    } else if (holds === 'resting' && stop && !launch?.headers) await holdRequests(page, (hop, kind) => kind === 'main' && stopHop(stop, hop), true);
+    // fetchUrl's per-hop gate (O8, O10), watched and never paused (watchHops), on every render
+    // but wall_report's verification read (its own judge, above) and the host-headers rung
+    // (which judges hops in its own pause, routeRuleHeaders, by design for its headers).
+    if (stop && !launch?.refuse && !launch?.headers) hopWatch = await watchHops(page, stop);
+    // The stop guard (O9, O10 S1c: a block list, no Fetch, no route) while the store holds
+    // some stopped key (anyStopped).
+    if (!launch?.refuse && anyStopped(Date.now(), loadRuleSet())) stopGuard = await guardRender(page, url);
     await pace();
     // Wait for the document to COMMIT, then for DOMContentLoaded separately.
     // DOMContentLoaded waits on every deferred and module script, so one stalled
@@ -1375,6 +1399,8 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     // already arrived in full. Same 20s budget; past it, extract what rendered.
     const deadline = Date.now() + FETCH_TIMEOUT_MS;
     const resp = await page.goto(url, { waitUntil: 'commit', timeout: FETCH_TIMEOUT_MS });
+    // Stopped at a hop: the landed page is never read, cached or kept (fetchUrl returns that key's result).
+    if (hopWatch?.hit()) return stoppedHopResult(url, stop, opts);
     stage = 'rendering';
     const loaded = await page
       .waitForLoadState('domcontentloaded', { timeout: Math.max(1, deadline - Date.now()) })
@@ -1446,6 +1472,8 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
       const meta = wallMeta.get(before);
       if (meta) wallMeta.set(result, meta);
     }
+    // A script or meta navigation onto a stopped key after the page committed: still never kept.
+    if (hopWatch?.hit()) return stoppedHopResult(url, stop, opts);
     keepJar = jarWorthKeeping(result.fetchStatus) && (classified === undefined || jarWorthKeeping(classified));
     if (opts.quality === 'research') result.appraisalRequested = true;
     // A failure is not cached: a wall must be seen again after a solve, and a
@@ -1458,6 +1486,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     // caught text, which a page may have steered, is quarantined as `errorDetail`.
     // The status says whose failure it was (thrownStatus). The outbound guard's own
     // refusal never reaches here: it returns 'blocked' before the render starts.
+    if (hopWatch?.hit()) return stoppedHopResult(url, stop, opts);
     const status = thrownStatus(err, stage);
     if (status === 'unreachable') {
       return errorResult(
@@ -1704,7 +1733,7 @@ async function routeRuleHeaders(page: Page, url: string, rule: HeaderRule, stop?
  * `frame` another frame's document, `other` a subresource. A URL that does not parse is
  * refused. A judge that throws refuses.
  */
-async function holdRequests(page: Page, refuse: (hop: URL, kind: 'main' | 'frame' | 'other') => boolean, documentsOnly = false): Promise<void> {
+async function holdRequests(page: Page, refuse: (hop: URL, kind: 'main' | 'frame' | 'other') => boolean): Promise<void> {
   const cdp = await page.context().newCDPSession(page);
   const tree = (await cdp.send('Page.getFrameTree')) as { frameTree: { frame: { id: string } } };
   const mainFrame = tree.frameTree.frame.id;
@@ -1720,7 +1749,53 @@ async function holdRequests(page: Page, refuse: (hop: URL, kind: 'main' | 'frame
       .send(stop ? 'Fetch.failRequest' : 'Fetch.continueRequest', stop ? { requestId: e.requestId, errorReason: 'BlockedByClient' } : { requestId: e.requestId })
       .catch(() => {});
   });
-  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', ...(documentsOnly ? { resourceType: 'Document' } : {}), requestStage: 'Request' }] });
+  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+}
+
+/**
+ * fetchUrl's per-hop gate by watching (O10; the user's "check after, not before"): every
+ * main-frame navigation request of the page (each redirect hop, a script or meta
+ * navigation) is judged as Chrome reports it (Network.requestWillBeSent), and nothing is
+ * paused: CDP Fetch on a page's target makes Chrome re-send a redirect hop with its headers
+ * in a non-native order, which a site's edge tells apart (botwall-o10 DIAGNOSIS 5-6). The
+ * first stopped hop has usually been sent by then; the page is then stopped at once: script
+ * off, every further request of it blocked (Network.setBlockedURLs, offline emulation),
+ * loading stopped, and left for about:blank. The stop reaches Chrome about one round trip
+ * after the hop: 1 request in practice; at most 3 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops. Measured (botwall-o10 OUTPUT-S1b, 20
+ * runs each): a key answering in 0 ms got its in-key redirect hop in 17-19 runs and, without
+ * the stop guard's block list, the landed page's first sub-resources in 10-20%; at 2-10 ms
+ * the in-key hop still in 6; from 20 ms up always 1. A hop that cannot be judged stops the render.
+ */
+async function watchHops(page: Page, stop: HopStop): Promise<{ hit: () => boolean }> {
+  const cdp = await page.context().newCDPSession(page);
+  const tree = (await cdp.send('Page.getFrameTree')) as { frameTree: { frame: { id: string } } };
+  const mainFrame = tree.frameTree.frame.id;
+  let hit = false;
+  cdp.on('Network.requestWillBeSent', (e: { type?: string; frameId?: string; request: { url: string } }) => {
+    if (hit || e.type !== 'Document' || e.frameId !== mainFrame) return;
+    let stops = true;
+    try {
+      stops = stopHop(stop, new URL(e.request.url));
+    } catch {
+      /* cannot tell: the safe side */
+    }
+    if (!stops) return;
+    hit = true;
+    // Sent together, never awaited one by one: each is in Chrome before the next event is handled.
+    const send = (method: string, params: object) => void cdp.send(method as 'Page.stopLoading', params as never).catch(() => {});
+    send('Emulation.setScriptExecutionDisabled', { value: true });
+    send('Network.setBlockedURLs', { urls: ['*'] });
+    send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    send('Page.stopLoading', {});
+    send('Page.navigate', { url: 'about:blank' });
+  });
+  await cdp.send('Network.enable');
+  return { hit: () => hit };
+}
+
+/** What a render stopped at a hop returns: that key's own result (fetchUrl uses `hit`), or a constant refusal. */
+function stoppedHopResult(url: string, stop: HopStop | undefined, opts: FetchOptions): FetchResult {
+  return stop?.hit ?? errorResult(url, 'blocked', 'the page navigated to a URL web_fetch could not judge; the render was stopped there', opts.links);
 }
 
 /** Whether fetchUrl's per-hop gate stops this hop; the first stop's result is kept. A non-http(s) hop is not a key. */

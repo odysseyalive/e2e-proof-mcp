@@ -558,6 +558,12 @@ export interface KeyState {
    * as it keeps the rate limit itself.
    */
   rateStreak?: RateStreak;
+  /**
+   * When a redirect of some other page's render landed on this key while it was stopped
+   * (O10; src/wall-ladder.ts recordLanding): a record for wall_rules list only. It spends no
+   * budget, and nothing reads it to decide (rolling 24 h, as `attempts`).
+   */
+  landings?: number[];
 }
 
 export interface RateStreak {
@@ -606,7 +612,7 @@ function checkStamps(v: unknown, where: string): number[] {
 
 function checkKeyState(v: unknown, where: string, vendors: readonly string[]): KeyState {
   need(isObj(v), where);
-  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin', 'rateStreak'], where);
+  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin', 'rateStreak', 'landings'], where);
   const out: KeyState = { attempts: checkStamps(v.attempts, `${where}.attempts`), failures: {} };
   need(isObj(v.failures), `${where}.failures`);
   for (const [rung, at] of Object.entries(v.failures)) {
@@ -666,6 +672,7 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
     need(isObj(r) && Object.keys(r).length === 3 && isInt(r.count) && r.count >= 1 && r.count < 100 && isTime(r.lastAt) && isTime(r.lastUntil) && r.lastUntil >= r.lastAt, `${where}.rateStreak`);
     out.rateStreak = { count: r.count, lastAt: r.lastAt, lastUntil: r.lastUntil };
   }
+  if (v.landings !== undefined) out.landings = checkStamps(v.landings, `${where}.landings`);
   return out;
 }
 
@@ -776,6 +783,10 @@ export function pruneHostState(s: HostState, now: number): void {
   const live: [string, KeyState, number][] = [];
   for (const [shape, k] of Object.entries(s.keys)) {
     k.attempts = recent(k.attempts);
+    if (k.landings) {
+      k.landings = recent(k.landings);
+      if (!k.landings.length) delete k.landings;
+    }
     for (const [rung, at] of Object.entries(k.failures)) if (now - (at as number) >= DAY_MS) delete k.failures[rung as RungId];
     if (k.winner && now - k.winner.at >= 14 * DAY_MS) {
       delete k.winner;

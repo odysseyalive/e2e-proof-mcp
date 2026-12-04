@@ -32,6 +32,7 @@ export function formatWallHost(h: WallHostRow): string {
       `  ${k.shape}`,
       k.state + (k.until ? ` until ${k.until}` : ''),
       `renders in 24 h: ${k.renders24h}`,
+      ...(k.landings24h ? [`redirect landings in 24 h: ${k.landings24h}`] : []),
       ...(k.lastClass ? [`class ${k.lastClass}`] : []),
       ...(k.winner ? [`winner ${k.winner}`] : []),
       ...(k.pin ? [`pin ${k.pin}`] : []),

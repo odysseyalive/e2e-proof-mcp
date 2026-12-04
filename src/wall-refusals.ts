@@ -146,6 +146,16 @@ export function anyLegacyRefusal(now = Date.now()): boolean {
   return false;
 }
 
+/** Every live legacy record's host and path shape (the stop guard's block patterns, src/stop-guard.ts). */
+export function liveLegacyKeys(now = Date.now()): RefusalKey[] {
+  const out: RefusalKey[] = [];
+  for (const [name, at] of readRecords()) {
+    const sp = name.indexOf(' ');
+    if (sp > 0 && at <= now && now - at < REFUSAL_TTL_MS) out.push({ host: name.slice(0, sp), shape: name.slice(sp + 1) });
+  }
+  return out;
+}
+
 /**
  * When a live legacy record was written for this URL's host and path shape, or
  * undefined. Read from disk on every call. `now` is for tests.

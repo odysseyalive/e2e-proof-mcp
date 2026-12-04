@@ -1776,7 +1776,7 @@ test('web_fetch human-harvest (O5): the window\'s page is the result inside the 
   assert.equal(none.wallState, 'exhausted');
 });
 
-test('O8: web_fetch never follows a redirect onto a key it has stopped for: 0 requests to it, and that key\'s own result', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+test('O8, O10: web_fetch never goes past a redirect onto a key it has stopped for: at most 1 request to it, and that key\'s own result', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
   freshWalls();
   const wall = await startWallServer();
   const port = new URL(wall.base).port;
@@ -1799,7 +1799,8 @@ test('O8: web_fetch never follows a redirect onto a key it has stopped for: 0 re
   WL.setExhausted(k.host, k.shape, Date.now(), fp, 'fingerprint', 'windows-spent');
   const seams = { notify: () => {}, sleep: async () => {} };
   const r = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
-  assert.equal(wall.hitsOn('/always-x/'), 0, 'the stopped key received 0 requests');
+  // Checked after, not before (the user's choice, O10): the render stops at that request, so at most one reaches the key.
+  assert.ok(wall.hitsOn('/always-x/') <= 1, `the stopped key received at most 1 request (got ${wall.hitsOn('/always-x/')})`);
   assert.equal(r.wallState, 'exhausted', 'the result is the stopped key\'s');
   assert.equal(r.url, `http://127.0.0.1:${startPort}/go`);
   assert.match(r.error, /The page redirected to a host and kind of path web_fetch has stopped for \(given up on \(exhausted\) until /);
@@ -1808,7 +1809,7 @@ test('O8: web_fetch never follows a redirect onto a key it has stopped for: 0 re
   const open = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go-open` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
   assert.equal(open.wallState, undefined);
   assert.ok(wall.hitsOn('/docs/') >= 1, 'the open hop was sent');
-  assert.equal(wall.hitsOn('/always-x/'), 0);
+  assert.ok(wall.hitsOn('/always-x/') <= 1);
 });
 
 /**
@@ -1820,7 +1821,7 @@ test('O8: web_fetch never follows a redirect onto a key it has stopped for: 0 re
  * sent in the order of a render the code never pauses (a read with no stdio trust has no
  * per-hop gate), whatever Chrome's version makes that order.
  */
-test('O10: with no stopped or resting key in the store, a redirect hop is sent in the native header order (no Fetch pause)', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+test('O10: with an empty store, a resting key, an exhausted key or a policy rule, a redirect hop is sent in the native header order (no Fetch pause, no route)', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
   const { anyStopped } = await import('../dist/stop-guard.js');
   freshWalls();
   const seen = {};
@@ -1850,24 +1851,30 @@ test('O10: with no stopped or resting key in the store, a redirect hop is sent i
   const empty = await hop('empty', { trust: 'stdio' });
   assert.deepEqual(empty, native, 'a trusted read with an empty store: the hop goes out as an unpaused render sends it');
 
-  // The capture can see a pause: a resting key on another host arms fetchUrl's per-hop gate
-  // (O8), and that render's hop leaves in another order. The cost is paid only while one exists.
+  // A resting key on another host: fetchUrl's per-hop gate watches (O10 S1b) and pauses
+  // nothing, so the hop still leaves in the native order.
   WL.setCooldown('127.0.0.1:9', '/x/', Date.now(), Date.now() + 3_600_000, 'fingerprint');
   assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), false, 'a resting key alone installs no stop guard');
   const held = await hop('held', { trust: 'stdio' });
-  assert.notDeepEqual(held, native, 'the hop gate\'s pause is visible in the order (this capture is not blind to it)');
+  assert.deepEqual(held, native, 'a resting key in the store: the hop goes out as an unpaused render sends it');
   t.diagnostic(`native hop: ${native.join(',')}`);
-  t.diagnostic(`hop gate armed: ${held.join(',')}`);
-  // Measured, not asserted (O10 S1 item 3): the stop guard's order, installed by a policy rule on another host.
+  // The capture can tell orders apart: the first request of a chain leaves in another order
+  // than its redirect hop (client hints before Upgrade-Insecure-Requests), as any paused hop did.
+  assert.notDeepEqual(seen['/r-control'], native, 'this capture is not blind to header order');
+  // The complete stop guard (O10 S1c: block list, child auto-attach, no Fetch, no route),
+  // installed by a learned exhausted key and then by a policy rule, both on another host.
+  freshWalls();
+  WL.setExhausted('127.0.0.1:9', '/x/', Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
+  assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), true);
+  assert.deepEqual(await hop('guard-exhausted', { trust: 'stdio' }), native, 'guarded by an exhausted key: native hop order');
   const guardWalls = freshWalls();
   fs.mkdirSync(guardWalls, { recursive: true });
   fs.writeFileSync(path.join(guardWalls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'other.test': { class: 'policy' } } }));
   assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), true);
-  const guarded = await hop('guarded', { trust: 'stdio' });
-  t.diagnostic(`stop guard installed: ${guarded.join(',')} (${JSON.stringify(guarded) === JSON.stringify(native) ? 'native' : 'NON-NATIVE'})`);
+  assert.deepEqual(await hop('guard-policy', { trust: 'stdio' }), native, 'guarded by a policy rule: native hop order');
 });
 
-test('O10: web_fetch never follows a redirect onto a resting (cooldown) key: 0 requests to it, and that key\'s own result', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+test('O10: a redirect onto a resting (cooldown) key: at most 1 request to it, the render stops, that key\'s own result, counted for that key', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
   const { anyStopped } = await import('../dist/stop-guard.js');
   freshWalls();
   const wall = await startWallServer();
@@ -1891,17 +1898,129 @@ test('O10: web_fetch never follows a redirect onto a resting (cooldown) key: 0 r
   // The store holds only that resting key: the stop guard is not installed, so O8's own hop gate is what stops it.
   assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), false);
   const seams = { notify: () => {}, sleep: async () => {} };
+  const row = () => WL.wallHost(k.host, Date.now()).keys.find((x) => x.shape === k.shape);
+  assert.equal(row().renders24h, 0);
   const r = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go-rest` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
-  assert.equal(wall.hitsOn('/always-c/'), 0, 'the resting key received 0 requests');
+  assert.ok(wall.hitsOn('/always-c/') <= 1, `the resting key received at most 1 request (got ${wall.hitsOn('/always-c/')})`);
+  // Recorded for that key (recordLanding: a record only), its budget and its rest untouched.
+  assert.equal(row().landings24h, 1, 'the landing is recorded for the key it landed on');
+  assert.equal(row().renders24h, 0, 'no budget spent');
+  assert.equal(row().state, 'cooldown');
+  assert.equal(row().until, new Date(until).toISOString(), 'its cooldown is not moved');
   assert.equal(r.wallState, 'cooldown', 'the result is the resting key\'s');
   assert.equal(r.retryAt, new Date(until).toISOString(), 'with that key\'s own end');
   assert.equal(r.url, `http://127.0.0.1:${startPort}/go-rest`);
   assert.match(r.error, /The page redirected to a host and kind of path web_fetch has paused for \(resting until /);
   assert.ok(!`${r.error} ${r.note ?? ''} ${r.searchQuery ?? ''}`.includes('localhost'), 'the redirect target\'s host is never in the server text (R2a)');
+  // The landed page was never cached: the same fetch again is judged again, and ends the same way.
+  const before = wall.hitsOn('/always-c/');
+  const again = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go-rest` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+  assert.equal(again.wallState, 'cooldown');
+  assert.ok(wall.hitsOn('/always-c/') - before <= 1);
   const open = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go-open` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
   assert.equal(open.wallState, undefined);
   assert.ok(wall.hitsOn('/docs/') >= 1, 'the open hop was sent');
-  assert.equal(wall.hitsOn('/always-c/'), 0);
+});
+
+test('O10: recordLanding records a landing for wall_rules list only: no budget, no file or key created, the stop never moved', () => {
+  freshWalls();
+  const now = Date.now();
+  // A policy from a wall rule has no learned key: nothing is written, no file is made.
+  WL.recordLanding('http://rule.test/a/b', { kind: 'policy', source: 'rule' }, now);
+  assert.equal(fs.existsSync(WR.learnedPath('rule.test')), false);
+  WL.recordLanding('http://none.test/a/b', { kind: 'cooldown', until: now + 1000 }, now);
+  assert.equal(fs.existsSync(WR.learnedPath('none.test')), false);
+  const k = WL.wallKeyOf('http://rest.test/a/b');
+  const until = WL.setCooldown(k.host, k.shape, now, now + 3_600_000, 'fingerprint');
+  const keysBefore = Object.keys(WR.readHostState(k.host, now).state.keys);
+  WL.recordLanding('http://rest.test/other/x', { kind: 'cooldown', until }, now);
+  assert.deepEqual(Object.keys(WR.readHostState(k.host, now).state.keys), keysBefore, 'no key created for another shape');
+  const cap = WR.effectiveBudgets(WR.loadRuleSet()).attemptsPerKeyPerDay;
+  const N = cap + 3;
+  for (let i = 0; i < N; i++) WL.recordLanding('http://rest.test/a/b', { kind: 'cooldown', until }, now + i);
+  const st = WR.readHostState(k.host, now + N).state.keys[k.shape];
+  assert.equal(st.attempts.length, 0, 'no budget spent');
+  assert.equal(st.cooldownUntil, until, 'the rest is not moved');
+  assert.equal(st.lastClass, 'fingerprint', 'the class is not touched');
+  // Visible in wall_rules list (wallHosts rows).
+  const row = WL.wallHosts(now + N).find((h) => h.host === k.host).keys.find((x) => x.shape === k.shape);
+  assert.equal(row.landings24h, N);
+  // After the rest ends, the key's own next render is not spent by the landings.
+  assert.equal(WL.reserveRender(k.host, k.shape, until + 1000, cap), 'ok');
+});
+
+/**
+ * O10 bound (the user's decision): a redirect onto a stopped or resting key is stopped at
+ * the first request there; 1 request in practice; at most 3 measured when the blocked
+ * server answers within ~10 ms (in-key redirect chain); never loops. Measured over 20 runs
+ * each (botwall-o10 OUTPUT-S1b): at 0 ms a page with sub-resources got 1-3 and an in-key
+ * redirect 2 in most runs; at 2-10 ms an in-key redirect still 2 in 6 of 20; from 20 ms up
+ * always 1. Asserted here where it is deterministic: a key answering after 50 ms gets
+ * exactly 1. One server, two host names: the asked page on 127.0.0.1, the key on localhost;
+ * every request whose Host is localhost is counted (a favicon included), read after the
+ * slow answer.
+ */
+async function boundSite(t) {
+  freshWalls();
+  const box = { hits: [] };
+  const SUB = '<img src="/s/i.png"><script src="/s/s.js"></script><script>fetch("/s/f").catch(()=>{})</script>';
+  const page = (title) => `<html><head><title>${title}</title></head><body><h1>${title}</h1>${SUB}<p>${'Words enough to read as an article. '.repeat(12)}</p></body></html>`;
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    if ((req.headers.host ?? '').startsWith('localhost')) {
+      box.hits.push(u.pathname);
+      const go = () => {
+        if (u.pathname === '/s/r1') return res.writeHead(301, { location: `/s/r2${u.search}` }).end();
+        // An endless in-key chain: /s/loop?i=n -> /s/loop?i=n+1 -> ...
+        if (u.pathname === '/s/loop') return res.writeHead(301, { location: `/s/loop?i=${Number(u.searchParams.get('i') ?? 0) + 1}` }).end();
+        res.writeHead(200, { 'content-type': u.pathname.endsWith('.js') ? 'text/javascript' : 'text/html' }).end(u.pathname.endsWith('.js') ? 'fetch("/s/g")' : page('Stopped'));
+      };
+      const ms = Number(u.searchParams.get('ms') ?? 0);
+      return ms ? setTimeout(go, ms) : go();
+    }
+    const to = { '/a-sub': '/s/page', '/a-inkey': '/s/r1', '/a-loop': '/s/loop' }[u.pathname];
+    if (to) return res.writeHead(301, { location: `http://localhost:${srv.address().port}${to}${u.search}` }).end();
+    res.writeHead(200, { 'content-type': 'text/html' }).end(page('Asked'));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const P = srv.address().port;
+  t.after(async () => {
+    srv.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  const k = WL.wallKeyOf(`http://localhost:${P}/s/page`);
+  const seams = { notify: () => {}, sleep: async () => {} };
+  let n = 0;
+  const read = async (c, ms) => {
+    box.hits = [];
+    const r = await fetchUrl({ url: `http://127.0.0.1:${P}/${c}?n=${n++}&ms=${ms}` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+    await new Promise((res) => setTimeout(res, ms + 400));
+    return { r, hits: [...box.hits] };
+  };
+  return { k, read };
+}
+
+for (const kind of ['cooldown', 'exhausted']) {
+  test(`O10: a redirect onto a${kind === 'exhausted' ? 'n exhausted' : ' resting'} key answering after 50 ms gets exactly 1 request: a page with sub-resources, and a redirect inside the key`, { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+    const { k, read } = await boundSite(t);
+    if (kind === 'exhausted') WL.setExhausted(k.host, k.shape, Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
+    else WL.setCooldown(k.host, k.shape, Date.now(), Date.now() + 3_600_000, 'fingerprint');
+    for (const [c, first] of [['a-sub', '/s/page'], ['a-inkey', '/s/r1']]) {
+      const { r, hits } = await read(c, 50);
+      assert.equal(r.wallState, kind, `${c}: that key's own result`);
+      assert.deepEqual(hits, [first], `${c}: exactly the first request reached the key`);
+    }
+  });
+}
+
+test('O10: an endless redirect chain inside a resting key answering at once: at most 3 requests, and the render stops (never loops)', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { k, read } = await boundSite(t);
+  WL.setCooldown(k.host, k.shape, Date.now(), Date.now() + 3_600_000, 'fingerprint');
+  const { r, hits } = await read('a-loop', 0);
+  assert.equal(r.wallState, 'cooldown', 'that key\'s own result');
+  assert.ok(hits.length >= 1 && hits.length <= 3, `at most 3 requests (got ${hits.length}: ${hits.join(' ')})`);
+  t.diagnostic(`requests to the key: ${hits.length}`);
 });
 
 /**
@@ -2020,22 +2139,48 @@ try{window.open("${S}/s/popup")}catch(e){}try{window.open("/redir/popup")}catch(
     );
   /** Late channels (a service worker's install, a keepalive at close) get a moment to try. */
   const settle = () => new Promise((r) => setTimeout(r, 1500));
+  stoppedOrigin = S;
   return { A, S, O, sHost, port, stopped, other, site, snapshot, settle, walls };
+}
+
+/**
+ * O10 S1c accepted gaps (measured; src/stop-guard.ts header): with no Fetch and no route,
+ * these reach a stopped key, each at most once per render, never in a loop: a same-site
+ * frame's document and a popup's page (navigations, which a block list never blocks), a
+ * dedicated worker's requests and a service worker's install fetch (their targets' block
+ * lists do not hold them), and a keepalive fetch sent as the page is left.
+ */
+const GAP_PATHS = ['/s/same-site-frame', '/s/popup', '/s/via-redirect-popup', '/s/dedicated-worker', '/s/via-redirect-dedicated-worker', '/s/service-worker', '/s/keepalive'];
+/**
+ * The stopped listener also serves keys that are open: a popup's page (a gap) makes Chrome
+ * ask its origin for `/favicon.ico`, whose key (`/favicon.ico/`) is not the stopped `/s/`
+ * (measured in the full file, where the popup lives long enough). Only a request whose own
+ * key gateFor stops is judged here; every other one must be on an open key.
+ */
+let stoppedOrigin;
+const onStoppedKey = (u) => ['exhausted', 'policy'].includes(WL.gateFor(`${stoppedOrigin}${u}`, Date.now(), WR.loadRuleSet(), WL.fingerprintKey(WR.loadRuleSet())).kind);
+function onlyGaps(urls, label) {
+  for (const u of urls.filter((x) => !onStoppedKey(x))) assert.ok(!u.startsWith('/s/'), `${label}: ${u} is on the stopped key's shape`);
+  urls = urls.filter(onStoppedKey);
+  for (const u of urls) assert.ok(GAP_PATHS.includes(u), `${label}: ${u} reached the stopped key and is no accepted gap`);
+  for (const g of GAP_PATHS) assert.ok(urls.filter((u) => u === g).length <= 1, `${label}: ${g} at most once per render`);
 }
 
 const STOPPED_NOTE = /\d+ requests? this page made to a host and kind of path web_fetch has stopped for (was|were) not sent; parts of the page may be missing\./;
 
-test('O9: no request of a web_fetch render reaches a stopped key: every channel, every caller tier, nothing written, the note only when the page changed', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+test('O9, O10: no request of a web_fetch render reaches a stopped key but the accepted gaps (once each): every channel, every caller tier, nothing written, the note only when the page changed', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
   const site = await stoppedKeySite(t);
   const { A, stopped, other, snapshot, settle } = site;
 
-  await t.test('an exhausted key: 0 connections from image, frames (same-site and cross-site), fetch, XHR, a redirect, a dedicated and a service worker, a beacon, a keepalive at close and popups', async () => {
+  await t.test('an exhausted key: 0 requests from image, a cross-site frame\'s own requests, fetch, XHR, a redirect, a beacon; the accepted gaps once each', async (st) => {
     const before = snapshot();
+    const n0 = stopped.urls.length;
     const r = await fetchUrl({ url: `${A}/all` }, { trust: 'stdio' });
     await settle();
     assert.equal(r.fetchStatus, 'ok', r.error);
     assert.match(r.text, /Registry row/);
-    assert.deepEqual(stopped.urls, [], 'no request reached the stopped listener');
+    onlyGaps(stopped.urls.slice(n0), 'all');
+    st.diagnostic(`accepted gaps that reached the key: ${stopped.urls.slice(n0).sort().join(' ') || '(none)'}`);
     assert.match(r.note ?? '', STOPPED_NOTE, 'a blocked frame, fetch and script changed the page');
     assert.doesNotMatch(r.note ?? '', /127\.0\.0\.1|localhost/, 'no page-chosen host in server text');
     assert.deepEqual(snapshot(), before, 'a blocked request writes nothing, on either key');
@@ -2044,28 +2189,32 @@ test('O9: no request of a web_fetch render reaches a stopped key: every channel,
   });
 
   await t.test('a page a stop left unchanged (an image only) carries no note; nor is a noted page cached', async () => {
+    const n0 = stopped.urls.length;
     const r = await fetchUrl({ url: `${A}/img-only` }, { trust: 'stdio' });
     assert.equal(r.fetchStatus, 'ok');
     assert.doesNotMatch(r.note ?? '', STOPPED_NOTE);
-    assert.deepEqual(stopped.urls, []);
+    assert.deepEqual(stopped.urls.slice(n0).filter(onStoppedKey), []);
     const hits = site.site.hits.filter((u) => u === '/all').length;
+    const n1 = stopped.urls.length;
     await fetchUrl({ url: `${A}/all` }, { trust: 'stdio' });
     assert.equal(site.site.hits.filter((u) => u === '/all').length, hits + 1, 'rendered again, not served from the cache');
     await settle();
-    assert.deepEqual(stopped.urls, []);
+    onlyGaps(stopped.urls.slice(n1), 'all again');
   });
 
   await t.test('an untrusted caller\'s read and a policy key from a user rule are held to it too', async () => {
+    const n0 = stopped.urls.length;
     const r = await fetchUrl({ url: `${A}/all?cloud` }, { trust: 'cloud' });
     await settle();
     assert.equal(r.fetchStatus, 'ok', r.error);
-    assert.deepEqual(stopped.urls, []);
+    onlyGaps(stopped.urls.slice(n0), 'untrusted');
     fs.mkdirSync(site.walls, { recursive: true });
     fs.writeFileSync(path.join(site.walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { paths: [{ match: '/p/**', class: 'policy' }] } } }));
     try {
+      const n1 = stopped.urls.length;
       const p = await fetchUrl({ url: `${A}/policy` }, { trust: 'stdio' });
       assert.equal(p.fetchStatus, 'ok', p.error);
-      assert.deepEqual(stopped.urls, []);
+      assert.deepEqual(stopped.urls.slice(n1).filter(onStoppedKey), []);
       assert.match(p.note ?? '', STOPPED_NOTE);
     } finally {
       fs.rmSync(path.join(site.walls, 'rules.json'), { force: true });
@@ -2077,40 +2226,44 @@ test('O9: no request of a web_fetch render reaches a stopped key: every channel,
     WL.setExhausted(`127.0.0.1:${site.port}`, '/sess/', Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
     fs.writeFileSync(path.join(sessions, 'o9sess.json'), JSON.stringify({ cookies: [], origins: [] }), { mode: 0o600 });
     const before = snapshot();
+    const n0 = stopped.urls.length;
     const r = await fetchUrl({ url: `${A}/sess/page`, session: 'o9sess' }, { trust: 'stdio' });
     await settle();
     assert.equal(r.fetchStatus, 'ok', r.error);
     assert.match(r.text, /Registry row/);
     assert.ok(site.site.hits.includes('/sess/page'));
-    assert.deepEqual(stopped.urls, []);
+    assert.deepEqual(stopped.urls.slice(n0).filter(onStoppedKey), []);
     assert.match(r.note ?? '', STOPPED_NOTE);
     assert.deepEqual(snapshot(), before, 'nothing written for either key');
   });
 
   // A shared worker's own requests are NOT covered (O9 accepted gap, measured C2): it is no
   // child of the page's target, and attaching it once created is after its first fetch.
-  await t.test('another target\'s own requests: a redirect hop inside a cross-site frame is paused in that frame\'s target', async () => {
+  await t.test('another target\'s own requests: a redirect hop inside a cross-site frame is blocked in that frame\'s target', async () => {
+    const n0 = stopped.urls.length;
     const r = await fetchUrl({ url: `${A}/hops` }, { trust: 'stdio' });
     await settle();
     assert.equal(r.fetchStatus, 'ok', r.error);
     assert.ok(site.site.hits.includes('/redir/oopif-img'), 'the frame\'s first hop was sent (open host)');
-    assert.deepEqual(stopped.urls, []);
+    assert.deepEqual(stopped.urls.slice(n0).filter(onStoppedKey), []);
   });
 
   // A store key is host + port + path shape. Chrome may open a bare TCP connection to a
   // navigation's origin before its request exists (a preconnect: no path, no request bytes),
   // which no key can judge; it is reported, not asserted (engineering-lead, O9 B1). What
   // is asserted is that no HTTP request reached the stopped key over the whole parent.
-  await t.test('over every read above, no HTTP request reached the stopped key; bare preconnects are reported', async (st) => {
+  await t.test('over every read above, only accepted gaps reached the stopped key; bare preconnects are reported', async (st) => {
     await settle();
-    assert.deepEqual(stopped.urls, []);
+    for (const u of stopped.urls.filter(onStoppedKey)) assert.ok(GAP_PATHS.includes(u), `${u} is no accepted gap`);
+    st.diagnostic(`requests to open keys of the stopped listener (a popup's favicon): ${stopped.urls.filter((u) => !onStoppedKey(u)).join(' ') || '(none)'}`);
     st.diagnostic(`bare TCP connections to the stopped listener (preconnects, no request bytes): ${stopped.conns}`);
   });
 
   await t.test('key precision: another path shape on the stopped host and the same path on another port still load', async () => {
+    const n0 = stopped.urls.length;
     const r = await fetchUrl({ url: `${A}/precise` }, { trust: 'stdio' });
     assert.equal(r.fetchStatus, 'ok');
-    assert.deepEqual(stopped.urls, ['/o/sibling']);
+    assert.deepEqual(stopped.urls.slice(n0), ['/o/sibling']);
     assert.deepEqual(other.hits, ['/s/other-port']);
     assert.doesNotMatch(r.note ?? '', STOPPED_NOTE);
   });
@@ -2158,10 +2311,10 @@ test('O9 F5, F6: a verdict is never shared across letter case, and a redirect to
   assert.equal(b.fetchStatus, 'ok', b.error);
   assert.ok(hits.includes('/CASEB/x'), 'the open upper-case path was sent');
   assert.deepEqual(hits.filter((u) => u.startsWith('/caseb/')), [], 'the stopped lower-case path got nothing');
-  // F6: asked /x6/y (open) redirects to /X6/y, which a rule stops: the hop is not sent.
+  // F6: asked /x6/y (open) redirects to /X6/y, which a rule stops: the render stops at that hop (O10: at most that one request).
   const r = await fetchUrl({ url: `${A}/x6/y` }, { trust: 'stdio' });
   assert.ok(hits.includes('/x6/y'), 'the asked path was read');
-  assert.deepEqual(hits.filter((u) => u.startsWith('/X6/')), [], 'the redirect hop to the stopped case was not sent');
+  assert.ok(hits.filter((u) => u.startsWith('/X6/')).length <= 1, 'the render stopped at the redirect hop to the stopped case');
   assert.equal(r.wallState, 'policy', 'the result is the stopped key\'s');
 });
 
@@ -2180,7 +2333,112 @@ test('O9 F4: a page that looks like a wall and also loaded a stopped key still e
   const again = await fetchUrl({ url: `${A}/w4/page` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
   assert.ok(again.wallState === 'exhausted' || again.wallState === 'cooldown', JSON.stringify(again.wallState));
   assert.equal(askedHits(), sent, 'a read after the end sends nothing');
-  assert.deepEqual(stopped.urls, [], 'the stopped key got nothing on any rung');
+  for (const u of stopped.urls.filter(onStoppedKey)) assert.ok(GAP_PATHS.includes(u), `${u} is no accepted gap`);
+});
+
+/**
+ * O10 S1c: the stop guard's block patterns (stoppedPatterns) cover every URL gateFor stops,
+ * over the host spellings and ports gateFor treats as one key, and miss only the named gaps.
+ * Matched by Chrome's own URLPattern, the parser setBlockedURLs uses.
+ */
+test('O10: stoppedPatterns covers every URL gateFor stops (property over a URL set); the named misses and over-blocks are as documented', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { stoppedPatterns } = await import('../dist/stop-guard.js');
+  const { getStealthContext, useStealthContext } = await import('../dist/browser.js');
+  const walls = freshWalls();
+  t.after(async () => {
+    // The legacy record file lives in the sessions dir, not the walls dir: remove what this test wrote.
+    fs.rmSync(refusalsPath(), { force: true });
+    await closeBrowser();
+    freshWalls();
+  });
+  assert.equal(fs.existsSync(refusalsPath()), false, 'no legacy record file before this test');
+  const now = Date.now();
+  const fp = WL.fingerprintKey(WR.loadRuleSet());
+  WL.setExhausted('stop.test:8080', '/s/', now, fp, 'fingerprint', 'attempts-spent');
+  WL.setExhausted('data.test', '*.json', now, fp, 'fingerprint', 'attempts-spent');
+  WL.setExhausted('127.0.0.1:9', '/v4/', now, fp, 'fingerprint', 'attempts-spent');
+  WL.setPolicy('https://pol.test/r/private/x', now, fp);
+  WL.setCooldown('rest.test', '/c/', now, now + 3_600_000, 'fingerprint');
+  writeLegacy({ 'leg.test /old/': now });
+  fs.mkdirSync(walls, { recursive: true });
+  fs.writeFileSync(path.join(walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: {
+    'ruled.test': { class: 'policy' },
+    '*.sub.test': { class: 'policy' },
+    'glob.test': { paths: [{ match: '/a/**/z', class: 'policy' }, { match: '/q/*.txt', class: 'policy' }] },
+  } }));
+  const set = WR.loadRuleSet();
+  const patterns = stoppedPatterns(Date.now(), set);
+  const release = useStealthContext();
+  const page = await (await getStealthContext()).newPage();
+  const matches = (urls) => page.evaluate(([ps, us]) => us.map((u) => ps.some((p) => new URLPattern(p).test(u))), [patterns, urls]);
+  const urls = [
+    'http://stop.test:8080/s', 'http://stop.test:8080/s/', 'https://stop.test:8080/s/a/b?q=1#h', 'http://stop.test.:8080/s/x',
+    'http://stop.test/s/x', 'http://stop.test:8081/s/x', 'http://stop.test:8080/t/x', 'http://stop.test:8080/sx/y',
+    'https://data.test/r/mcp/search.json?q=hiring%20OR%20paid&sort=new', 'https://data.test/a.json/', 'https://data.test/r/forhire/new/', 'https://data.test/feed.xml',
+    'http://127.0.0.1:9/v4/x', 'http://[::ffff:7f00:1]:9/v4/x',
+    'https://pol.test/r/private/x', 'https://pol.test/r/private', 'https://pol.test/r/public/x',
+    'https://rest.test/c/x',
+    'http://leg.test/old/x', 'http://leg.test:3000/old/x', 'http://leg.test/new/x',
+    'https://ruled.test/', 'https://ruled.test:444/x/y', 'https://a.sub.test/x', 'https://sub.test/x',
+    'https://glob.test/a/z', 'https://glob.test/a/b/c/z', 'https://glob.test/q/n.txt', 'https://glob.test/a/y',
+  ];
+  const got = await matches(urls);
+  const stopped = (u) => ['exhausted', 'policy'].includes(WL.gateFor(u, Date.now(), set, fp).kind);
+  for (const [i, u] of urls.entries()) {
+    if (stopped(u)) assert.ok(got[i], `gateFor stops ${u}: a pattern must cover it`);
+  }
+  // What is open and must stay open (the live case (b): forhire on a host whose .json key is exhausted).
+  const open = { 'https://data.test/r/forhire/new/': false, 'https://rest.test/c/x': false, 'http://stop.test:8081/s/x': false, 'http://stop.test:8080/t/x': false, 'https://pol.test/r/public/x': false, 'https://sub.test/x': false, 'http://leg.test/new/x': false };
+  for (const [u, want] of Object.entries(open)) assert.equal(got[urls.indexOf(u)], want, `${u} is not blocked`);
+  // Named misses (src/stop-guard.ts header): letter case, a doubled slash, a percent-encoded path.
+  const [upper, dbl, pct] = await matches(['http://stop.test:8080/S/x', 'http://stop.test:8080//s/x', 'http://stop.test:8080/%73/x']);
+  assert.ok(stopped('http://stop.test:8080/S/x') && !upper, 'named miss: gateFor lowercases the shape, a pattern cannot');
+  assert.ok(stopped('http://stop.test:8080//s/x') && !dbl, 'named miss: a doubled slash');
+  assert.equal(pct, false, 'named miss: a percent-encoded path is matched as sent');
+  // A named over-block: a /s/ key's pattern also covers /s/x.json, whose own key is *.json.
+  const [over] = await matches(['http://stop.test:8080/s/x.json']);
+  assert.ok(!stopped('http://stop.test:8080/s/x.json') && over, 'named over-block: /s/x.json');
+  t.diagnostic(`${patterns.length} patterns`);
+  await page.close();
+  release();
+});
+
+/**
+ * O10 S1c, the live case (b) with a local stand-in: forhire reads while the same host's
+ * search.json key is exhausted, and that key's requests from the forhire page are blocked.
+ */
+test('O10: a page of an open key reads while another key of the same host is exhausted (forhire vs search.json); that key gets no request from it', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  freshWalls();
+  const hits = [];
+  const srv = http.createServer((req, res) => {
+    hits.push(req.url);
+    if (req.url.startsWith('/r/forhire/new')) {
+      return res.writeHead(200, { 'content-type': 'text/html' }).end(
+        `<html><head><title>forhire</title></head><body><h1>For hire</h1><p>${'Post row with enough words to read as an article. '.repeat(12)}</p>` +
+          '<img src="/r/forhire/i.png"><script>fetch("/r/mcp/search.json?q=x").catch(()=>{})</script></body></html>',
+      );
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const H = `http://localhost:${srv.address().port}`;
+  t.after(async () => {
+    srv.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  const search = `${H}/r/mcp/search.json?q=hiring%20OR%20freelance%20OR%20bounty%20OR%20paid&restrict_sr=1&sort=new`;
+  const k = WL.wallKeyOf(search);
+  assert.equal(k.shape, '*.json', 'search.json is the host-wide .json key');
+  WL.setExhausted(k.host, k.shape, Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
+  const r = await fetchUrl({ url: `${H}/r/forhire/new/` }, { trust: 'stdio' });
+  await new Promise((res) => setTimeout(res, 500));
+  assert.equal(r.fetchStatus, 'ok', r.error);
+  assert.match(r.text, /Post row/);
+  assert.ok(hits.includes('/r/forhire/i.png'), 'the page\'s own image loaded');
+  assert.deepEqual(hits.filter((u) => u.includes('.json')), [], 'the exhausted .json key got nothing');
+  const s2 = await fetchUrl({ url: search }, { trust: 'stdio' });
+  assert.equal(s2.wallState, 'exhausted', 'search.json itself still ends exhausted');
 });
 
 test('O9: anyStopped is true whenever a policy wall rule exists (host-wide or a path), with no until, and false with none', async () => {
@@ -2200,7 +2458,7 @@ test('O9: anyStopped is true whenever a policy wall rule exists (host-wide or a 
   }
 });
 
-test('O9: with no stopped key in the store a render is not routed, so the headers a site sees are unchanged; a guarded render\'s route is removed after it', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+test('O9, O10: a guarded render sends the headers an unguarded one does (no route, so no cache cost), before and after a guard', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
   freshWalls();
   const seen = {};
   const srv = http.createServer((req, res) => {
@@ -2226,7 +2484,9 @@ test('O9: with no stopped key in the store a render is not routed, so the header
   const guarded = await fetchUrl({ url: `${E}/guarded` }, { trust: 'stdio' });
   assert.equal(guarded.fetchStatus, 'ok', guarded.error);
   const h1 = seen['/guarded'];
-  t.diagnostic(`guarded render, headers added: ${Object.keys(h1).filter((k) => !(k in h0)).map((k) => `${k}: ${h1[k]}`).join('; ') || '(none)'}`);
+  assert.equal(h1.pragma, undefined, 'no Pragma on a guarded render');
+  assert.equal(h1['cache-control'], undefined, 'no Cache-Control on a guarded render');
+  assert.equal(names(h1), names(h0), 'a guarded render: the same header names as an unguarded one');
   // The store is clear again: the next render on the same shared context is unrouted, headers as the first.
   freshWalls();
   const after = await fetchUrl({ url: `${E}/after` }, { trust: 'stdio' });
