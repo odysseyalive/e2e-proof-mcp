@@ -1573,3 +1573,40 @@ test('web_fetch window marker (O5): a window held by another process opens none 
   assert.match(opened.error, /closed before the wall cleared/);
   assert.equal(fs.existsSync(WR.windowMarkerPath(host)), false, 'the marker goes when the window ends');
 });
+
+// O3 security re-review carry-over: a cancel during the pacing wait INSIDE the ladder
+// loop (after a rung's render was reserved) gives that reservation back and sends nothing.
+test('web_fetch (O5, carry-over from O3): cancelling during the in-loop pacing wait releases the rung\'s reserved render', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const wall = await startWallServer();
+  t.after(async () => {
+    await wall.close();
+    await closeBrowser();
+  });
+  freshWalls();
+  const key = new URL(wall.base).host;
+  const ac = new AbortController();
+  let sleeps = 0;
+  let attemptsAtSleep;
+  const seams = {
+    notify: () => {},
+    // The gpu rung is made available so the loop has a rung to reserve and pace before.
+    rungAvailable: (id) => (id === 'gpu' ? true : undefined),
+    sleep: async () => {
+      sleeps++;
+      attemptsAtSleep = WR.readHostState(key, Date.now()).state.keys['/always-cx/'].attempts.length;
+      ac.abort();
+    },
+  };
+  let windows = 0;
+  const r = await fetchUrl({ url: `${wall.base}/always-cx/a` }, { trust: 'stdio', signal: ac.signal }, async () => {
+    windows++;
+    return { ok: false };
+  }, seams);
+  assert.equal(sleeps, 1, 'one pacing wait, inside the loop');
+  assert.equal(attemptsAtSleep, 2, 'the first render and the rung\'s reservation are counted during the wait');
+  assert.equal(r.fetchStatus, 'blocked');
+  assert.match(r.error, /cancelled while it waited between renders/);
+  assert.equal(WR.readHostState(key, Date.now()).state.keys['/always-cx/'].attempts.length, 1, 'the rung\'s reservation is given back');
+  assert.equal(wall.hitsOn('/always-cx/'), 1, 'nothing sent after the cancel');
+  assert.equal(windows, 0);
+});
