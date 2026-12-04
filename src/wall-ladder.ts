@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 
 import { WALL_VENDOR_LABELS } from './extract.js';
 import { BROWSER_CHANNEL, CHROME_MAJOR } from './stealth.js';
-import { legacyRefusalAt, REFUSAL_TTL_MS, refusalKey } from './wall-refusals.js';
+import { legacyRefusalAt, REFUSAL_TTL_MS, refusalKey, type RefusalKey } from './wall-refusals.js';
 import {
   DAY_MS,
   effectiveRule,
@@ -85,6 +85,18 @@ export function fingerprintKey(set: RuleSet): string {
 }
 
 /**
+ * The learned store's key: refusalKey's host and path shape, with the port when it is
+ * not the scheme's default. A dev server that walls on one port never locks another.
+ * (The legacy record, read only, stays keyed by hostname as it was written.)
+ */
+export function wallKeyOf(url: string): RefusalKey | undefined {
+  const key = refusalKey(url);
+  if (!key) return undefined;
+  const port = new URL(url).port;
+  return port ? { host: `${key.host}:${port}`, shape: key.shape } : key;
+}
+
+/**
  * The shape a learned `policy` is kept under (the O2 review's 3g). A data path keeps
  * refusalKey's host-wide `*.<ext>`: a bot manager refuses those wholesale. Any other
  * path is narrowed to its first two segments, so one refused page (a private
@@ -102,7 +114,7 @@ export function policyShape(url: string): string | undefined {
 export type Gate =
   | { kind: 'policy'; source: 'rule' | 'learned' | 'legacy'; advice?: AdviceId }
   | { kind: 'exhausted'; exhausted: Exhausted }
-  | { kind: 'cooldown'; until: number; cls?: WallClass }
+  | { kind: 'cooldown'; until: number; cls?: WallClass; noWindow?: boolean }
   /** `known`: this key has walled before (it has state); `corrupt`: its file could not be read. */
   | { kind: 'open'; known: boolean; corrupt: boolean; winner?: RungId };
 
@@ -112,7 +124,7 @@ export type Gate =
  * shipped `class: "policy"` is a policy whatever was learned.
  */
 export function gateFor(url: string, now: number, set: RuleSet, fp: string): Gate {
-  const key = refusalKey(url);
+  const key = wallKeyOf(url);
   if (!key) return { kind: 'open', known: false, corrupt: false };
   const rule = effectiveRule(set, url);
   if (rule.class === 'policy') return { kind: 'policy', source: 'rule', advice: rule.advice };
@@ -128,7 +140,9 @@ export function gateFor(url: string, now: number, set: RuleSet, fp: string): Gat
     if (p && p.since <= now && now < p.until && p.fp === fp) return { kind: 'policy', source: 'learned' };
     if (legacyRefusalAt(url, now) !== undefined) return { kind: 'policy', source: 'legacy' };
   }
-  if (k?.cooldownUntil !== undefined && now < k.cooldownUntil) return { kind: 'cooldown', until: k.cooldownUntil, cls: k.lastClass };
+  if (k?.cooldownUntil !== undefined && now < k.cooldownUntil) {
+    return { kind: 'cooldown', until: k.cooldownUntil, cls: k.lastClass, noWindow: k.failedPassAt !== undefined };
+  }
   const w = k?.winner;
   return {
     kind: 'open',
@@ -262,9 +276,30 @@ export function rateCooldownMs(retryAfter: string | undefined, now: number): num
   return Math.min(MAX_RATE_COOLDOWN_MS, Math.max(MIN_RATE_COOLDOWN_MS, ms));
 }
 
+/**
+ * A full pass failed and no window is possible (no display). The first time, the key
+ * rests for `cooldownMs` and 'rest' is returned; a second failed pass after that rest
+ * returns 'exhaust'. Fails closed: a store that cannot be written exhausts.
+ */
+export function failedPassNoWindow(host: string, shape: string, now: number, cooldownMs: number): { next: 'rest'; until: number } | { next: 'exhaust' } {
+  const r = updateHostState(
+    host,
+    now,
+    (s) => {
+      const k = (s.keys[shape] ??= emptyKeyState());
+      if (k.failedPassAt !== undefined && k.failedPassAt < now) return { next: 'exhaust' as const };
+      k.failedPassAt = now;
+      k.cooldownUntil = now + cooldownMs;
+      return { next: 'rest' as const, until: now + cooldownMs };
+    },
+    WALL_VENDOR_LABELS,
+  );
+  return r.ok ? r.value : { next: 'exhaust' };
+}
+
 /** The real Chrome was refused too: this kind of path is the site's policy, for a week. */
 export function setPolicy(url: string, now: number, fp: string): void {
-  const key = refusalKey(url);
+  const key = wallKeyOf(url);
   const shape = policyShape(url);
   if (!key || !shape) return;
   updateHostState(

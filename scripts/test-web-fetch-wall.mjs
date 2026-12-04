@@ -598,7 +598,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
       assert.equal(r.wallState, undefined);
     }
     assert.equal(solves, 1);
-    const k = WR.readHostState('127.0.0.1', Date.now()).state.keys['/k1/'];
+    const k = WR.readHostState(new URL(base).host, Date.now()).state.keys['/k1/'];
     assert.equal(k.attempts.length, 1, 'only the walled render is counted');
     assert.equal(k.winner.rung, 'baseline', 'the rung that rendered, never a human rung');
     assert.ok(walls);
@@ -692,7 +692,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.match(r.error, /remembered/);
     assert.equal(r.wallState, 'exhausted');
     // Written by host and shape, never the query; and never to the legacy record.
-    const stored = JSON.parse(fs.readFileSync(WR.learnedPath('127.0.0.1'), 'utf8'));
+    const stored = JSON.parse(fs.readFileSync(WR.learnedPath(new URL(base).host), 'utf8'));
     assert.equal(stored.keys['*.json'].exhausted.reason, 'solved-still-walled');
     assert.doesNotMatch(JSON.stringify(stored), /search|q=/);
     assert.equal(fs.existsSync(refusalsPath()), false, 'the legacy record is never written');
@@ -901,13 +901,13 @@ test('web_fetch: a window whose real Chrome is refused too is a learned policy a
   assert.equal(limited.fetchStatus, 'blocked');
   assert.match(limited.error, /HTTP 429/);
   assert.equal(limited.wallState, 'cooldown');
-  assert.equal(WR.readHostState('127.0.0.1', Date.now()).state.keys['*.json'].policy, undefined, 'a 429 writes no policy');
+  assert.equal(WR.readHostState(new URL(wall.base).host, Date.now()).state.keys['*.json'].policy, undefined, 'a 429 writes no policy');
   // A window whose real Chrome got a 429: rested a minute, never a policy.
   const odd = await fetchUrl({ url: `${wall.base}/odd-title/a` }, { trust: 'stdio' }, window('rate-limited'), seams);
   assert.equal(windows, 1);
   assert.equal(odd.fetchStatus, 'blocked');
   assert.match(odd.error, /No refusal was remembered/);
-  assert.equal(WR.readHostState('127.0.0.1', Date.now()).state.keys['/odd-title/'].policy, undefined);
+  assert.equal(WR.readHostState(new URL(wall.base).host, Date.now()).state.keys['/odd-title/'].policy, undefined);
 
   freshWalls();
   const refused = await fetchUrl({ url: `${wall.base}/policy/r/mcp/search.json?q=a` }, { trust: 'stdio' }, window('blocked'), seams);
@@ -917,7 +917,7 @@ test('web_fetch: a window whose real Chrome is refused too is a learned policy a
   // Fixture (i)'s other half: never "solved, then refused", which is a different story.
   assert.doesNotMatch(refused.error, /clearance was saved|headless browser was refused again/);
   assert.doesNotMatch(refused.error, /https?:|127\.0\.0\.1|network security/, 'constant text, nothing from the page or URL');
-  assert.ok(WR.readHostState('127.0.0.1', Date.now()).state.keys['*.json'].policy, 'learned by host and shape');
+  assert.ok(WR.readHostState(new URL(wall.base).host, Date.now()).state.keys['*.json'].policy, 'learned by host and shape');
   // A new run (a fresh module): the learned policy on disk alone stops the window, and the request.
   const fresh = await import('../dist/tools/web-fetch.js?policy-json-run');
   const sent = wall.hitsOn('/policy/');
@@ -996,6 +996,27 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.doesNotMatch(last.error, /wall_report|always-2|https?:/, 'names no tool that does not exist, and no path');
     assert.match(last.searchQuery, /^"?[^/?]*127\.0\.0\.1 headless Chrome Playwright/);
     assert.doesNotMatch(last.searchQuery, /always|\//);
+    assert.doesNotMatch(last.searchQuery, /:\d/, 'the hostname only, never the port');
+    // The manual reset until O6: the key's own file, relative to the config dir, never a home path.
+    const port = new URL(wall.base).port;
+    assert.ok(last.error.includes(`delete walls/learned/127.0.0.1_${port}.json under the e2e-proof-mcp config dir.`), last.error);
+    for (const home of [os.homedir(), process.env.HOME, sessions, walls2].filter(Boolean)) assert.ok(!last.error.includes(home), `no ${home}`);
+    assert.ok(fs.existsSync(path.join(walls2, 'learned', `127.0.0.1_${port}.json`)), 'the file the sentence names');
+  });
+
+  await t.test('the key carries the port: a wall exhausted on one port never locks another', async () => {
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const other = await startWallServer();
+    try {
+      windows = 0;
+      const r = await fetchUrl({ url: `${other.base}/always-2/a` }, ctx, async () => ({ name: '', path: '', capturedAt: '', mode: 'challenge', ok: false }), seams(t0 + 50));
+      assert.equal(other.hitsOn('/always-2/'), 1, 'the request is sent on the other port');
+      assert.notEqual(r.error, last.error);
+      assert.ok(fs.existsSync(WR.learnedPath(new URL(other.base).host)));
+      assert.notEqual(WR.learnedPath(new URL(other.base).host), WR.learnedPath(new URL(wall.base).host));
+    } finally {
+      await other.close();
+    }
   });
 
   await t.test('carry-over (i): a 403 "access denied" window that never clears is bounded: 2 windows, then exhausted', async () => {
@@ -1046,7 +1067,7 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     for (let i = 0; i < 6; i++) await fetchUrl({ url: `${wall.base}/always-4/c` }, ctx, opener, seams(t0 + i));
     assert.ok(windows <= budgets.windowsPerHostPerDay, `windows ${windows}`);
     assert.ok(wall.hitsOn('/always-4/') <= budgets.attemptsPerKeyPerDay);
-    const st = WR.readHostState('127.0.0.1', t0 + 10).state;
+    const st = WR.readHostState(new URL(wall.base).host, t0 + 10).state;
     assert.ok(st.windows.length <= budgets.windowsPerHostPerDay);
     assert.ok(st.keys['/always-4/'].attempts.length <= budgets.attemptsPerKeyPerDay);
   });
@@ -1075,14 +1096,14 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     freshWalls();
     windows = 0;
     fs.mkdirSync(WR.learnedDir(), { recursive: true });
-    fs.writeFileSync(WR.learnedPath('127.0.0.1'), '{"schema":1,');
+    fs.writeFileSync(WR.learnedPath(new URL(wall.base).host), '{"schema":1,');
     for (let i = 0; i < 3; i++) {
       const r = await fetchUrl({ url: `${wall.base}/always-6/a` }, ctx, opener, seams(t0 + i));
       assert.equal(r.fetchStatus, 'blocked');
       assert.match(r.error, /could not be read, so no window opens/);
     }
     assert.equal(windows, 0);
-    assert.equal(fs.readFileSync(WR.learnedPath('127.0.0.1'), 'utf8'), '{"schema":1,', 'nothing written over it');
+    assert.equal(fs.readFileSync(WR.learnedPath(new URL(wall.base).host), 'utf8'), '{"schema":1,', 'nothing written over it');
   });
 
   await t.test('7. a 429 with Retry-After: 120 sends nothing before clock + 120 s, and opens no window', async () => {
@@ -1121,19 +1142,36 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.match(first.error, /session_login/);
   });
 
-  await t.test('no display: a fingerprint wall is exhausted at once; twenty fetches, hits stop, byte-identical', async () => {
+  await t.test('no display: a fingerprint wall rests a cooldown first, is exhausted only on a second failed pass; 20 fetches, hits stop, byte-identical', async () => {
     freshWalls();
     delete process.env.DISPLAY;
     delete process.env.WAYLAND_DISPLAY;
     windows = 0;
     try {
+      const cool = budgets.cooldownMs;
+      // Ten fetches inside the first cooldown, ten after it.
+      const times = [...Array.from({ length: 10 }, (_, i) => t0 + i * 1000), ...Array.from({ length: 10 }, (_, i) => t0 + cool + 1000 + i * 1000)];
       const results = [];
-      for (let i = 0; i < 20; i++) results.push(await fetchUrl({ url: `${wall.base}/always-nd/a` }, ctx, opener, seams(t0 + i)));
+      const hitsAfter = [];
+      for (const at of times) {
+        results.push(await fetchUrl({ url: `${wall.base}/always-nd/a` }, ctx, opener, seams(at)));
+        hitsAfter.push(wall.hitsOn('/always-nd/'));
+      }
       if (process.platform === 'linux') {
-        assert.equal(wall.hitsOn('/always-nd/'), 1, 'one render, then nothing');
-        assert.equal(results[0].wallState, 'exhausted');
+        assert.equal(results[0].wallState, 'cooldown', 'one request never exhausts the key');
+        assert.equal(results[0].retryAt, new Date(t0 + cool).toISOString());
         assert.match(results[0].error, /no display/);
-        for (const r of results) assert.equal(JSON.stringify(r), JSON.stringify(results[0]));
+        for (let i = 1; i < 10; i++) {
+          assert.equal(JSON.stringify(results[i]), JSON.stringify(results[0]), `fetch ${i}: the same cooldown`);
+          assert.equal(hitsAfter[i], 1, `fetch ${i}: nothing sent in the cooldown`);
+        }
+        assert.equal(results[10].wallState, 'exhausted', 'the second failed pass, after the cooldown, exhausts it');
+        assert.equal(hitsAfter[10], 2);
+        assert.match(results[10].error, /no display/);
+        for (let i = 11; i < 20; i++) {
+          assert.equal(JSON.stringify(results[i]), JSON.stringify(results[10]), `fetch ${i}: byte-identical`);
+          assert.equal(hitsAfter[i], 2, `fetch ${i}: hits stopped`);
+        }
       }
       assert.equal(windows, 0);
     } finally {
@@ -1161,14 +1199,14 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
 
   await t.test('a caller-named session passes no gate and writes no learned state', async () => {
     process.env.E2E_PROOF_MCP_WALLS = walls2;
-    const before = fs.readFileSync(WR.learnedPath('127.0.0.1'), 'utf8');
+    const before = fs.readFileSync(WR.learnedPath(new URL(wall.base).host), 'utf8');
     const file = path.join(sessions, 'gatejar.json');
     fs.writeFileSync(file, JSON.stringify({ cookies: [{ name: 'sid', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }), { mode: 0o600 });
     const hits = wall.hitsOn('/always-2/');
     const r = await fetchUrl({ url: `${wall.base}/always-2/a`, session: 'gatejar' }, ctx, opener, seams(t0 + 200));
     assert.equal(wall.hitsOn('/always-2/'), hits + 1, 'the login read is sent');
     assert.equal(r.wallState, undefined);
-    assert.equal(fs.readFileSync(WR.learnedPath('127.0.0.1'), 'utf8'), before);
+    assert.equal(fs.readFileSync(WR.learnedPath(new URL(wall.base).host), 'utf8'), before);
   });
 });
 

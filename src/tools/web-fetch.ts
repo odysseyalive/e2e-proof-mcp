@@ -31,9 +31,10 @@ import {
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
 import { isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
-import { effectiveBudgets, effectiveRule, loadRuleSet, readHostState, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
+import { effectiveBudgets, effectiveRule, hostFileName, loadRuleSet, readHostState, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
 import {
   attemptsFreeAt,
+  failedPassNoWindow,
   fingerprintKey,
   gateFor,
   MIN_RATE_COOLDOWN_MS,
@@ -47,6 +48,7 @@ import {
   setCooldown,
   setExhausted,
   setPolicy,
+  wallKeyOf,
   windowsSpent,
 } from '../wall-ladder.js';
 
@@ -195,11 +197,14 @@ export async function fetchUrl(
   if (opts.session && !opts.session.toLowerCase().startsWith(WALL_SESSION_PREFIX)) {
     return fetchOnce(opts, sessionWallAdvice(opts.session, wall, trusted && canShowWindow()), ctx);
   }
-  const key = refusalKey(opts.url);
+  const key = wallKeyOf(opts.url);
   if (!trusted || opts.session || !wall || !key) return fetchOnce(opts, undefined, ctx);
 
   const now = () => seams.now ?? Date.now();
-  const { host, shape } = key;
+  // The store key carries a non-default port (wallKeyOf); the window, its notice and
+  // the clearance are per hostname, as a clearance cookie is.
+  const { host: keyHost, shape } = key;
+  const host = wall.slice(WALL_SESSION_PREFIX.length);
   const rules = loadRuleSet();
   const fp = fingerprintKey(rules);
   const budgets = effectiveBudgets(rules, effectiveRule(rules, opts.url).minIntervalMs);
@@ -209,20 +214,22 @@ export async function fetchUrl(
   const gate = gateFor(opts.url, now(), rules, fp);
   if (gate.kind === 'policy') return policyResult(opts, gate.source, gate.advice);
   if (gate.kind === 'exhausted') return exhaustedResult(opts, gate.exhausted);
-  if (gate.kind === 'cooldown') return cooldownResult(opts, gate.until, gate.cls === 'rate-limit' ? 'rate-limit' : 'rest');
+  if (gate.kind === 'cooldown') {
+    return cooldownResult(opts, gate.until, gate.cls === 'rate-limit' ? 'rate-limit' : gate.noWindow ? 'no-display' : 'rest');
+  }
   const exhaust = (cls: WallClass, reason: ExhaustReason, vendor?: string) =>
-    exhaustedResult(opts, setExhausted(host, shape, now(), fp, cls, reason, vendor));
+    exhaustedResult(opts, setExhausted(keyHost, shape, now(), fp, cls, reason, vendor));
 
   // A key that walled before is rendered only within its day's budget, reserved
   // before the render so concurrent fetches (and servers) cannot overrun it.
   const spentRender = (): FetchResult => {
     if (solving.has(wall)) return errorResult(canonicalUrl(opts.url), 'awaiting-human', awaitingHumanAdvice(host, wall, WALL_WINDOW_MS), opts.links);
-    if (windowsSpent(host, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(host, shape, now()), 'attempts-spent');
-    return cooldownResult(opts, setCooldown(host, shape, now(), attemptsFreeAt(host, shape, now()), gateClass(host, shape, now())), 'rest');
+    if (windowsSpent(keyHost, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(keyHost, shape, now()), 'attempts-spent');
+    return cooldownResult(opts, setCooldown(keyHost, shape, now(), attemptsFreeAt(keyHost, shape, now()), gateClass(keyHost, shape, now())), 'rest');
   };
   const reservedAt = now();
   const reserved = gate.known && !gate.corrupt;
-  if (reserved && reserveRender(host, shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
+  if (reserved && reserveRender(keyHost, shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
 
   const saved = fs.existsSync(sessionFilePath(wall));
   const first = await fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx);
@@ -231,12 +238,12 @@ export async function fetchUrl(
   // day) and open no window, since there is nothing for a human to solve.
   if (meta?.cls === 'rate-limit' && !gate.corrupt) {
     const until = now() + rateCooldownMs(meta.retryAfter, now());
-    return cooldownResult(opts, setCooldown(host, shape, now(), until, 'rate-limit'), 'rate-limit');
+    return cooldownResult(opts, setCooldown(keyHost, shape, now(), until, 'rate-limit'), 'rate-limit');
   }
   // An unreachable read used no clearance: nothing answered to be shown one.
   if (!walled.has(first)) {
-    if (reserved) releaseRender(host, shape, reservedAt, now());
-    if (first.fetchStatus === 'ok' && !gate.corrupt) recordSuccess(host, shape, now(), 'baseline', fp);
+    if (reserved) releaseRender(keyHost, shape, reservedAt, now());
+    if (first.fetchStatus === 'ok' && !gate.corrupt) recordSuccess(keyHost, shape, now(), 'baseline', fp);
     return saved && first.fetchStatus !== 'unreachable'
       ? withNote(first, `read with the saved bot-wall clearance "${wall}"`)
       : first;
@@ -245,7 +252,7 @@ export async function fetchUrl(
   // A learned file that cannot be read: every budget counts as spent (fail closed),
   // so this fetch opens no window and records nothing.
   if (gate.corrupt) return { ...first, fetchStatus: 'blocked', error: `${first.error ?? 'a bot check was returned instead of page content.'} ${CORRUPT_STATE_ADVICE}` };
-  recordWall(host, shape, now(), cls, 'baseline', !gate.known);
+  recordWall(keyHost, shape, now(), cls, 'baseline', !gate.known);
 
   if (!canShowWindow()) {
     // A challenge is solvable: the server is just the wrong place to solve it.
@@ -258,12 +265,14 @@ export async function fetchUrl(
           SOLVE_PERMISSION_HINT,
       };
     }
-    // Anything else: "no window possible" is the window budget spent.
-    return exhaust(cls, 'no-display', meta?.vendor);
+    // Anything else: no window is possible here. The first failed pass rests the key
+    // (cooldownMs); a second one after that rest is the window budget spent: exhausted.
+    const pass = failedPassNoWindow(keyHost, shape, now(), budgets.cooldownMs);
+    return pass.next === 'rest' ? cooldownResult(opts, pass.until, 'no-display') : exhaust(cls, 'no-display', meta?.vendor);
   }
   // The day's windows for this host, reserved before one opens (a window already up
   // in this server is joined, never a new one).
-  if (!solving.has(wall) && !reserveWindow(host, now(), budgets.windowsPerHostPerDay)) return exhaust(cls, 'windows-spent', meta?.vendor);
+  if (!solving.has(wall) && !reserveWindow(keyHost, now(), budgets.windowsPerHostPerDay)) return exhaust(cls, 'windows-spent', meta?.vendor);
 
   // The capture gets no `progress`: its own heartbeat would keep this call open for as
   // long as the window is, which is the hang this bound exists to end. This call
@@ -289,7 +298,7 @@ export async function fetchUrl(
       () =>
         open().then((r) => {
           if (r.refusedInRealBrowser === 'blocked') setPolicy(opts.url, now(), fp);
-          else if (r.refusedInRealBrowser === 'rate-limited') setCooldown(host, shape, now(), now() + MIN_RATE_COOLDOWN_MS, 'rate-limit');
+          else if (r.refusedInRealBrowser === 'rate-limited') setCooldown(keyHost, shape, now(), now() + MIN_RATE_COOLDOWN_MS, 'rate-limit');
           return r;
         }),
       seams.boundMs,
@@ -333,19 +342,19 @@ export async function fetchUrl(
   }
   // The retry with what the human earned is a render of this key like any other.
   const retryAt = now();
-  if (reserveRender(host, shape, retryAt, budgets.attemptsPerKeyPerDay) !== 'ok') return exhaust(cls, 'attempts-spent', meta?.vendor);
+  if (reserveRender(keyHost, shape, retryAt, budgets.attemptsPerKeyPerDay) !== 'ok') return exhaust(cls, 'attempts-spent', meta?.vendor);
   // The `wall-<host>` file is kept even when this retry is walled too: it is what a
   // real browser earned, it does no harm, and other paths on the host may read with
   // it (Reddit's HTML listings do, its .json does not).
   const retry = await fetchOnce({ ...opts, session: wall }, solvedStillWalledAdvice(dataPath), ctx);
   if (!walled.has(retry)) {
-    releaseRender(host, shape, retryAt, now());
+    releaseRender(keyHost, shape, retryAt, now());
     // The rung that rendered is baseline with the human's clearance: a human rung is
     // never a winner the walk could start at.
-    if (retry.fetchStatus === 'ok') recordSuccess(host, shape, now(), 'baseline', fp);
+    if (retry.fetchStatus === 'ok') recordSuccess(keyHost, shape, now(), 'baseline', fp);
     return withNote(retry, `bot wall cleared by the human; saved as "${wall}" for later fetches`);
   }
-  recordWall(host, shape, now(), cls, 'human-window', false);
+  recordWall(keyHost, shape, now(), cls, 'human-window', false);
   // A real browser got the page and this one was refused right after: every
   // correction this server has is spent for this host and kind of path.
   return exhaust(cls, 'solved-still-walled', meta?.vendor);
@@ -389,7 +398,7 @@ function policyResult(opts: FetchOptions, source: 'rule' | 'learned' | 'legacy',
  * Constant server text, with the stored date and enumerated labels only.
  */
 export function exhaustedResult(opts: FetchOptions, ex: Exhausted): FetchResult {
-  const key = refusalKey(opts.url);
+  const key = wallKeyOf(opts.url);
   const dataPath = isDataPath(opts.url);
   const alternatives = (dataPath ? DATA_PATH_ALTERNATIVE : '') + LOGIN_ALTERNATIVE;
   const why: Record<ExhaustReason, string> = {
@@ -406,24 +415,41 @@ export function exhaustedResult(opts: FetchOptions, ex: Exhausted): FetchResult 
     `kind of path until ${until}: until then every fetch of it returns this at once, with no request and no window. ` +
     `${why[ex.reason]} ` +
     'You MUST first run your own web search on this wall (the suggested query is in `searchQuery`) and read the top ' +
-    'results with web_fetch. Then ask the user to file a bug report for e2e-proof-mcp with what you found.';
+    'results with web_fetch. Then ask the user to file a bug report for e2e-proof-mcp with what you found. ' +
+    resetSentence(key?.host);
   return quietResult(opts, error, {
     wallState: 'exhausted',
     retryAt: until,
-    searchQuery: searchQueryFor(key?.host ?? '', ex.cls, ex.vendor),
+    searchQuery: searchQueryFor(refusalKey(opts.url)?.host ?? '', ex.cls, ex.vendor),
   });
 }
 
-/** A key resting until `until`: a rate limit, or its day's renders spent. Nothing was sent. Constant text. */
-function cooldownResult(opts: FetchOptions, until: number, why: 'rate-limit' | 'rest'): FetchResult {
+/**
+ * The manual reset until a reset tool exists (O6): the key's own file, named relative
+ * to the config dir, so no home path is ever in the text. The name is server-built
+ * (hostFileName): the hostname and port, or a hash.
+ */
+function resetSentence(host: string | undefined): string {
+  const file = host ? hostFileName(host) : '<host>.json';
+  return `To reset it by hand, the user can delete walls/learned/${file} under the e2e-proof-mcp config dir.`;
+}
+
+/** A key resting until `until`: a rate limit, its day's renders spent, or a failed pass with no window possible. Nothing was sent. Constant text. */
+function cooldownResult(opts: FetchOptions, until: number, why: 'rate-limit' | 'rest' | 'no-display'): FetchResult {
   const at = new Date(until).toISOString();
-  const error =
-    why === 'rate-limit'
-      ? 'the site is rate-limiting this browser (HTTP 429, a Retry-After, or a 503): a rate limit, not a wall a human ' +
-        `can clear. No window opened. web_fetch sends nothing to this host and kind of path until ${at}; retry after that.`
-      : 'this host and kind of path walled every render web_fetch may spend on it today. No window opened. web_fetch ' +
-        `sends nothing to it until ${at}; retry after that.`;
-  return quietResult(opts, error, { wallState: 'cooldown', retryAt: at });
+  const head: Record<typeof why, string> = {
+    'rate-limit':
+      'the site is rate-limiting this browser (HTTP 429, a Retry-After, or a 503): a rate limit, not a wall a human ' +
+      `can clear. No window opened. web_fetch sends nothing to this host and kind of path until ${at}; retry after that.`,
+    rest:
+      'this host and kind of path walled every render web_fetch may spend on it today. No window opened. web_fetch ' +
+      `sends nothing to it until ${at}; retry after that.`,
+    'no-display':
+      'a bot check was returned instead of page content, and there is no display here to open the window a human ' +
+      `clears it in. web_fetch sends nothing to this host and kind of path until ${at}; after that it tries once ` +
+      'more, and if that is refused too it stops for 7 days.',
+  };
+  return quietResult(opts, `${head[why]} ${resetSentence(wallKeyOf(opts.url)?.host)}`, { wallState: 'cooldown', retryAt: at });
 }
 
 /**

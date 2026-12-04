@@ -534,6 +534,11 @@ export interface KeyState {
   policy?: { since: number; until: number; fp: string };
   exhausted?: Exhausted;
   lastClass?: WallClass;
+  /**
+   * When a full pass failed with no window possible (no display). The first such
+   * pass rests the key for cooldownMs; the next one, after that rest, exhausts it.
+   */
+  failedPassAt?: number;
 }
 
 export interface HostState {
@@ -559,7 +564,7 @@ function checkStamps(v: unknown, where: string): number[] {
 
 function checkKeyState(v: unknown, where: string, vendors: readonly string[]): KeyState {
   need(isObj(v), where);
-  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass'], where);
+  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt'], where);
   const out: KeyState = { attempts: checkStamps(v.attempts, `${where}.attempts`), failures: {} };
   need(isObj(v.failures), `${where}.failures`);
   for (const [rung, at] of Object.entries(v.failures)) {
@@ -598,6 +603,10 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
     need(oneOf(WALL_CLASSES, v.lastClass), `${where}.lastClass`);
     out.lastClass = v.lastClass;
   }
+  if (v.failedPassAt !== undefined) {
+    need(isTime(v.failedPassAt), `${where}.failedPassAt`);
+    out.failedPassAt = v.failedPassAt;
+  }
   return out;
 }
 
@@ -629,12 +638,16 @@ export const emptyKeyState = (): KeyState => ({ attempts: [], failures: {} });
 
 /**
  * The file name a host's state lives under. A plain DNS name or IPv4 address is its
- * own name; anything else (an IPv6 literal's brackets and colons, a name with `..`)
+ * own name, with `_<port>` when the key carries a port; anything else (an IPv6 literal's brackets and colons, a name with `..`)
  * is a hash, so no host can name a path outside `learned/`.
  */
 export function hostFileName(host: string): string {
   const h = host.toLowerCase();
-  if (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(h) && h.length <= 200) return `${h}.json`;
+  const plain = (n: string) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(n) && n.length <= 200;
+  if (plain(h)) return `${h}.json`;
+  // A non-default port is part of the key: `name:port` is `name_port` (no DNS name holds `_`).
+  const m = /^(.+):(\d{1,5})$/.exec(h);
+  if (m && plain(m[1])) return `${m[1]}_${m[2]}.json`;
   return `h-${crypto.createHash('sha256').update(h).digest('hex').slice(0, 32)}.json`;
 }
 
@@ -698,7 +711,10 @@ export function pruneHostState(s: HostState, now: number): void {
     if (k.cooldownUntil !== undefined && k.cooldownUntil <= now) delete k.cooldownUntil;
     if (k.policy && k.policy.until <= now) delete k.policy;
     if (k.exhausted && k.exhausted.until <= now) delete k.exhausted;
-    const empty = !k.attempts.length && !Object.keys(k.failures).length && !k.winner && k.cooldownUntil === undefined && !k.policy && !k.exhausted;
+    if (k.failedPassAt !== undefined && now - k.failedPassAt >= DAY_MS) delete k.failedPassAt;
+    const empty =
+      !k.attempts.length && !Object.keys(k.failures).length && !k.winner && k.cooldownUntil === undefined && !k.policy && !k.exhausted &&
+      k.failedPassAt === undefined;
     if (!empty) live.push([shape, k, Math.max(0, ...k.attempts, k.winner?.at ?? 0, k.policy?.since ?? 0, k.exhausted?.since ?? 0)]);
   }
   live.sort((a, b) => b[2] - a[2]);
