@@ -650,6 +650,11 @@ test('browser_* navigation to a key web_fetch has stopped for (O9): exhausted an
   r = await call('browser_tabs', { action: 'new', url: `${base}/s/tab` });
   assert.equal(r.isError, true, 'a new tab on a stopped key is refused too');
   assert.ok(r.text.includes(exhausted.error));
+  // A URL with no scheme: upstream adds http:// for 127.0.0.1 (and https:// elsewhere) and
+  // navigates, so the gate judges that URL, not skips it (O9 F2).
+  r = await call('browser_navigate', { url: `${host}/s/no-scheme` });
+  assert.equal(r.isError, true, r.text);
+  assert.ok(r.text.includes(exhausted.error));
   assert.equal(conns, 0, 'no connection at all reached the stopped host');
   assert.deepEqual(hits, []);
 

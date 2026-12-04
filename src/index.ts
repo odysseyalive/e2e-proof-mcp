@@ -519,7 +519,30 @@ export function withUntrustedNotice<T extends object>(result: T, toolName: strin
 function outboundUrlArg(args: Record<string, unknown> | undefined): string | undefined {
   const raw = args?.url;
   if (typeof raw !== 'string') return undefined;
-  return /^https?:\/\//i.test(raw) ? raw : undefined;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  // A URL with no scheme is completed exactly as upstream completes it before it
+  // navigates (@playwright/mcp 0.0.86, Tab.checkUrlAndNavigate in
+  // node_modules/playwright-core/lib/coreBundle.js:67303-67310): http:// for localhost,
+  // 127.0.0.1, 0.0.0.0 and [::1], https:// for anything else. So every guard here judges
+  // the URL upstream will load (security O9 F2). Any other scheme is left as before.
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) || /^(about|data|blob|javascript):/i.test(raw);
+  if (hasScheme) return undefined;
+  const local = ['localhost', '127.0.0.1', '0.0.0.0', '[::1]'].some((p) => raw.startsWith(p));
+  return `${local ? 'http' : 'https'}://${raw}`;
+}
+
+/**
+ * The wall stop's refusal text for browser_* (O9), or undefined when the call may go:
+ * web_fetch's own result text for a key it has stopped for (exhausted or policy), unless
+ * a session the user bound by name is on (the login the exhausted text offers).
+ */
+function wallStopRefusal(target: string): string | undefined {
+  const bound = boundSession();
+  const userBound = bound !== null && !boundAutomatically() && !bound.toLowerCase().startsWith(WALL_SESSION_PREFIX);
+  const stopped = userBound ? undefined : stoppedKeyResult(target);
+  if (!stopped) return undefined;
+  const meta = { wallState: stopped.wallState, ...(stopped.retryAt ? { retryAt: stopped.retryAt } : {}), ...(stopped.searchQuery ? { searchQuery: stopped.searchQuery } : {}) };
+  return `${stopped.error}\n${JSON.stringify(meta)}`;
 }
 
 /**
@@ -757,16 +780,10 @@ export function createOutwardServer(
         // (engineering-lead, O9): browser_* is the developer's step-by-step test browser,
         // whose page fidelity is the product, and its loop risk is the agent navigating
         // again, which this stops.
-        const bound = boundSession();
-        const userBound = bound !== null && !boundAutomatically() && !bound.toLowerCase().startsWith(WALL_SESSION_PREFIX);
-        const stopped = userBound ? undefined : stoppedKeyResult(target);
-        if (stopped) {
-          const meta = { wallState: stopped.wallState, ...(stopped.retryAt ? { retryAt: stopped.retryAt } : {}), ...(stopped.searchQuery ? { searchQuery: stopped.searchQuery } : {}) };
-          return {
-            content: [{ type: 'text', text: `Error in ${name}: ${stopped.error}\n${JSON.stringify(meta)}` }],
-            isError: true,
-          };
-        }
+        // Judged again inside the queue turn (below): a rebind by another caller while
+        // this one waited may have taken the user's session away (security O9 Q3).
+        const refusal = wallStopRefusal(target);
+        if (refusal) return { content: [{ type: 'text', text: `Error in ${name}: ${refusal}` }], isError: true };
       }
 
       // One caller at a time on the one upstream connection (src/queue.ts). The
@@ -791,6 +808,10 @@ export function createOutwardServer(
         const turn = await takeRender(name, { signal: ctx.signal, progress: ctx.progress });
         renderWait = renderNote(turn);
         try {
+          // The wall stop again, in this turn: the session it exempted may have been
+          // unbound while this call waited. Thrown, so the text is the same as above.
+          const late = target ? wallStopRefusal(target) : undefined;
+          if (late) throw new Error(late);
           // AMENDS DEC-2026-06-07 for wall clearances only (O4, 2026-12-03): browser_*
           // may be bound automatically to a `wall-<host>` storageState, which holds only
           // the cookies that host is sent (scoped to the exact host at capture,
@@ -804,7 +825,7 @@ export function createOutwardServer(
           // Decided and done inside this turn, so nothing lands between it and the call.
           const clearance = clearanceBindingFor(
             name,
-            forward.url,
+            target ?? forward.url,
             { session: boundSession(), auto: boundAutomatically() },
             (n) => fs.existsSync(sessionFilePath(n)),
             (u) => effectiveRule(loadRuleSet(), u).shareClearanceWithBrowserTools !== false,
