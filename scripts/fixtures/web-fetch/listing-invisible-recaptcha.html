@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>A job board listing: new posts</title>
+    <script src="https://www.google.com/recaptcha/enterprise.js?render=explicit" async></script>
+  </head>
+  <body>
+    <!-- An INVISIBLE reCAPTCHA, as an ordinary listing page loads it for its sign-in and voting flows. -->
+    <reputation-recaptcha site-key="FIXTURE-SITE-KEY" sdk-load-timeout="7000"></reputation-recaptcha>
+    <div class="g-recaptcha" data-size="invisible" data-sitekey="FIXTURE-SITE-KEY"></div>
+    <auth-flow-manager captcha-action="v1/web/login" captcha-site-key="FIXTURE-SITE-KEY" captcha-method="execute" recaptcha-readiness-variant="enabled" recaptcha-readiness-version="6"></auth-flow-manager>
+    <auth-flow-google-one-tap captcha-action="v1/web/login" captcha-site-key="FIXTURE-SITE-KEY" captcha-method="execute" recaptcha-readiness-variant="enabled" recaptcha-readiness-version="6"></auth-flow-google-one-tap>
+    <main>
+      <h1>New posts</h1>
+      <article class="post">
+        <h2><a href="/listing/comments/p0/">[Hiring] Front-end developer for a small booking app</a></h2>
+        <p>Looking for someone comfortable with forms, accessibility and a component library. Remote, part time, about ten hours a week for two months.</p>
+        <span class="meta">posted 1 hours ago &middot; 3 comments</span>
+      </article>
+      <article class="post">
+        <h2><a href="/listing/comments/p1/">[For Hire] Technical writer, API references and guides</a></h2>
+        <p>I write reference pages, tutorials and release notes. Samples on request. Available from next week, flat rate per page or hourly.</p>
+        <span class="meta">posted 2 hours ago &middot; 4 comments</span>
+      </article>
+      <article class="post">
+        <h2><a href="/listing/comments/p2/">[Hiring] Data cleanup for a spreadsheet of supplier records</a></h2>
+        <p>Around four thousand rows need deduplicating and normalising before an import. Please quote a fixed price and a turnaround time.</p>
+        <span class="meta">posted 3 hours ago &middot; 5 comments</span>
+      </article>
+      <article class="post">
+        <h2><a href="/listing/comments/p3/">[For Hire] Illustrator for book covers and spot art</a></h2>
+        <p>Digital painting, clean line work, quick sketches first. Portfolio link in my profile. Open to small and large projects alike.</p>
+        <span class="meta">posted 4 hours ago &middot; 6 comments</span>
+      </article>
+      <article class="post">
+        <h2><a href="/listing/comments/p4/">[Hiring] Translator, English to Portuguese, product manual</a></h2>
+        <p>Twelve pages of plain technical text with a glossary provided. A human translator please, reviewed against the glossary.</p>
+        <span class="meta">posted 5 hours ago &middot; 7 comments</span>
+      </article>
+    </main>
+  </body>
+</html>

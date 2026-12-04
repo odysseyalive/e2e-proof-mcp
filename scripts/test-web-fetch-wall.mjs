@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
 const sessions = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-wall-'));
@@ -2439,6 +2440,34 @@ test('O10: a page of an open key reads while another key of the same host is exh
   assert.deepEqual(hits.filter((u) => u.includes('.json')), [], 'the exhausted .json key got nothing');
   const s2 = await fetchUrl({ url: search }, { trust: 'stdio' });
   assert.equal(s2.wallState, 'exhausted', 'search.json itself still ends exhausted');
+});
+
+/**
+ * O10 S2 (d): a human-verification challenge served by a local server is a wall to
+ * web_fetch: not `ok`, and the learned store records the walled key, so the ladder and
+ * the exhausted flow see it. No display, so no window may open.
+ */
+test('O10 S2: web_fetch reads a human-verification challenge as a wall and records it for the asked key', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  freshWalls();
+  const page = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'web-fetch', 'human-verification-challenge.html'), 'utf8');
+  const srv = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end(page));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const U = `http://127.0.0.1:${srv.address().port}/hv/new/`;
+  const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  delete process.env.DISPLAY;
+  delete process.env.WAYLAND_DISPLAY;
+  t.after(async () => {
+    for (const [k, v] of Object.entries(display)) if (v !== undefined) process.env[k] = v;
+    srv.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  const r = await fetchUrl({ url: U }, { trust: 'stdio' }, async () => assert.fail('no window'), { notify: () => {}, sleep: async () => {} });
+  assert.notEqual(r.fetchStatus, 'ok', `${r.fetchStatus}: ${r.error}`);
+  const k = WL.wallKeyOf(U);
+  const row = WL.wallHost(k.host, Date.now())?.keys.find((x) => x.shape === k.shape);
+  assert.ok(row, 'the learned store holds the walled key');
+  assert.equal(row.lastClass, 'challenge');
 });
 
 test('O9: anyStopped is true whenever a policy wall rule exists (host-wide or a path), with no until, and false with none', async () => {

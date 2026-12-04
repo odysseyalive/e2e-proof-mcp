@@ -19,6 +19,7 @@ import {
   isBotManagerCookie,
   keepSavedBotCookies,
   wallVendor,
+  classifyWall,
   extractListing,
   formatListing,
   isoDate,
@@ -50,6 +51,54 @@ test('fetchStatus: paywall', () => {
 
 test('fetchStatus: blocked (captcha / unusual traffic)', () => {
   assert.equal(classifyHealth(html('blocked.html'), 200), 'blocked');
+});
+
+/**
+ * botwall-o10 S2: a page that asks the reader to prove they are human is a wall,
+ * decided by its visible prose and never by widget markup (the user: "let the system
+ * learn"; no host rule). The fixtures are cut down from pages saved on 2026-12-04, with
+ * no user content: (a) a short human-verification challenge, which read `ok` before;
+ * (b) a listing page that loads an INVISIBLE reCAPTCHA and names "captcha" in its markup
+ * 15 times, with under 1500 characters of body (so the size guard does not save it);
+ * (c) a contact form with a reCAPTCHA checkbox.
+ */
+const readHealth = (name) => {
+  const h = html(name);
+  const text = extractReadable(h, 'https://example.test/listing/').text;
+  const fetchStatus = classifyHealth(h, 200, text);
+  return { fetchStatus, cls: classifyWall({ status: 200, headers: {}, html: h, fetchStatus }), text };
+};
+
+test('fetchStatus (O10 S2): a human-verification challenge page is a wall, class challenge', () => {
+  const a = readHealth('human-verification-challenge.html');
+  assert.ok(a.text.length < 1500, 'a short page, as the real one (134 characters)');
+  assert.equal(a.fetchStatus, 'blocked');
+  assert.equal(a.cls, 'challenge', 'its solvable widget makes it a challenge');
+});
+
+test('fetchStatus (O10 S2): a listing that loads an invisible reCAPTCHA stays ok, and so does a contact form with one', () => {
+  const b = readHealth('listing-invisible-recaptcha.html');
+  assert.ok(b.text.length > 600 && b.text.length < 1500, `the body is under the size guard (${b.text.length})`);
+  assert.ok((html('listing-invisible-recaptcha.html').match(/captcha/gi) ?? []).length >= 12, 'captcha in markup, as the real page');
+  assert.equal(b.fetchStatus, 'ok');
+  const c = readHealth('contact-form-recaptcha.html');
+  assert.equal(c.fetchStatus, 'ok', 'widget markup alone is no wall');
+});
+
+test('fetchStatus (O10 S2): the human-verification phrasings are walls on a short page, and not inside a substantial article', () => {
+  for (const say of [
+    'Prove your humanity to continue.',
+    "Please prove you're human.",
+    'Prove that you are a human.',
+    'This site is not for bots.',
+    'Let us know you\u2019re a real person.',
+    'Confirm you are a real person to continue.',
+    'Complete the challenge below to continue.',
+  ]) {
+    assert.equal(classifyHealth(`<html><head><title>Check</title></head><body><p>${say}</p></body></html>`, 200, say), 'blocked', say);
+  }
+  const article = `${'A long report on how sites tell people from bots, and why a page may ask you to prove your humanity. '.repeat(20)}`;
+  assert.equal(classifyHealth(`<html><body><p>${article}</p></body></html>`, 200, article), 'ok', 'an article about it is no wall');
 });
 
 test('fetchStatus: blocked from 429', () => {

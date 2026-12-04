@@ -64,9 +64,16 @@ export interface Citation {
  * WooCommerce's `"recaptcha":{"i18n":...}`) with no wall anywhere, and
  * atergolupi.com, 2026-11-08, was walled on exactly that and opened a window
  * nobody needed. Markup-only signatures belong in WALL_VENDORS, not here.
+ *
+ * Human-verification prose (botwall-o10 S2): a page that asks the reader to prove
+ * they are human ("prove your humanity", "not for bots", "let us know you're a real
+ * person", "complete the challenge below") is a challenge whatever widget it uses
+ * (Reddit's, 2026-12-04, read `ok` at 134 characters). Prose only, never the widget
+ * markup: an ordinary page loads an invisible reCAPTCHA (Reddit's own posts page) or
+ * a contact form's checkbox, and the substantial-body guard in classifyHealth still applies.
  */
 const BLOCK_TELL =
-  /unusual traffic|are you a robot|not a robot|bot verification|captcha|verify(ing)? (that )?you are (a )?human|checking your browser|access denied|your support id is|pardon our interruption|think you were a bot/i;
+  /unusual traffic|are you a robot|not a robot|bot verification|captcha|verify(ing)? (that )?you are (a )?human|checking your browser|access denied|your support id is|pardon our interruption|think you were a bot|prove (that )?you(?:'|’| a)re (a )?human|prove your humanity|not for bots|(let us know|confirm|verify) (that )?you(?:'|’| a)re a real person|complete the challenge below/i;
 /**
  * Who served the wall, when the markup says so. Only signatures seen on a real
  * fetch are listed; an unrecognised wall is still 'blocked', just unnamed. A

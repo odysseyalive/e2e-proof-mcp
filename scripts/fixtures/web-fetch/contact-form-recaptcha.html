@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Contact us</title>
+    <script src="https://www.google.com/recaptcha/api.js" async defer></script>
+  </head>
+  <body>
+    <main>
+      <h1>Contact us</h1>
+      <p>Questions about an order or a delivery? Send us a message and we will reply within two working days.</p>
+      <form method="POST" action="/contact">
+        <label>Name <input name="name"></label>
+        <label>Email <input name="email" type="email"></label>
+        <label>Message <textarea name="message"></textarea></label>
+        <div class="g-recaptcha" data-sitekey="FIXTURE-SITE-KEY"></div>
+        <button type="submit">Send</button>
+      </form>
+    </main>
+  </body>
+</html>
