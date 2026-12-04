@@ -31,6 +31,12 @@
 //                    from inside the page (sec-fetch-dest: empty) gets a PDF body with no
 //                    content-length that streams up to 64 MB. `stats.endlessBytes` is what
 //                    was actually written before the client stopped reading.
+//   /identity/...    the identity fixture (O4, DESIGN §12): a `cf-mitigated: challenge`
+//                    403 unless the request carries BOTH the human's clearance cookie
+//                    (cf_clearance=human) AND the per-profile marker (pm=profile), which
+//                    only the host's identity profile holds (the saved clearance file does
+//                    not: a device-bound clearance). A pass sets cf_clearance=refreshed,
+//                    the cookie a headless read must never write back over the human's.
 //   /echo            a 200 page; the request's headers are in `hits` for the echo pins.
 //   anything else    a 200 page that sets a cookie (a cleared site).
 import fs from 'node:fs';
@@ -78,6 +84,12 @@ export async function startWallServer() {
     const html = (status, body, extra = {}) => res.writeHead(status, { 'content-type': 'text/html', ...extra }).end(body);
     const json = url.pathname.endsWith('.json');
     if (url.pathname.startsWith('/always')) return html(403, ACCESS_DENIED_403);
+    if (url.pathname.startsWith('/identity/')) {
+      const jar = new Set((req.headers.cookie ?? '').split(/;\s*/));
+      if (jar.has('cf_clearance=human') && jar.has('pm=profile'))
+        return html(200, PAGE('Identity Page'), { 'set-cookie': 'cf_clearance=refreshed; Path=/' });
+      return html(403, CF_CHALLENGE_403, { 'cf-mitigated': 'challenge' });
+    }
     if (url.pathname.startsWith('/cf-challenge/')) return html(403, CF_CHALLENGE_403, { 'cf-mitigated': 'challenge' });
     if (url.pathname === '/pdf-endless/doc.pdf') {
       if (req.headers['sec-fetch-dest'] !== 'empty') return res.writeHead(200, { 'content-type': 'application/pdf' }).end(pdf);

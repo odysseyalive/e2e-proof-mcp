@@ -1372,3 +1372,92 @@ test('web_fetch: a PDF over the byte cap is refused with a constant reason', { s
   const ok = await fetchUrl({ url: `${wall.base}/pdf-needs-chrome/doc.pdf?again=1` });
   assert.equal(ok.fetchStatus, 'ok', ok.error);
 });
+
+// ── O4: one browser identity per host (DESIGN §8, §12 identity suite) ─────────
+test('web_fetch identity (O4): the window solves in the identity profile once a host walled twice; solve-profile reads where the replay fails, never while held; the saved clearance is never rewritten', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { chromium } = await import('playwright');
+  const { sessionFilePath } = await import('../dist/secrets.js');
+  const display = process.env.DISPLAY;
+  process.env.DISPLAY = display || ':0';
+  const profiles = path.join(sessions, 'login-profiles');
+  process.env.E2E_PROOF_MCP_LOGIN_PROFILES = profiles;
+  const srv = await startWallServer();
+  t.after(async () => {
+    if (display === undefined) delete process.env.DISPLAY;
+    else process.env.DISPLAY = display;
+    delete process.env.E2E_PROOF_MCP_LOGIN_PROFILES;
+    await srv.close();
+    await closeBrowser();
+  });
+  const ctx = { trust: 'stdio' };
+  // No GPU rung on any test host, so the only correction past baseline is solve-profile.
+  const noGpu = (id) => (id === 'gpu' ? false : undefined);
+  const seams = { notify: () => {}, sleep: async () => {}, boundMs: 2_000, rungAvailable: noGpu };
+  const wall = 'wall-127.0.0.1';
+  const dir = path.join(profiles, wall);
+
+  // (1) Learned: the first walled fetch's window is throwaway; from the second, the identity profile.
+  freshWalls();
+  const seen = [];
+  const closed = async (o) => (seen.push(o.identity), { name: wall, path: '', capturedAt: '', mode: 'challenge', ok: false, cancelled: true });
+  await fetchUrl({ url: `${srv.base}/always-id/a` }, ctx, closed, seams);
+  await fetchUrl({ url: `${srv.base}/always-id/b` }, ctx, closed, seams);
+  assert.deepEqual(seen, [undefined, wall], 'temp for a host that walled once; its wall- identity after the second');
+
+  // (2) A rule says so: solve-profile passes where the shared-profile replay of the saved clearance fails.
+  const walls = freshWalls();
+  fs.mkdirSync(walls, { recursive: true });
+  fs.writeFileSync(path.join(walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { identity: 'host' } } }));
+  // The identity profile a human solve left: the clearance, the per-profile marker, and another site's cookie.
+  fs.mkdirSync(profiles, { recursive: true });
+  const seed = await chromium.launchPersistentContext(dir, { headless: true, channel: BROWSER_CHANNEL });
+  // With an expiry: a session cookie does not outlive the browser, and a clearance never is one.
+  const expires = Math.floor(Date.now() / 1000) + 3600;
+  await seed.addCookies([
+    { name: 'cf_clearance', value: 'human', domain: '127.0.0.1', path: '/', expires },
+    { name: 'pm', value: 'profile', domain: '127.0.0.1', path: '/', expires },
+    { name: 'elsewhere', value: 'x', domain: 'other.example', path: '/', expires },
+  ]);
+  await seed.close();
+  // The saved clearance carries the clearance cookie only (a device-bound clearance does not export).
+  fs.mkdirSync(path.dirname(sessionFilePath(wall)), { recursive: true });
+  const savedText = JSON.stringify({
+    cookies: [{ name: 'cf_clearance', value: 'human', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
+    origins: [],
+  });
+  fs.writeFileSync(sessionFilePath(wall), savedText, { mode: 0o600 });
+  const noWindow = async () => assert.fail('no window opens when solve-profile reads the page');
+  const before = srv.hitsOn('/identity/');
+  const r = await fetchUrl({ url: `${srv.base}/identity/page` }, ctx, noWindow, seams);
+  assert.equal(r.fetchStatus, 'ok', r.error);
+  assert.match(r.note ?? '', /"solve-profile" bot-wall correction/);
+  assert.equal(srv.hitsOn('/identity/') - before, 2, 'the shared-profile replay was refused, then the identity profile read it');
+  // Write-back is unchanged (§8.4): the human's clearance file is byte for byte what it was,
+  // though the site set cf_clearance=refreshed on the read.
+  assert.equal(fs.readFileSync(sessionFilePath(wall), 'utf8'), savedText, 'the saved clearance was never rewritten');
+  // The read was scoped to the host: another site's cookie is gone from the identity profile.
+  const after = await chromium.launchPersistentContext(dir, { headless: true, channel: BROWSER_CHANNEL });
+  const names = (await after.cookies()).map((c) => c.name).sort();
+  await after.close();
+  assert.ok(!names.includes('elsewhere'), `only the host's cookies stay (${names})`);
+  assert.ok(names.includes('pm'), 'the identity itself is kept');
+
+  // (3) Held: a Chrome is running on the identity profile (an open solve window), so
+  // solve-profile is unavailable and the fetch waits on the human as before.
+  freshWalls();
+  fs.mkdirSync(process.env.E2E_PROOF_MCP_WALLS, { recursive: true });
+  fs.writeFileSync(path.join(process.env.E2E_PROOF_MCP_WALLS, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { identity: 'host' } } }));
+  fs.symlinkSync(`${os.hostname()}-${process.pid}`, path.join(dir, 'SingletonLock'));
+  const solve = deferredSolve();
+  const opened = [];
+  try {
+    const held = srv.hitsOn('/identity/');
+    const w = await fetchUrl({ url: `${srv.base}/identity/held` }, ctx, (o) => (opened.push(o.identity), solve.promise), { ...seams, boundMs: 200 });
+    assert.equal(w.fetchStatus, 'awaiting-human', w.error);
+    assert.equal(srv.hitsOn('/identity/') - held, 1, 'baseline only: no render in a profile a window holds');
+    assert.deepEqual(opened, [wall], 'the window is the identity one');
+  } finally {
+    solve.finish(false);
+    fs.rmSync(path.join(dir, 'SingletonLock'), { force: true });
+  }
+});

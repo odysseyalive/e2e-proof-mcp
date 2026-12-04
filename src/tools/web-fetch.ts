@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import type { Page, Response } from 'playwright';
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-import { getStealthContext, openRungContext, openSessionContext, pace, useStealthContext, writeBackSessionJar } from '../browser.js';
+import { getStealthContext, identityRungOpen, openRungContext, openSessionContext, pace, useStealthContext, writeBackSessionJar } from '../browser.js';
 import { hostGpu, usableGpu } from '../stealth.js';
 import { dismissConsent } from '../consent.js';
 import { guardOutbound, sessionAllowsUrl, wrapUntrusted } from '../exfil.js';
@@ -24,8 +24,10 @@ import { TtlCache, canonicalUrl } from '../cache.js';
 import { sessionFilePath, secretInventory } from '../secrets.js';
 import type { ToolContext } from '../tools.js';
 import {
+  liveChromeOn,
   solveChallenge,
   startHeartbeat,
+  wallProfileDir,
   WALL_SESSION_PREFIX,
   type LoginResult,
 } from './session.js';
@@ -245,22 +247,47 @@ export async function fetchUrl(
   if (reserved && reserveRender(keyHost, shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
 
   const saved = fs.existsSync(sessionFilePath(wall));
+  // The solve-profile rung (O4): the host's identity profile, when a human solve
+  // made one and no Chrome holds it now (an open window, or this server's own rung).
+  const identityDir = () => {
+    if (!isIdentityHost(rules, opts.url, now()) || solving.has(wall)) return undefined;
+    const dir = wallProfileDir(wall);
+    return dir && liveChromeOn(dir) === null && !identityRungOpen(dir) ? dir : undefined;
+  };
   const available = (id: RungId) =>
     seams.rungAvailable?.(id) ??
-    rungAvailable(id, { usableGpu: usableGpu(), globalGpu: hostGpu(), hasHeaders: Boolean(rule.headers), gpuAllowed: rule.gpu !== false });
+    rungAvailable(id, {
+      usableGpu: usableGpu(),
+      globalGpu: hostGpu(),
+      hasHeaders: Boolean(rule.headers),
+      gpuAllowed: rule.gpu !== false,
+      identityProfile: id === 'solve-profile' && identityDir() !== undefined,
+    });
   const order = walkOrder(ladderOf(rules), { winner: gate.winner, pin: rule.pin, failures: gate.failures, now: now(), available });
   // One render on one rung. Baseline is today's render on the shared profile with the
   // saved clearance; any other rung is a separate short-lived browser (openRungContext)
   // carrying the same clearance, inside the same render-lane slot fetchOnce takes.
-  const renderRung = (id: RungId): Promise<FetchResult> =>
-    id === 'baseline'
-      ? fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx)
-      : fetchOnce(opts, undefined, ctx, {
+  const renderRung = (id: RungId): Promise<FetchResult> => {
+    if (id === 'baseline') return fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx);
+    if (id === 'solve-profile') {
+      // Checked again at the render: a window may have opened since the walk began.
+      const dir = identityDir();
+      if (!dir) {
+        // Lost the race to a window: counted as this rung failing, never as a read.
+        const held = errorResult(canonicalUrl(opts.url), 'blocked', 'the host\'s identity profile is in use by an open window', opts.links);
+        walled.add(held);
+        return Promise.resolve(held);
+      }
+      const gpu = rule.gpu !== false && usableGpu() && !hostGpu();
+      return fetchOnce(opts, undefined, ctx, { rung: id, gpu, profileDir: dir, site: host.split('.').slice(-2).join('.') });
+    }
+    return fetchOnce(opts, undefined, ctx, {
           rung: id,
           gpu: id === 'gpu',
           ...(id === 'host-headers' && rule.headers ? { headers: rule.headers } : {}),
           ...(saved ? { storageState: sessionFilePath(wall) } : {}),
         });
+  };
   // A pacing wait ends at once when the call is cancelled (or the client's timeout
   // cancels it): nothing waits on a fetch nobody is waiting for (N2).
   const sleep =
@@ -324,6 +351,8 @@ export async function fetchUrl(
   const maxRungs = autoRungBudget(cls, budgets.autoRungsPerFetch);
   for (const id of order.slice(1, 1 + maxRungs)) {
     if (tick() - started >= budgets.autoMsPerFetch) break;
+    // A rung that stopped being available since the walk began (a window opened on the identity profile).
+    if (!available(id)) continue;
     const at = now();
     if (reserveRender(keyHost, shape, at, budgets.attemptsPerKeyPerDay) !== 'ok') break;
     await sleep(budgets.minIntervalMs);
@@ -961,6 +990,9 @@ interface RungLaunch {
   headers?: HeaderRule;
   /** The host's saved wall clearance. */
   storageState?: string;
+  /** solve-profile (O4): render IN this identity profile, scoped to `site`, instead of a fresh browser. */
+  profileDir?: string;
+  site?: string;
 }
 
 async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch): Promise<FetchResult> {
@@ -1021,7 +1053,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     if (launch) {
       // A wall rung: its own short-lived browser, never the shared profile, closed
       // with the page. Nothing is written back from it.
-      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState });
+      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState, profileDir: launch.profileDir, site: launch.site });
       cleanup = () => rung.close();
       page = await rung.context.newPage();
       if (launch.headers) await routeRuleHeaders(page, url, launch.headers);

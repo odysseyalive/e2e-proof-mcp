@@ -932,7 +932,8 @@ async function seedFromSession(context: BrowserContext, dir: string, file: strin
  * so the only difference from the baseline render is the correction itself.
  * Closed by the caller once the render is done; close() never throws.
  */
-export async function openRungContext(opts: { gpu: boolean; storageState?: string }): Promise<SessionContext> {
+export async function openRungContext(opts: { gpu: boolean; storageState?: string; profileDir?: string; site?: string }): Promise<SessionContext> {
+  if (opts.profileDir) return openIdentityRung(opts.profileDir, opts.gpu, opts.site ?? '');
   const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: stealthArgs(opts.gpu) });
   const handle = trackBrowser({ kind: 'wall-rung', close: () => browser.close() });
   try {
@@ -949,6 +950,69 @@ export async function openRungContext(opts: { gpu: boolean; storageState?: strin
   } catch (err) {
     await browser.close().catch(() => {});
     handle.done();
+    throw err;
+  }
+}
+
+/** Identity profiles a solve-profile rung has open in this process (one Chrome per profile dir). */
+const identityRungs = new Set<string>();
+
+/** Whether this process has a solve-profile rung open on `dir`. */
+export function identityRungOpen(dir: string): boolean {
+  return identityRungs.has(dir);
+}
+
+/**
+ * The `solve-profile` rung (O4, DESIGN §8.2): one headless render IN a host's
+ * identity profile, the one its challenge window solved in, so the read carries
+ * everything the human earned there, not only the cookies the save exported. The
+ * stealth launch (real Chrome when present, new headless), plus GPU_ARGS for `gpu`.
+ * A `wall-rung` browser, closed with its one render; nothing is written back.
+ *
+ * Scoped to the host before the page opens: cookies of any other site the human
+ * reached in the window are dropped from the profile, as the window's own save
+ * keeps only the walled site's (session.ts sessionAttach). The caller has checked
+ * that no Chrome holds the dir; a second launch here would fail on Chrome's lock.
+ */
+async function openIdentityRung(dir: string, gpu: boolean, site: string): Promise<SessionContext> {
+  if (!site) throw new Error('solve-profile: no site to scope the identity profile to');
+  if (identityRungs.has(dir)) throw new Error('solve-profile: the identity profile is in use');
+  identityRungs.add(dir);
+  let context: BrowserContext | undefined;
+  let tracker: BrowserHandle | undefined;
+  try {
+    clearStaleSingletons(dir);
+    context = await chromium.launchPersistentContext(dir, {
+      headless: true,
+      ...STEALTH_LAUNCH,
+      args: stealthArgs(gpu),
+      ...stealthContextOptions,
+    });
+    const ctx = context;
+    const handle = (tracker = trackBrowser({ kind: 'wall-rung', userDataDir: dir, close: () => ctx.close() }));
+    const all = await ctx.cookies();
+    const own = all.filter((c) => {
+      const d = c.domain.replace(/^\./, '').toLowerCase();
+      return d === site || d.endsWith(`.${site}`);
+    });
+    if (own.length !== all.length) {
+      await ctx.clearCookies();
+      if (own.length) await ctx.addCookies(own);
+    }
+    await ctx.addInitScript(STEALTH_INIT);
+    return {
+      context: ctx,
+      profile: dir,
+      close: async () => {
+        await ctx.close().catch(() => {});
+        handle.done();
+        identityRungs.delete(dir);
+      },
+    };
+  } catch (err) {
+    await context?.close().catch(() => {});
+    tracker?.done();
+    identityRungs.delete(dir);
     throw err;
   }
 }
