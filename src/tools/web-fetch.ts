@@ -34,7 +34,7 @@ import {
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
-import { anyStopped, guardRender, stoppedNote, type StopGuard } from '../stop-guard.js';
+import { guardRender, stoppedNote, storeHolds, type StopGuard } from '../stop-guard.js';
 import { findXvfb } from '../xvfb.js';
 import { canonicalHost, isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
 import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, takeWindowMarker, windowOpenElsewhere, type WindowMarker, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
@@ -1360,10 +1360,13 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     // (above). It also carries fetchUrl's per-hop gate (O8) for main-frame hops; the
     // host-headers rung judges those in routeRuleHeaders' own pause as before.
     // Unguarded when the store holds no stopped key at all (anyStopped: a route changes
-    // the headers a site sees), with O8's per-hop gate alone, as before O9.
-    if (!launch?.refuse && anyStopped(Date.now(), loadRuleSet())) {
+    // the headers a site sees), with O8's per-hop gate alone, as before O9. And that gate's
+    // pause only while some key is stopped or resting (storeHolds, O10): a CDP Fetch pause
+    // on the page reorders a redirect hop's headers, which a site's edge tells apart.
+    const holds = launch?.refuse ? undefined : storeHolds(Date.now(), loadRuleSet());
+    if (holds === 'stopped') {
       stopGuard = await guardRender(page, url, stop && !launch?.headers ? (hop) => stopHop(stop, hop) : undefined);
-    } else if (stop && !launch?.refuse && !launch?.headers) await holdRequests(page, (hop, kind) => kind === 'main' && stopHop(stop, hop), true);
+    } else if (holds === 'resting' && stop && !launch?.headers) await holdRequests(page, (hop, kind) => kind === 'main' && stopHop(stop, hop), true);
     await pace();
     // Wait for the document to COMMIT, then for DOMContentLoaded separately.
     // DOMContentLoaded waits on every deferred and module script, so one stalled

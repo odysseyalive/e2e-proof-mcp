@@ -63,13 +63,35 @@ import { loadRuleSet, type RuleSet } from './wall-rules.js';
  * is stopped: until a learned stop's `until`, and for as long as any policy rule exists.
  */
 export function anyStopped(now: number, set: RuleSet): boolean {
+  return storeHolds(now, set) === 'stopped';
+}
+
+/**
+ * What the store holds, in one read of it: `stopped` is anyStopped; `resting` is no
+ * stopped key but a learned key in its cooldown, which fetchUrl's per-hop gate (O8) stops
+ * too (gateFor `cooldown`) and the stop guard does not; undefined is neither. A render
+ * puts O8's main-frame hop pause on its page only when this is not undefined: enabling
+ * CDP Fetch on a page's target at all makes Chrome re-send a redirect hop with its
+ * headers in a non-native order (client hints before Upgrade-Insecure-Requests), and a
+ * site's edge tells that hop apart (measured, botwall-o10 DIAGNOSIS 5-6: Reddit's hard
+ * challenge). Read at the render, so a key stopped or rested after this read is not
+ * gated on that render's hops.
+ */
+export function storeHolds(now: number, set: RuleSet): 'stopped' | 'resting' | undefined {
   for (const layer of [set.shipped, set.user]) {
     for (const rule of Object.values(layer?.hosts ?? {})) {
-      if (rule.class === 'policy' || rule.paths?.some((p) => p.class === 'policy')) return true;
+      if (rule.class === 'policy' || rule.paths?.some((p) => p.class === 'policy')) return 'stopped';
     }
   }
-  if (wallHosts(now).some((h) => h.keys.some((k) => k.state === 'exhausted' || k.state === 'policy'))) return true;
-  return anyLegacyRefusal(now);
+  let resting = false;
+  for (const h of wallHosts(now)) {
+    for (const k of h.keys) {
+      if (k.state === 'exhausted' || k.state === 'policy') return 'stopped';
+      if (k.state === 'cooldown') resting = true;
+    }
+  }
+  if (anyLegacyRefusal(now)) return 'stopped';
+  return resting ? 'resting' : undefined;
 }
 
 /** Resource kinds whose loss changes the page (D5); an image, font, media, beacon or report does not. */

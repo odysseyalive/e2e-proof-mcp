@@ -1812,6 +1812,99 @@ test('O8: web_fetch never follows a redirect onto a key it has stopped for: 0 re
 });
 
 /**
+ * O10: enabling CDP Fetch on a page's target at all makes Chrome re-send a redirected
+ * main-frame hop with its headers in a non-native order (client hints left before
+ * Upgrade-Insecure-Requests), and a site's edge can tell (botwall-o10 DIAGNOSIS 5-6:
+ * Reddit served its hard challenge to that hop). So with nothing in the store that
+ * fetchUrl's per-hop gate could stop, a render pauses nothing, and its redirect hop is
+ * sent in the order of a render the code never pauses (a read with no stdio trust has no
+ * per-hop gate), whatever Chrome's version makes that order.
+ */
+test('O10: with no stopped or resting key in the store, a redirect hop is sent in the native header order (no Fetch pause)', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { anyStopped } = await import('../dist/stop-guard.js');
+  freshWalls();
+  const seen = {};
+  const srv = http.createServer((req, res) => {
+    // Cookie aside: earlier tests set cookies on 127.0.0.1 (not port-scoped), and the trusted read carries them.
+    seen[req.url] = req.rawHeaders.filter((_, i) => i % 2 === 0).filter((n) => n.toLowerCase() !== 'cookie');
+    if (req.url.startsWith('/r-')) return res.writeHead(301, { location: `/${req.url.slice(3)}` }).end();
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<html><head><title>Hop</title></head><body><h1>Hop</h1><p>${'Registry row with enough words to read as an article. '.repeat(12)}</p></body></html>`);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const E = `http://127.0.0.1:${srv.address().port}`;
+  t.after(async () => {
+    srv.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  // Each read its own path: the result cache and Chrome's own cache of a 301 are per URL.
+  const hop = async (name, ctx) => {
+    const r = await fetchUrl({ url: `${E}/r-${name}` }, ctx);
+    assert.equal(r.fetchStatus, 'ok', `${name}: ${r.error}`);
+    assert.ok(seen[`/r-${name}`] && seen[`/${name}`], `${name}: the first request and its redirect hop were both sent`);
+    return seen[`/${name}`];
+  };
+  assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), false, 'the store starts empty: no stop guard either');
+  const native = await hop('control');
+  const empty = await hop('empty', { trust: 'stdio' });
+  assert.deepEqual(empty, native, 'a trusted read with an empty store: the hop goes out as an unpaused render sends it');
+
+  // The capture can see a pause: a resting key on another host arms fetchUrl's per-hop gate
+  // (O8), and that render's hop leaves in another order. The cost is paid only while one exists.
+  WL.setCooldown('127.0.0.1:9', '/x/', Date.now(), Date.now() + 3_600_000, 'fingerprint');
+  assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), false, 'a resting key alone installs no stop guard');
+  const held = await hop('held', { trust: 'stdio' });
+  assert.notDeepEqual(held, native, 'the hop gate\'s pause is visible in the order (this capture is not blind to it)');
+  t.diagnostic(`native hop: ${native.join(',')}`);
+  t.diagnostic(`hop gate armed: ${held.join(',')}`);
+  // Measured, not asserted (O10 S1 item 3): the stop guard's order, installed by a policy rule on another host.
+  const guardWalls = freshWalls();
+  fs.mkdirSync(guardWalls, { recursive: true });
+  fs.writeFileSync(path.join(guardWalls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'other.test': { class: 'policy' } } }));
+  assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), true);
+  const guarded = await hop('guarded', { trust: 'stdio' });
+  t.diagnostic(`stop guard installed: ${guarded.join(',')} (${JSON.stringify(guarded) === JSON.stringify(native) ? 'native' : 'NON-NATIVE'})`);
+});
+
+test('O10: web_fetch never follows a redirect onto a resting (cooldown) key: 0 requests to it, and that key\'s own result', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { anyStopped } = await import('../dist/stop-guard.js');
+  freshWalls();
+  const wall = await startWallServer();
+  const port = new URL(wall.base).port;
+  // As in O8's test: a first host whose page redirects to a SECOND host name of the wall server.
+  const start = http.createServer((req, res) => {
+    const to = { '/go-rest': `http://localhost:${port}/always-c/a`, '/go-open': `http://localhost:${port}/docs/cleared` }[req.url];
+    res.writeHead(to ? 302 : 404, to ? { location: to } : {});
+    res.end();
+  });
+  await new Promise((resolve, reject) => start.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const startPort = start.address().port;
+  assert.ok(Number.isInteger(startPort) && startPort > 0);
+  t.after(async () => {
+    await new Promise((r) => start.close(r));
+    await wall.close();
+    await closeBrowser();
+  });
+  const k = WL.wallKeyOf(`http://localhost:${port}/always-c/a`);
+  const until = WL.setCooldown(k.host, k.shape, Date.now(), Date.now() + 3_600_000, 'fingerprint');
+  // The store holds only that resting key: the stop guard is not installed, so O8's own hop gate is what stops it.
+  assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), false);
+  const seams = { notify: () => {}, sleep: async () => {} };
+  const r = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go-rest` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+  assert.equal(wall.hitsOn('/always-c/'), 0, 'the resting key received 0 requests');
+  assert.equal(r.wallState, 'cooldown', 'the result is the resting key\'s');
+  assert.equal(r.retryAt, new Date(until).toISOString(), 'with that key\'s own end');
+  assert.equal(r.url, `http://127.0.0.1:${startPort}/go-rest`);
+  assert.match(r.error, /The page redirected to a host and kind of path web_fetch has paused for \(resting until /);
+  assert.ok(!`${r.error} ${r.note ?? ''} ${r.searchQuery ?? ''}`.includes('localhost'), 'the redirect target\'s host is never in the server text (R2a)');
+  const open = await fetchUrl({ url: `http://127.0.0.1:${startPort}/go-open` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+  assert.equal(open.wallState, undefined);
+  assert.ok(wall.hitsOn('/docs/') >= 1, 'the open hop was sent');
+  assert.equal(wall.hitsOn('/always-c/'), 0);
+});
+
+/**
  * O9 (the user's "no endless loop"): a key web_fetch has stopped for (exhausted, policy)
  * gets no request from anything a fetched page asks for. Counted at the stopped listener
  * as raw TCP connections, so a preconnect or a handshake counts as well as a request.
