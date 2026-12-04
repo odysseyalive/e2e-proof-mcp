@@ -1688,7 +1688,7 @@ export function setHarvestForTest(r: LoginResult, h: Harvest): void {
 
 /**
  * Whether a window's page is the one the fetch asked for, exactly: same scheme,
- * hostname and port, and the same path (a trailing slash aside). A page the window
+ * hostname and port, the same path (a trailing slash aside) and the same query. A page the window
  * ended on anywhere else is never harvested, even one challengeCleared accepts on the
  * same site line: its content is not what the fetch asked for.
  */
@@ -1706,7 +1706,9 @@ export function harvestable(pageUrl: string, targetUrl: string): boolean {
     cur.protocol === tgt.protocol &&
     cur.hostname.toLowerCase() === tgt.hostname.toLowerCase() &&
     cur.port === tgt.port &&
-    bare(cur.pathname) === bare(tgt.pathname)
+    bare(cur.pathname) === bare(tgt.pathname) &&
+    // The query too (security O5 review, F2): a search for something else is another page.
+    cur.search === tgt.search
   );
 }
 

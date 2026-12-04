@@ -1069,12 +1069,12 @@ async function openIdentityRung(dir: string, gpu: boolean, host: string, headedE
       // After the spread: STEALTH_LAUNCH's own env (a patched host's glibc) is kept,
       // stripped of every display handle the same way, then given the private one.
       ...(headedEnv
-        ? { env: virtualDisplayEnv({ ...headedEnv, ...(STEALTH_LAUNCH.env ?? {}) }, headedEnv.DISPLAY ?? '', headedEnv.XAUTHORITY ?? '') }
+        ? { env: virtualDisplayEnv({ ...headedEnv, ...(STEALTH_LAUNCH.env ?? {}) }, headedEnv.DISPLAY ?? '', headedEnv.XAUTHORITY ?? '', headedEnv.XDG_RUNTIME_DIR ?? '') }
         : {}),
       // Every hostname off the walled site fails to resolve, in the network stack
       // itself: that covers what a route never sees (Playwright routes only the first
       // hop of a redirect) and every frame, worker and socket. Not web-visible.
-      args: [...stealthArgs(gpu), `--host-resolver-rules=${hostResolverRules(site)}`, ...(headedEnv ? ['--ozone-platform=x11'] : [])],
+      args: [...stealthArgs(gpu), `--host-resolver-rules=${hostResolverRules(site)}`, ...(headedEnv ? ['--ozone-platform=x11', '--mute-audio'] : [])],
       ...stealthContextOptions,
       // A worker the profile kept for any site could answer requests no route sees.
       serviceWorkers: 'block',

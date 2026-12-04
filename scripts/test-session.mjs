@@ -2348,7 +2348,9 @@ const { harvestOf, harvestable } = await import('../dist/tools/session.js');
 test('human-harvest (O5): only the exact page the fetch asked for is harvestable', () => {
   const asked = 'https://www.example.com/r/forhire/new/?q=1';
   assert.equal(harvestable('https://www.example.com/r/forhire/new/?q=1', asked), true);
-  assert.equal(harvestable('https://www.example.com/r/forhire/new?x=2', asked), true, 'a trailing slash and the query aside');
+  assert.equal(harvestable('https://www.example.com/r/forhire/new?q=1', asked), true, 'a trailing slash aside');
+  assert.equal(harvestable('https://www.example.com/r/forhire/new/?x=2', asked), false, 'another query is another page (F2)');
+  assert.equal(harvestable('https://www.example.com/r/forhire/new/', asked), false, 'a dropped query is another page (F2)');
   assert.equal(harvestable('https://example.com/r/forhire/new/', asked), false, 'a parent host on the same site line');
   assert.equal(harvestable('https://old.example.com/r/forhire/new/', asked), false, 'a sibling host');
   assert.equal(harvestable('https://evil.test/r/forhire/new/', asked), false, 'another site');

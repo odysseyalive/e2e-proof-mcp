@@ -27,6 +27,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1032,8 +1033,14 @@ test('headed-virtual (O5): Xvfb is detected on PATH on Linux only; the browser e
     XV.setXvfbSeams({});
     fs.rmSync(bin, { recursive: true, force: true });
   }
-  const env = XV.virtualDisplayEnv({ DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-1', XAUTHORITY: '/home/u/.Xauthority', PATH: '/usr/bin' }, ':7', '/tmp/x/Xauthority');
-  assert.deepEqual(env, { PATH: '/usr/bin', DISPLAY: ':7', XAUTHORITY: '/tmp/x/Xauthority' });
+  const env = XV.virtualDisplayEnv(
+    { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-1', XAUTHORITY: '/home/u/.Xauthority', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus', XDG_RUNTIME_DIR: '/run/user/1000', PATH: '/usr/bin' },
+    ':107',
+    '/tmp/x/Xauthority',
+    '/tmp/x/runtime',
+  );
+  // F4: no session bus and no runtime dir of the user's either.
+  assert.deepEqual(env, { PATH: '/usr/bin', DISPLAY: ':107', XAUTHORITY: '/tmp/x/Xauthority', XDG_RUNTIME_DIR: '/tmp/x/runtime' });
   // One FamilyWild MIT-MAGIC-COOKIE-1 record for display 7.
   const rec = XV.xauthRecord('7', Buffer.alloc(16, 1));
   assert.equal(rec.readUInt16BE(0), 0xffff);
@@ -1041,45 +1048,92 @@ test('headed-virtual (O5): Xvfb is detected on PATH on Linux only; the browser e
   assert.equal(rec.length, 2 + 2 + 0 + 2 + 1 + 2 + 18 + 2 + 16);
 });
 
-test('headed-virtual (O5): the spawned Xvfb gets no user display, is tracked as xvfb with its pid, and is killed on close', { skip: !LINUX && 'Linux only' }, async () => {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-xvfbbin-'));
+// A stand-in Xvfb: echoes the `:<n>` it was given on fd 3, as -displayfd does, then waits.
+const FAKE_XVFB = "const n = process.argv.find((a) => /^:\\d+$/.test(a)).slice(1); require('fs').writeSync(3, n + '\\n'); setInterval(() => {}, 1000)";
+function xvfbSandbox() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-xdirs-'));
+  const bin = path.join(root, 'bin');
+  const sockets = path.join(root, 'X11-unix');
+  fs.mkdirSync(bin);
+  fs.mkdirSync(sockets);
   fs.writeFileSync(path.join(bin, 'Xvfb'), '#!/bin/sh\n', { mode: 0o755 });
   const seen = [];
-  const prev = process.env.DISPLAY;
-  process.env.DISPLAY = ':4242'; // a sentinel: it must never reach Xvfb or the browser
-  XV.setXvfbSeams({
+  const seams = (extra = {}) => ({
     platform: 'linux',
     pathEnv: bin,
-    // A stand-in Xvfb: says display 7 on fd 3, as -displayfd does, then waits.
+    socketDir: sockets,
+    lockDir: root,
+    abstractLive: () => false,
     spawn: (file, args, opts) => {
       seen.push({ file, args, env: opts.env });
-      return spawn(process.execPath, ['-e', "require('fs').writeSync(3, '7\\n'); setInterval(() => {}, 1000)"], opts);
+      return spawn(process.execPath, ['-e', FAKE_XVFB, ...args], opts);
     },
+    ...extra,
   });
+  return { root, bin, sockets, seen, seams };
+}
+
+test('headed-virtual (O5, F1): a display number with a lock file, a socket path or an abstract socket is never chosen', () => {
+  const sb = xvfbSandbox();
+  try {
+    const draws = [0, 1 / 800, 2 / 800, 3 / 800];
+    XV.setXvfbSeams(sb.seams({ random: () => draws.shift() ?? 0, abstractLive: (n) => n === 102 }));
+    fs.writeFileSync(path.join(sb.root, '.X100-lock'), '12345\n');
+    fs.writeFileSync(path.join(sb.sockets, 'X101'), ''); // a stale path counts too
+    assert.equal(XV.pickDisplay(), 103, 'the first number with no lock, no socket path and no abstract socket');
+    assert.equal(XV.pickDisplay(new Set([103])), 104);
+    for (let n = XV.DISPLAY_MIN; n <= XV.DISPLAY_MAX; n++) if (n < 100) assert.fail('below the range');
+    assert.ok(XV.DISPLAY_MIN >= 100, 'never a low number a desktop, XWayland or VNC uses');
+  } finally {
+    XV.setXvfbSeams({});
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test('headed-virtual (O5, F1): a live path-only X server is never chosen and never unlinked; Xvfb gets an explicit number and no user display or bus; tracked and killed on close', { skip: !LINUX && 'Linux only' }, async () => {
+  const sb = xvfbSandbox();
+  // A live display 100 the way XWayland on Hyprland runs it: a lock with a live pid and a
+  // listening socket on the PATH only (no abstract socket), so only the files tell.
+  fs.writeFileSync(path.join(sb.root, '.X100-lock'), `${String(process.pid).padStart(10)}\n`);
+  const live = net.createServer(() => {});
+  await new Promise((r) => live.listen(path.join(sb.sockets, 'X100'), r));
+  const inode = fs.statSync(path.join(sb.sockets, 'X100')).ino;
+  const prev = { DISPLAY: process.env.DISPLAY, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS };
+  process.env.DISPLAY = ':4242'; // sentinels: they must never reach Xvfb or the browser
+  process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=/sentinel/bus';
+  XV.setXvfbSeams(sb.seams({ random: () => 0 })); // the scan starts AT the live number
   try {
     const vd = await XV.startVirtualDisplay();
-    assert.equal(seen.length, 1);
-    assert.equal(seen[0].file, path.join(bin, 'Xvfb'));
-    assert.ok(seen[0].args.includes('-displayfd') && seen[0].args.includes('-auth'));
-    assert.deepEqual(seen[0].args.slice(seen[0].args.indexOf('-nolisten'), seen[0].args.indexOf('-nolisten') + 2), ['-nolisten', 'tcp']);
-    assert.equal(seen[0].env.DISPLAY, undefined, 'Xvfb never gets the user\'s display');
-    assert.equal(vd.display, ':7');
-    assert.equal(vd.env.DISPLAY, ':7', 'the browser gets only the private display');
-    assert.notEqual(vd.env.DISPLAY, ':4242');
+    assert.equal(sb.seen.length, 1);
+    const { args, env } = sb.seen[0];
+    assert.equal(sb.seen[0].file, path.join(sb.bin, 'Xvfb'));
+    assert.equal(args[0], ':101', 'an explicit number, never auto-picked, never the live :100');
+    assert.ok(args.includes('-auth') && args.includes('-noreset') && !args.includes('-terminate'));
+    assert.deepEqual(args.slice(args.indexOf('-nolisten'), args.indexOf('-nolisten') + 2), ['-nolisten', 'tcp']);
+    assert.equal(env.DISPLAY, undefined, 'Xvfb never gets the user\'s display');
+    assert.equal(env.DBUS_SESSION_BUS_ADDRESS, undefined);
+    assert.equal(vd.display, ':101');
+    assert.equal(vd.env.DISPLAY, ':101', 'the browser gets only the private display');
+    assert.equal(vd.env.DBUS_SESSION_BUS_ADDRESS, undefined, 'and no session bus (F4)');
+    assert.ok(vd.env.XDG_RUNTIME_DIR.startsWith(os.tmpdir()) && (fs.statSync(vd.env.XDG_RUNTIME_DIR).mode & 0o777) === 0o700, 'a private runtime dir');
     const auth = vd.env.XAUTHORITY;
     assert.equal(fs.statSync(auth).mode & 0o777, 0o600, 'the cookie file is owner-only');
-    assert.ok(fs.readFileSync(auth).includes(Buffer.from('7')));
     const entry = trackedBrowsers().find((b) => b.kind === 'xvfb');
     assert.ok(entry?.pid, 'tracked as xvfb with its pid');
     await vd.close();
     assert.ok(!trackedBrowsers().some((b) => b.kind === 'xvfb'), 'untracked on close');
     assert.throws(() => process.kill(entry.pid, 0), 'killed on close');
-    assert.equal(fs.existsSync(auth), false, 'its cookie file is removed');
+    assert.equal(fs.existsSync(auth), false, 'its cookie file and runtime dir are removed');
+    assert.equal(fs.existsSync(vd.env.XDG_RUNTIME_DIR), false);
+    // The live server's files are exactly as they were.
+    assert.equal(fs.statSync(path.join(sb.sockets, 'X100')).ino, inode, 'the live socket was never unlinked or replaced');
+    assert.ok(fs.existsSync(path.join(sb.root, '.X100-lock')));
   } finally {
     XV.setXvfbSeams({});
-    if (prev === undefined) delete process.env.DISPLAY;
-    else process.env.DISPLAY = prev;
-    fs.rmSync(bin, { recursive: true, force: true });
+    Object.assign(process.env, prev);
+    for (const k of Object.keys(prev)) if (prev[k] === undefined) delete process.env[k];
+    await new Promise((r) => live.close(r));
+    fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });
 
@@ -1104,9 +1158,30 @@ test('headed-virtual (O5): the identity rung runs headed on a real private Xvfb,
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-identity-'));
   const dir = path.join(root, 'wall-127.0.0.1');
   fs.mkdirSync(dir, { mode: 0o700 });
-  const prev = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  const prev = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS };
   process.env.DISPLAY = ':4242'; // a sentinel display that does not exist
+  process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=/sentinel/bus';
   delete process.env.WAYLAND_DISPLAY;
+  // F1: every X socket and lock that exists before must exist after, by name and inode.
+  const xNames = () => {
+    const out = new Map();
+    const add = (p) => {
+      try {
+        out.set(p, fs.lstatSync(p).ino);
+      } catch {
+        /* gone between list and stat */
+      }
+    };
+    try {
+      for (const n of fs.readdirSync('/tmp/.X11-unix')) add(path.join('/tmp/.X11-unix', n));
+    } catch {
+      /* no X dir */
+    }
+    for (const n of fs.readdirSync('/tmp')) if (/^\.X\d+-lock$/.test(n)) add(path.join('/tmp', n));
+    return out;
+  };
+  const before = xNames();
+  console.log(`X entries before: ${[...before.keys()].join(' ') || '(none)'}`);
   try {
     const rung = await openRungContext({ gpu: false, profileDir: dir, host: '127.0.0.1', virtual: true });
     let xvfb;
@@ -1121,15 +1196,24 @@ test('headed-virtual (O5): the identity rung runs headed on a real private Xvfb,
       assert.doesNotMatch(await page.evaluate(() => navigator.userAgent), /Headless/, 'a headed browser');
       const env = Object.fromEntries(fs.readFileSync(`/proc/${chrome.pid}/environ`, 'utf8').split('\0').filter(Boolean).map((kv) => [kv.slice(0, kv.indexOf('=')), kv.slice(kv.indexOf('=') + 1)]));
       assert.match(env.DISPLAY, /^:\d+$/);
+      assert.ok(Number(env.DISPLAY.slice(1)) >= XV.DISPLAY_MIN, `a high private number, never :0 (F1): ${env.DISPLAY}`);
       assert.notEqual(env.DISPLAY, ':4242', 'never the parent\'s display');
       assert.equal(env.WAYLAND_DISPLAY, undefined);
       assert.ok(env.XAUTHORITY && !env.XAUTHORITY.startsWith(os.homedir()), 'its own cookie file');
+      // F4: no session bus of the user's, a private runtime dir, and muted.
+      assert.equal(env.DBUS_SESSION_BUS_ADDRESS, undefined);
+      assert.ok(env.XDG_RUNTIME_DIR && !env.XDG_RUNTIME_DIR.startsWith('/run/user'), `private runtime dir: ${env.XDG_RUNTIME_DIR}`);
+      assert.ok(fs.readFileSync(`/proc/${chrome.pid}/cmdline`, 'utf8').split('\0').includes('--mute-audio'));
     } finally {
       await rung.close();
     }
     assert.ok(!trackedBrowsers().some((b) => b.kind === 'xvfb' || (b.kind === 'wall-rung' && b.userDataDir === dir)), 'both untracked');
     await new Promise((r) => setTimeout(r, 300));
     for (const pid of [xvfb.pid, chrome.pid]) assert.throws(() => process.kill(pid, 0), `pid ${pid} is gone`);
+    const after = xNames();
+    console.log(`X entries after: ${[...after.keys()].join(' ') || '(none)'}`);
+    for (const [p, ino] of before) assert.equal(after.get(p), ino, `${p} is still there, unchanged`);
+    for (const p of after.keys()) assert.ok(before.has(p), `${p} was left behind`);
   } finally {
     Object.assign(process.env, prev);
     for (const k of Object.keys(prev)) if (prev[k] === undefined) delete process.env[k];
