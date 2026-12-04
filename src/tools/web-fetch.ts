@@ -29,6 +29,7 @@ import {
   startHeartbeat,
   wallProfileDir,
   WALL_SESSION_PREFIX,
+  harvestOf,
   type LoginResult,
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
@@ -431,7 +432,7 @@ export async function fetchUrl(
       // The name, not the url: a query string can carry a token, and stderr is a log.
       log(`${wall}: bot wall; opening a window for the human to clear it`);
       notify(host, { force: true });
-      return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS, undefined, identity ? { identity } : {});
+      return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS, undefined, { ...(identity ? { identity } : {}), harvest: true });
     })();
   try {
     waited = await awaitWallSolve(
@@ -490,8 +491,19 @@ export async function fetchUrl(
     };
   }
   // The retry with what the human earned is a render of this key like any other.
+  // human-harvest (O5): the page the window itself showed once it cleared, read
+  // before it closed (session.ts harvestOf), made into a result by the same code as a
+  // render, so its text and title stay inside the untrusted envelope. Used only when
+  // the replay cannot read the page; never a winner, never stored.
+  const harvested = (): FetchResult | undefined => {
+    const h = harvestOf(solved);
+    if (!h) return undefined;
+    const asked = canonicalUrl(opts.url);
+    const { result } = pageResult(h.html, h.status, {}, asked, asked, opts);
+    return walled.has(result) || result.fetchStatus !== 'ok' ? undefined : withNote(result, HARVEST_NOTE);
+  };
   const retryAt = now();
-  if (reserveRender(keyHost, shape, retryAt, budgets.attemptsPerKeyPerDay) !== 'ok') return exhaust(cls, 'attempts-spent', meta?.vendor);
+  if (reserveRender(keyHost, shape, retryAt, budgets.attemptsPerKeyPerDay) !== 'ok') return harvested() ?? exhaust(cls, 'attempts-spent', meta?.vendor);
   // The `wall-<host>` file is kept even when this retry is walled too: it is what a
   // real browser earned, it does no harm, and other paths on the host may read with
   // it (Reddit's HTML listings do, its .json does not).
@@ -506,8 +518,11 @@ export async function fetchUrl(
   recordWall(keyHost, shape, now(), cls, 'human-window', false);
   // A real browser got the page and this one was refused right after: every
   // correction this server has is spent for this host and kind of path.
-  return exhaust(cls, 'solved-still-walled', meta?.vendor);
+  return harvested() ?? exhaust(cls, 'solved-still-walled', meta?.vendor);
 }
+
+/** Said on a result read from the human's own window (human-harvest, O5; the user's Q4 decision). Constant server text. */
+export const HARVEST_NOTE = "read from the human's window";
 
 /** Said on a result a correction other than baseline read. Constant text: the rung id is an enumerated label. */
 function rungNote(id: RungId): string {
@@ -1219,120 +1234,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
       const html = await page.content();
       // The page is in hand: from here on everything is pure code over a string.
       stage = 'extracting';
-      let readable = extractReadable(html, finalUrl);
-      let fetchStatus = classifyHealth(html, status, readable.text);
-      // Sent somewhere that reads as a sign-in step: the page needs a login, or the
-      // session's has lapsed. Checked before the wall test, since a login page that
-      // carries a captcha widget is still a login page and must never open the
-      // bot-wall window. Only a REDIRECT counts: fetching /login itself is fine.
-      if (finalUrl !== url && looksLikeSignIn(finalUrl) && !looksLikeSignIn(url)) fetchStatus = 'login-wall';
-      // A server error that is not a wall (nginx's rate-limit 503 on ntrs.nasa.gov)
-      // used to come back 'ok' with the error page's text as the body. A challenge
-      // served with a 5xx (Cloudflare's 503) is already 'blocked' above and stays a
-      // wall; this one opens no window, since there is nothing for a human to solve.
-      const serverError = status >= 500 && fetchStatus !== 'blocked';
-      if (serverError) fetchStatus = 'blocked';
-      classified = fetchStatus;
-      let note: string | undefined;
-      // A list of posts (src/extract.ts extractListing): one entry per post as the
-      // body, never one post's text or a sign-up modal Readability picked instead.
-      // A wall, a not-found, a sign-in redirect or an HTTP error keeps its name.
-      const posts = fetchStatus === 'blocked' || fetchStatus === '404' || fetchStatus === 'parked' ||
-        status >= 400 || (fetchStatus === 'login-wall' && finalUrl !== url)
-        ? []
-        : extractListing(html, finalUrl);
-      if (posts.length) {
-        readable = { title: readable.title, text: formatListing(posts), listing: posts.length };
-        fetchStatus = 'ok';
-        note = LISTING_NOTE;
-      }
-      const citation = extractCitation(html, finalUrl);
-      if (!citation.title) citation.title = readable.title || finalUrl;
-
-      // Index rescue: the page carries no usable prose (a surviving banner, or
-      // simply a listing) but is dense with on-site links. Return that index as
-      // the body rather than a privacy notice or an empty string.
-      // Never rescue a wall the classifier already named: a bot-check page with
-      // a link-dense footer would otherwise come back 'ok' with no content.
-      // Nor replace a results table or a post listing already recovered from the
-      // page: its rows carry the columns a link list would drop.
-      if (!readable.listing && (fetchStatus === 'consent-wall' || (fetchStatus === 'ok' && readable.text.length < 600 && !readable.tableRows))) {
-        const index = extractLinkIndex(html, finalUrl);
-        if (index.split('\n').length >= 10) {
-          readable = { title: readable.title, text: index };
-          fetchStatus = 'ok';
-          note = 'index page: body is a "label | url" list of on-site links, not prose';
-        }
-      }
-      // A session the caller named that reads as signed out stays signed out, whatever
-      // body was recovered: it gets the "not logged in" error and no jar write-back.
-      // engineering-security, 2026-12-03: a lapsed session on a Reddit search page
-      // came back 'ok' and rolled the logged-out jar over the saved one. A `wall-`
-      // clearance has no login to lose, so the listing reads as content there.
-      const callerSession = opts.session && !opts.session.toLowerCase().startsWith(WALL_SESSION_PREFIX);
-      if (callerSession && classified === 'login-wall') fetchStatus = 'login-wall';
-      // A body that really is empty: classifyHealth reads an empty text as "not
-      // extracted", and the rescue above finds no links in a page with no text.
-      if (fetchStatus === 'ok' && nearEmpty(readable.text)) fetchStatus = 'error-page';
-
-      result = {
-        url: finalUrl,
-        fetchStatus,
-        contentType: 'html',
-        cms: detectCms(html, headers),
-        text: readable.text,
-        citation,
-      };
-      if (note) result.note = note;
-      if (fetchStatus === 'login-wall') {
-        result.error = opts.session
-          ? `session "${opts.session}" is not logged in: the site sent this request to its sign-in page. ` +
-            'Capture it again with session_login.'
-          : 'this page needs a login: the site sent this request to its sign-in page. Capture one with ' +
-            'session_login, then retry with web_fetch({url, session: name}).';
-      }
-      if (fetchStatus === 'consent-wall') {
-        result.error =
-          'a cookie-consent notice was returned instead of page content and could not be dismissed; ' +
-          'the real content may still be in the DOM. Retry, or add an accept selector to ACCEPT_SELECTORS in src/consent.ts';
-      }
-      // Server-authored only: the status code, never the page's title or text, which
-      // stay in the quarantined body. Setting `error` also keeps it out of the cache.
-      if (fetchStatus === 'error-page') {
-        result.error =
-          status >= 400 && status < 500
-            ? `the site answered HTTP ${status}: an error page, not the page asked for; its text is the body`
-            : 'next to no readable text came back: a site error page, or a page that never filled in. ' +
-              'Not a bot wall; retry later, or treat the source as unavailable';
-      }
-      // A 5xx that is no wall was renamed 'blocked' just above: classified as what it was.
-      const cls = classifyWall({ status, headers, html, fetchStatus: serverError ? 'ok' : classified });
-      if (cls) {
-        const vendor = wallVendor(html);
-        wallMeta.set(result, {
-          cls,
-          retryAfter: headers['retry-after'],
-          ...(vendor && WALL_VENDOR_LABELS.includes(vendor) ? { vendor } : {}),
-        });
-      }
-      if (serverError) {
-        result.error = `the site answered HTTP ${status} (unavailable or rate-limited); retry shortly`;
-      } else if (fetchStatus === 'blocked') {
-        walled.add(result);
-        const vendor = wallVendor(html);
-        result.error =
-          `a bot check or CAPTCHA${vendor ? ` (${vendor})` : ''} was returned instead of page content. ` +
-          (opts.session
-            ? (wallAdvice ?? `Session "${opts.session}" did not get past it; its clearance may have lapsed.`)
-            : 'Have the human clear it once with ' +
-              'session_solve_challenge({name, url}), then retry with web_fetch({url, session: name}). ' +
-              SOLVE_PERMISSION_HINT);
-      }
-      if (opts.links) {
-        const leads = harvestLinks(html, finalUrl, linkScope);
-        result.links = leads.links;
-        result.references = leads.references;
-      }
+      ({ result, classified } = pageResult(html, status, headers, url, finalUrl, opts, wallAdvice));
     }
 
     if (!loaded) {
@@ -1380,6 +1282,142 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
   } finally {
     await cleanup?.();
   }
+}
+
+
+/**
+ * A rendered page's HTML made into a FetchResult: pure code over a string, the same
+ * for a page this server rendered and for one read from the human's window
+ * (human-harvest, O5). Everything the page controls lands in the fields
+ * frameFetchResult fences; only server text goes in `error` and `note`.
+ */
+function pageResult(
+  html: string,
+  status: number,
+  headers: Record<string, string>,
+  url: string,
+  finalUrl: string,
+  opts: FetchOptions,
+  wallAdvice?: string,
+): { result: FetchResult; classified: FetchStatus } {
+  const linkScope: LinkScope = opts.linkScope ?? 'outbound';
+  let result: FetchResult;
+  let classified: FetchStatus;
+  let readable = extractReadable(html, finalUrl);
+  let fetchStatus = classifyHealth(html, status, readable.text);
+  // Sent somewhere that reads as a sign-in step: the page needs a login, or the
+  // session's has lapsed. Checked before the wall test, since a login page that
+  // carries a captcha widget is still a login page and must never open the
+  // bot-wall window. Only a REDIRECT counts: fetching /login itself is fine.
+  if (finalUrl !== url && looksLikeSignIn(finalUrl) && !looksLikeSignIn(url)) fetchStatus = 'login-wall';
+  // A server error that is not a wall (nginx's rate-limit 503 on ntrs.nasa.gov)
+  // used to come back 'ok' with the error page's text as the body. A challenge
+  // served with a 5xx (Cloudflare's 503) is already 'blocked' above and stays a
+  // wall; this one opens no window, since there is nothing for a human to solve.
+  const serverError = status >= 500 && fetchStatus !== 'blocked';
+  if (serverError) fetchStatus = 'blocked';
+  classified = fetchStatus;
+  let note: string | undefined;
+  // A list of posts (src/extract.ts extractListing): one entry per post as the
+  // body, never one post's text or a sign-up modal Readability picked instead.
+  // A wall, a not-found, a sign-in redirect or an HTTP error keeps its name.
+  const posts = fetchStatus === 'blocked' || fetchStatus === '404' || fetchStatus === 'parked' ||
+    status >= 400 || (fetchStatus === 'login-wall' && finalUrl !== url)
+    ? []
+    : extractListing(html, finalUrl);
+  if (posts.length) {
+    readable = { title: readable.title, text: formatListing(posts), listing: posts.length };
+    fetchStatus = 'ok';
+    note = LISTING_NOTE;
+  }
+  const citation = extractCitation(html, finalUrl);
+  if (!citation.title) citation.title = readable.title || finalUrl;
+
+  // Index rescue: the page carries no usable prose (a surviving banner, or
+  // simply a listing) but is dense with on-site links. Return that index as
+  // the body rather than a privacy notice or an empty string.
+  // Never rescue a wall the classifier already named: a bot-check page with
+  // a link-dense footer would otherwise come back 'ok' with no content.
+  // Nor replace a results table or a post listing already recovered from the
+  // page: its rows carry the columns a link list would drop.
+  if (!readable.listing && (fetchStatus === 'consent-wall' || (fetchStatus === 'ok' && readable.text.length < 600 && !readable.tableRows))) {
+    const index = extractLinkIndex(html, finalUrl);
+    if (index.split('\n').length >= 10) {
+      readable = { title: readable.title, text: index };
+      fetchStatus = 'ok';
+      note = 'index page: body is a "label | url" list of on-site links, not prose';
+    }
+  }
+  // A session the caller named that reads as signed out stays signed out, whatever
+  // body was recovered: it gets the "not logged in" error and no jar write-back.
+  // engineering-security, 2026-12-03: a lapsed session on a Reddit search page
+  // came back 'ok' and rolled the logged-out jar over the saved one. A `wall-`
+  // clearance has no login to lose, so the listing reads as content there.
+  const callerSession = opts.session && !opts.session.toLowerCase().startsWith(WALL_SESSION_PREFIX);
+  if (callerSession && classified === 'login-wall') fetchStatus = 'login-wall';
+  // A body that really is empty: classifyHealth reads an empty text as "not
+  // extracted", and the rescue above finds no links in a page with no text.
+  if (fetchStatus === 'ok' && nearEmpty(readable.text)) fetchStatus = 'error-page';
+
+  result = {
+    url: finalUrl,
+    fetchStatus,
+    contentType: 'html',
+    cms: detectCms(html, headers),
+    text: readable.text,
+    citation,
+  };
+  if (note) result.note = note;
+  if (fetchStatus === 'login-wall') {
+    result.error = opts.session
+      ? `session "${opts.session}" is not logged in: the site sent this request to its sign-in page. ` +
+        'Capture it again with session_login.'
+      : 'this page needs a login: the site sent this request to its sign-in page. Capture one with ' +
+        'session_login, then retry with web_fetch({url, session: name}).';
+  }
+  if (fetchStatus === 'consent-wall') {
+    result.error =
+      'a cookie-consent notice was returned instead of page content and could not be dismissed; ' +
+      'the real content may still be in the DOM. Retry, or add an accept selector to ACCEPT_SELECTORS in src/consent.ts';
+  }
+  // Server-authored only: the status code, never the page's title or text, which
+  // stay in the quarantined body. Setting `error` also keeps it out of the cache.
+  if (fetchStatus === 'error-page') {
+    result.error =
+      status >= 400 && status < 500
+        ? `the site answered HTTP ${status}: an error page, not the page asked for; its text is the body`
+        : 'next to no readable text came back: a site error page, or a page that never filled in. ' +
+          'Not a bot wall; retry later, or treat the source as unavailable';
+  }
+  // A 5xx that is no wall was renamed 'blocked' just above: classified as what it was.
+  const cls = classifyWall({ status, headers, html, fetchStatus: serverError ? 'ok' : classified });
+  if (cls) {
+    const vendor = wallVendor(html);
+    wallMeta.set(result, {
+      cls,
+      retryAfter: headers['retry-after'],
+      ...(vendor && WALL_VENDOR_LABELS.includes(vendor) ? { vendor } : {}),
+    });
+  }
+  if (serverError) {
+    result.error = `the site answered HTTP ${status} (unavailable or rate-limited); retry shortly`;
+  } else if (fetchStatus === 'blocked') {
+    walled.add(result);
+    const vendor = wallVendor(html);
+    result.error =
+      `a bot check or CAPTCHA${vendor ? ` (${vendor})` : ''} was returned instead of page content. ` +
+      (opts.session
+        ? (wallAdvice ?? `Session "${opts.session}" did not get past it; its clearance may have lapsed.`)
+        : 'Have the human clear it once with ' +
+          'session_solve_challenge({name, url}), then retry with web_fetch({url, session: name}). ' +
+          SOLVE_PERMISSION_HINT);
+  }
+  if (opts.links) {
+    const leads = harvestLinks(html, finalUrl, linkScope);
+    result.links = leads.links;
+    result.references = leads.references;
+  }
+  return { result, classified };
 }
 
 /**

@@ -412,10 +412,11 @@ export function searchQueryFor(host: string, cls: WallClass, vendor?: string): s
 
 /**
  * Rungs that are enumerated but cannot run in this build: `new-headless` (O2 (d),
- * deferred until it is measured on a host without Chrome), `headed-virtual` and
- * `human-harvest` (O5). The walk skips them; a pin on one is read as baseline.
+ * deferred until it is measured on a host without Chrome) and `headed-virtual`. The
+ * walk skips them; a pin on one is read as baseline. `human-harvest` (O5) is a human
+ * rung: it runs inside the window's capture, never in the walk.
  */
-export const UNAVAILABLE_RUNGS: readonly RungId[] = ['new-headless', 'headed-virtual', 'human-harvest'];
+export const UNAVAILABLE_RUNGS: readonly RungId[] = ['new-headless', 'headed-virtual'];
 
 export interface RungHost {
   /** This host has a GPU headless Chrome can render WebGL on (stealth.ts usableGpu). */

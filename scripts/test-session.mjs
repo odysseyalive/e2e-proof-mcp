@@ -2341,3 +2341,43 @@ test('queueTurn: every label, a rebind\'s session name included, enters the queu
   assert.equal(queueTurn(undefined, 'browser_navigate').label, 'browser_navigate', 'a real tool name is untouched');
   assert.equal(queueTurn(undefined, 'browser_lease_acquire', 'tok').lease, 'tok');
 });
+
+// ── human-harvest (O5): the cleared page, read from the window itself ──────────
+const { harvestOf, harvestable } = await import('../dist/tools/session.js');
+
+test('human-harvest (O5): only the exact page the fetch asked for is harvestable', () => {
+  const asked = 'https://www.example.com/r/forhire/new/?q=1';
+  assert.equal(harvestable('https://www.example.com/r/forhire/new/?q=1', asked), true);
+  assert.equal(harvestable('https://www.example.com/r/forhire/new?x=2', asked), true, 'a trailing slash and the query aside');
+  assert.equal(harvestable('https://example.com/r/forhire/new/', asked), false, 'a parent host on the same site line');
+  assert.equal(harvestable('https://old.example.com/r/forhire/new/', asked), false, 'a sibling host');
+  assert.equal(harvestable('https://evil.test/r/forhire/new/', asked), false, 'another site');
+  assert.equal(harvestable('http://www.example.com/r/forhire/new/', asked), false, 'another scheme');
+  assert.equal(harvestable('https://www.example.com:8443/r/forhire/new/', asked), false, 'another port');
+  assert.equal(harvestable('https://www.example.com/r/forhire/top/', asked), false, 'another page');
+  assert.equal(harvestable('not a url', asked), false);
+});
+
+test('human-harvest (O5): a cleared window yields its page beside the result, never on it; none unasked, none for a window that ended on another page', { skip: skipNoShebang }, async (t) => {
+  const wall = await startWallServer();
+  t.after(() => wall.close());
+  const cap = (name, loginUrl, harvest) =>
+    withHeadlessChrome(() =>
+      sessionAttach({ name, loginUrl, attach: true, challenge: true, profile: 'temp', trust: 'stdio', timeoutMs: 30_000, ...(harvest ? { harvest: true } : {}) }),
+    );
+  const r = await cap('wall-harvest.test', `${wall.base}/fine/`, true);
+  assert.equal(r.ok, true, r.error);
+  const h = harvestOf(r);
+  assert.ok(h, 'the cleared page was read from the window');
+  assert.equal(h.status, 200);
+  assert.match(h.html, /<html/i);
+  assert.ok(!('html' in r) && !JSON.stringify(r).includes('<html'), 'never a field of the tool result');
+  const unasked = await cap('wall-harvest2.test', `${wall.base}/fine/`, false);
+  assert.equal(unasked.ok, true, unasked.error);
+  assert.equal(harvestOf(unasked), undefined, 'no harvest unless web_fetch asks for one');
+  // The window clears on the walled host, but on /sibling/fine, not the page asked for.
+  const port = new URL(wall.base).port;
+  const moved = await cap('wall-harvest3.test', `http://victim.co.localhost:${port}/sibling/start`, true);
+  assert.equal(moved.ok, true, moved.error);
+  assert.equal(harvestOf(moved), undefined, 'a window that ended on another page harvests nothing');
+});

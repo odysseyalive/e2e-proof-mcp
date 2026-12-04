@@ -106,6 +106,10 @@ export interface LoginOptions {
   // throwaway one. Internal only: web_fetch sets it to the `wall-<host>` name it
   // saves under; no tool argument reaches it.
   identity?: string;
+  // The human-harvest rung (O5): once the challenge clears, read the cleared page's
+  // HTML from that window before it closes (harvestOf). Internal only: web_fetch sets
+  // it; no tool argument reaches it, and session_solve_challenge never returns a page.
+  harvest?: boolean;
   // An OPT-IN cap on the wait. Absent is the normal case for a human login: see
   // `wait` below and resolveHumanWait().
   timeoutMs?: number;
@@ -1663,6 +1667,64 @@ async function waitChallengeCleared(port: number, targetUrl: string, w: AttachWa
   }
 }
 
+/** The page a human-harvest read from a cleared window: its main-frame status and HTML. Page-controlled; never reaches text outside the untrusted envelope. */
+export interface Harvest {
+  status: number;
+  html: string;
+}
+
+/** Harvests by result. A map, not a field: a LoginResult is a tool result, and a page must never ride on one. */
+const harvests = new WeakMap<LoginResult, Harvest>();
+
+/** The page a challenge window's human-harvest read (O5), if it read one. */
+export function harvestOf(r: LoginResult): Harvest | undefined {
+  return harvests.get(r);
+}
+
+/** Tests only: what the opener seam stands in for. */
+export function setHarvestForTest(r: LoginResult, h: Harvest): void {
+  harvests.set(r, h);
+}
+
+/**
+ * Whether a window's page is the one the fetch asked for, exactly: same scheme,
+ * hostname and port, and the same path (a trailing slash aside). A page the window
+ * ended on anywhere else is never harvested, even one challengeCleared accepts on the
+ * same site line: its content is not what the fetch asked for.
+ */
+export function harvestable(pageUrl: string, targetUrl: string): boolean {
+  let cur: URL;
+  let tgt: URL;
+  try {
+    cur = new URL(pageUrl);
+    tgt = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  const bare = (p: string) => p.replace(/\/+$/, '') || '/';
+  return (
+    cur.protocol === tgt.protocol &&
+    cur.hostname.toLowerCase() === tgt.hostname.toLowerCase() &&
+    cur.port === tgt.port &&
+    bare(cur.pathname) === bare(tgt.pathname)
+  );
+}
+
+/**
+ * Read ONE page from a cleared window over the capture's own CDP connection: the
+ * first page that is exactly `targetUrl` (harvestable), read again with the same
+ * one-document read-out and judged by the same verdict as the clear. Anything but
+ * 'cleared' (still walled, refused, a failed or spoofed read) harvests nothing.
+ */
+async function harvestWindow(cdp: Browser | undefined, targetUrl: string): Promise<Harvest | undefined> {
+  if (!cdp) return undefined;
+  const page = cdp.contexts().flatMap((c) => c.pages()).find((p) => harvestable(p.url(), targetUrl));
+  if (!page) return undefined;
+  const { status, html } = parseReadOut(await page.evaluate(READ_OUT_EXPR).catch(() => undefined));
+  if (readOutVerdict(status, html, page.url()) !== 'cleared' || typeof status !== 'number' || html === undefined) return undefined;
+  return { status, html };
+}
+
 export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
   reapOrphans(); // clean up anything a previous interrupted run left running
   const out = sessionWritePath(opts.name);
@@ -1838,8 +1900,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     // belong to. Attach has no before/after delta, so this is the site's whole jar.
     const saved = siteCookies(state, siteDomain(opts.loginUrl));
     const hosts = [...new Set(saved.map((c) => (c.domain ?? '').replace(/^\./, '')))].filter(Boolean);
-    button?.finish(true);
-    return {
+    const result: LoginResult = {
       name: opts.name,
       path: out,
       capturedAt: new Date().toISOString(),
@@ -1849,6 +1910,15 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
       authHosts: hosts,
       ...clearance,
     };
+    // human-harvest (O5): the cleared page itself, read from THIS window before the
+    // finally below closes it. Only a passive challenge (no real profile), and kept
+    // beside the result, never on it.
+    if (opts.challenge && opts.harvest && !humanSaves) {
+      const page = await harvestWindow(cdp, opts.loginUrl).catch(() => undefined);
+      if (page) harvests.set(result, page);
+    }
+    button?.finish(true);
+    return result;
   } catch (err) {
     return {
       name: opts.name,
@@ -2811,7 +2881,8 @@ export function solveChallenge(
   timeoutMs?: number,
   profileDirectory?: string,
   // web_fetch only (O4): the host's `wall-<host>` identity profile; never a tool argument.
-  internal: { identity?: string } = {},
+  // and the human-harvest rung (O5): read the cleared page before the window closes.
+  internal: { identity?: string; harvest?: boolean } = {},
 ): Promise<LoginResult> {
   return runCapture(
     {
@@ -2822,6 +2893,7 @@ export function solveChallenge(
       profile,
       profileDirectory,
       ...(internal.identity ? { identity: internal.identity } : {}),
+      ...(internal.harvest ? { harvest: true } : {}),
       timeoutMs,
       trust: ctx?.trust, // the engine refuses profile:'system' unless this is 'stdio'
       // Always human-present: the whole point is a person clearing the wall by hand.
