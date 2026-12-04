@@ -38,6 +38,7 @@ import {
   autoRungBudget,
   failedPassNoWindow,
   fingerprintKey,
+  lastWalledRenderAt,
   gateFor,
   MIN_RATE_COOLDOWN_MS,
   rateCooldownMs,
@@ -202,7 +203,10 @@ export async function fetchUrl(
     return fetchOnce(opts, sessionWallAdvice(opts.session, wall, trusted && canShowWindow()), ctx);
   }
   const key = wallKeyOf(opts.url);
-  if (!trusted || opts.session || !wall || !key) return fetchOnce(opts, undefined, ctx);
+  // Past here `opts.session` can only be a `wall-<host>` clearance. Read by name it
+  // still passes the gate below (an exhausted or policy key sends nothing, whoever
+  // asks: the user's "no endless loop"), then gets one plain read: no ladder, no window.
+  if (!wall || !key || (!trusted && !opts.session)) return fetchOnce(opts, undefined, ctx);
 
   const now = () => seams.now ?? Date.now();
   // The store key carries a non-default port (wallKeyOf); the window, its notice and
@@ -222,6 +226,7 @@ export async function fetchUrl(
   if (gate.kind === 'cooldown') {
     return cooldownResult(opts, gate.until, gate.cls === 'rate-limit' ? 'rate-limit' : gate.noWindow ? 'no-display' : 'rest');
   }
+  if (!trusted || opts.session) return fetchOnce(opts, undefined, ctx);
   const exhaust = (cls: WallClass, reason: ExhaustReason, vendor?: string) =>
     exhaustedResult(opts, setExhausted(keyHost, shape, now(), fp, cls, reason, vendor));
 
@@ -229,7 +234,7 @@ export async function fetchUrl(
   // before the render so concurrent fetches (and servers) cannot overrun it.
   const spentRender = (): FetchResult => {
     if (solving.has(wall)) return errorResult(canonicalUrl(opts.url), 'awaiting-human', awaitingHumanAdvice(host, wall, WALL_WINDOW_MS), opts.links);
-    if (windowsSpent(keyHost, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(keyHost, shape, now()), 'attempts-spent');
+    if (windowsSpent(host, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(keyHost, shape, now()), 'attempts-spent');
     return cooldownResult(opts, setCooldown(keyHost, shape, now(), attemptsFreeAt(keyHost, shape, now()), gateClass(keyHost, shape, now())), 'rest');
   };
   const reservedAt = now();
@@ -255,6 +260,15 @@ export async function fetchUrl(
         });
   const sleep = seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref()));
   const tick = seams.tick ?? Date.now;
+  // Pacing (DESIGN §7.1): a host that has walled is rendered at least minIntervalMs
+  // after its last walled render. This fetch WAITS out what is left (never more than
+  // minIntervalMs), rather than returning 'blocked': the wait is short and bounded,
+  // and a refusal would cost the caller the page for nothing.
+  const since = lastWalledRenderAt(keyHost, now());
+  if (since !== undefined) {
+    const wait = Math.min(budgets.minIntervalMs, since + budgets.minIntervalMs - now());
+    if (wait > 0) await sleep(wait);
+  }
   const firstRung = order[0];
   const first = await renderRung(firstRung);
   const meta = wallMeta.get(first);
@@ -318,7 +332,9 @@ export async function fetchUrl(
   }
   // The day's windows for this host, reserved before one opens (a window already up
   // in this server is joined, never a new one).
-  if (!solving.has(wall) && !reserveWindow(keyHost, now(), budgets.windowsPerHostPerDay)) return exhaust(cls, 'windows-spent', meta?.vendor);
+  // Counted in the HOSTNAME's file, whatever the port: windows are per host (DESIGN
+  // §7.1), and a caller cycling ports must not get a window budget per port.
+  if (!solving.has(wall) && !reserveWindow(host, now(), budgets.windowsPerHostPerDay)) return exhaust(cls, 'windows-spent', meta?.vendor);
 
   // The capture gets no `progress`: its own heartbeat would keep this call open for as
   // long as the window is, which is the hang this bound exists to end. This call

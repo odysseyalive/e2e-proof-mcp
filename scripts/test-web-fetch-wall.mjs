@@ -959,7 +959,7 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     );
     return { name: wallSessionName(wall.base), path: '', capturedAt: '', mode: 'challenge', ok: true };
   };
-  const seams = (now) => ({ notify: () => {}, now, boundMs: 5_000 });
+  const seams = (now) => ({ notify: () => {}, now, boundMs: 5_000, sleep: async () => {} });
   const ctx = { trust: 'stdio' };
   const budgets = WR.effectiveBudgets(WR.loadRuleSet());
   const t0 = Date.now();
@@ -1072,7 +1072,8 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.ok(windows <= budgets.windowsPerHostPerDay, `windows ${windows}`);
     assert.ok(wall.hitsOn('/always-4/') <= budgets.attemptsPerKeyPerDay);
     const st = WR.readHostState(new URL(wall.base).host, t0 + 10).state;
-    assert.ok(st.windows.length <= budgets.windowsPerHostPerDay);
+    // Windows are counted in the hostname's file (F1); renders in the host:port's.
+    assert.ok(WR.readHostState('127.0.0.1', t0 + 10).state.windows.length <= budgets.windowsPerHostPerDay);
     assert.ok(st.keys['/always-4/'].attempts.length <= budgets.attemptsPerKeyPerDay);
   });
 
@@ -1198,6 +1199,36 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
       assert.ok(wall.hitsOn('/always-lg/') >= 1);
     } finally {
       fs.rmSync(refusalsPath(), { force: true });
+    }
+  });
+
+  await t.test('G5: a session named "wall-<host>" passes the gate: an exhausted key sends nothing to it either', async () => {
+    // The key test 5 left exhausted (from a week after t0, under its rules file).
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const hits = wall.hitsOn('/always-2/');
+    for (const trust of ['stdio', undefined]) {
+      const r = await fetchUrl({ url: `${wall.base}/always-2/a`, session: wallSessionName(wall.base) }, trust ? { trust } : undefined, opener, seams(t0 + 7 * 86_400_000 + 60_100));
+      assert.equal(r.wallState, 'exhausted', `trust ${trust}`);
+    }
+    assert.equal(wall.hitsOn('/always-2/'), hits, 'no request');
+  });
+
+  await t.test('F1: the window budget is per hostname, whatever the port', async () => {
+    freshWalls();
+    windows = 0;
+    const never = async () => {
+      windows++;
+      return { name: wallSessionName(wall.base), path: '', capturedAt: '', mode: 'challenge', ok: false, error: 'timed out' };
+    };
+    const others = [await startWallServer(), await startWallServer()];
+    try {
+      const results = [];
+      for (const w of [wall, ...others]) results.push(await fetchUrl({ url: `${w.base}/always-f1/a` }, ctx, never, seams(t0)));
+      assert.equal(windows, budgets.windowsPerHostPerDay, 'the budget holds across ports');
+      assert.equal(results.at(-1).wallState, 'exhausted');
+      assert.equal(WR.readHostState('127.0.0.1', t0).state.windows.length, budgets.windowsPerHostPerDay);
+    } finally {
+      for (const w of others) await w.close();
     }
   });
 

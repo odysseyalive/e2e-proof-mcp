@@ -95,6 +95,7 @@ test('the ladder walk: promote, start at the winner, demote, budgets, host-heade
   const { fetchUrl } = await import('../dist/tools/web-fetch.js');
   const { closeBrowser } = await import('../dist/browser.js');
   const lifetime = await import('../dist/lifetime.js');
+  const { setGpuProbe } = await import('../dist/stealth.js');
   const rungLive = () => lifetime.trackedBrowsers().some((b) => b.kind === 'wall-rung');
   let serveRung = true;
   const reqs = [];
@@ -183,6 +184,26 @@ test('the ladder walk: promote, start at the winner, demote, budgets, host-heade
     const late = await fetchUrl({ url: `${base}/slow/1` }, ctx, undefined, seams(t0, { tick: () => (clock += 10 * 60_000) }));
     assert.notEqual(late.fetchStatus, 'ok');
     assert.deepEqual(since(i).map((x) => x.viaRung), [false], 'the wall-clock budget was spent before the first rung');
+  });
+
+  await t.test('pacing (G1): a render to a host that walled waits out minIntervalMs since its last walled render', async () => {
+    freshWalls();
+    serveRung = false;
+    try {
+      const paced = [];
+      const s = (now) => seams(now, { sleep: async (ms) => paced.push(ms), rungAvailable: () => undefined });
+      setGpuProbe({ platform: 'darwin' });
+      await fetchUrl({ url: `${base}/pace-a/1` }, ctx, undefined, s(t0));
+      assert.deepEqual(paced, [], 'a host that never walled is not paced');
+      const min = WR.effectiveBudgets(WR.loadRuleSet()).minIntervalMs;
+      await fetchUrl({ url: `${base}/pace-b/1` }, ctx, undefined, s(t0 + 500));
+      assert.deepEqual(paced, [min - 500], 'the rest of the interval, before the first render');
+      await fetchUrl({ url: `${base}/pace-c/1` }, ctx, undefined, s(t0 + 500 + min + 1));
+      assert.deepEqual(paced, [min - 500], 'nothing once the interval has passed');
+    } finally {
+      serveRung = true;
+      setGpuProbe({});
+    }
   });
 
   await t.test('a gpu:false rule and no GPU: the gpu rung never runs', async () => {

@@ -229,8 +229,13 @@ test('learned state: owner-only, by host, safe file names, read from disk every 
   for (const host of ['[::1]', '..', 'a..b', 'x/../../etc', 'UPPER.test']) {
     const p = W.learnedPath(host);
     assert.equal(path.dirname(p), path.join(dir, 'learned'), host);
-    if (host !== 'UPPER.test') assert.match(path.basename(p), /^h-[0-9a-f]{32}\.json$/, host);
+    if (host !== 'UPPER.test') assert.match(path.basename(p), /^_h-[0-9a-f]{32}\.json$/, host);
   }
+  // F2 (security O3 review): a plain host that looks like a hash never shares a hashed host's file.
+  const hashed = path.basename(W.learnedPath('[::1]:9'), '.json');
+  assert.notEqual(W.learnedPath(hashed), W.learnedPath('[::1]:9'));
+  assert.notEqual(W.learnedPath(hashed.slice(1)), W.learnedPath('[::1]:9'));
+  assert.equal(path.basename(W.learnedPath('www.reddit.com:8443')), 'www.reddit.com_8443.json');
   const r = W.updateHostState('a.test', now, (s) => W.takeWindow(s, now, 2));
   assert.deepEqual(r, { ok: true, value: true });
   if (process.platform !== 'win32') {

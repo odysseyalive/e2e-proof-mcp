@@ -178,6 +178,12 @@ export function releaseRender(host: string, shape: string, at: number, now: numb
   );
 }
 
+/** When this host (and port) last had a walled render, from its learned file; undefined when it never has. */
+export function lastWalledRenderAt(host: string, now: number): number | undefined {
+  const read = readHostState(host, now, WALL_VENDOR_LABELS);
+  return read.corrupt ? undefined : read.state.lastRenderAt;
+}
+
 /** Reserve one human window for the host. False when the day's budget is used or the store failed closed. */
 export function reserveWindow(host: string, now: number, cap: number): boolean {
   const r = updateHostState(host, now, (s) => takeWindow(s, now, cap), WALL_VENDOR_LABELS);

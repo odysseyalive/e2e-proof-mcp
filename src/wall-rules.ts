@@ -648,7 +648,9 @@ export function hostFileName(host: string): string {
   // A non-default port is part of the key: `name:port` is `name_port` (no DNS name holds `_`).
   const m = /^(.+):(\d{1,5})$/.exec(h);
   if (m && plain(m[1])) return `${m[1]}_${m[2]}.json`;
-  return `h-${crypto.createHash('sha256').update(h).digest('hex').slice(0, 32)}.json`;
+  // `_` first: a plain name always starts with [a-z0-9], so no plain host can name a
+  // hashed file (security O3 review F2: `h-<hex>` is itself a valid plain name).
+  return `_h-${crypto.createHash('sha256').update(h).digest('hex').slice(0, 32)}.json`;
 }
 
 export function learnedDir(): string {
