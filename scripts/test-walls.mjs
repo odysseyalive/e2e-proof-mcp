@@ -285,6 +285,53 @@ test('wall_report with real reads (BROWSER=1): an ok page counts, a walled findi
   assert.equal(fs.readFileSync(WR.learnedPath(host), 'utf8'), before, 'the walled host\'s budgets are untouched');
 });
 
+/** A server on an explicit loopback address, port 0 read back, counting hits by path. */
+async function countingServer(address, handler = (req, res) => res.end('<html><head><title>Refused Host</title></head><body><p>reached</p></body></html>')) {
+  const { default: http } = await import('node:http');
+  const hits = [];
+  const server = http.createServer((req, res) => {
+    hits.push(req.url);
+    handler(req, res);
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, address, resolve));
+  const { port } = server.address();
+  assert.ok(Number.isInteger(port) && port > 0, 'a real port was bound');
+  return { port, hits, close: () => new Promise((r) => server.close(r)) };
+}
+
+test('O8 slice C: the verification read sends nothing to a refused host on a redirect hop: an IP literal and a trailing-dot name get 0 requests', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { verificationRead } = await import('../dist/tools/web-fetch.js');
+  const { closeBrowser } = await import('../dist/browser.js');
+  const ip = await countingServer('127.0.0.2');
+  const dot = await countingServer('127.0.0.1');
+  const page = (title) => `<html><head><title>${title}</title></head><body><article><p>${'A finding page about headless refusals. '.repeat(20)}</p></article></body></html>`;
+  const start = await countingServer('127.0.0.1', (req, res) => {
+    const to = { '/to-ip': `http://127.0.0.2:${ip.port}/x`, '/to-dot': `http://refused.localhost.:${dot.port}/x`, '/to-open': `http://127.0.0.1:${dot.port}/open` }[req.url];
+    if (to) {
+      res.writeHead(302, { location: to });
+      return res.end();
+    }
+    res.end(page('Start'));
+  });
+  t.after(async () => {
+    await Promise.all([ip.close(), dot.close(), start.close()]);
+    await closeBrowser();
+  });
+  const refused = new Set(['127.0.0.2', 'refused.localhost']);
+  const refuse = (h) => refused.has(h);
+  for (const path_ of ['/to-ip', '/to-dot']) {
+    const { result, touched } = await verificationRead(`http://127.0.0.1:${start.port}${path_}`, refuse, ['refused.localhost']);
+    assert.equal(touched, true, `${path_}: the read went toward a refused host, so it is not counted`);
+    assert.notEqual(result.fetchStatus, 'ok', `${path_}: nothing was read there`);
+  }
+  assert.deepEqual(ip.hits, [], 'the refused IP literal received 0 requests');
+  assert.deepEqual(dot.hits, [], 'the refused trailing-dot name received 0 requests');
+  // The control: a hop to a host that is not refused is followed (the pause blocks only what it must).
+  const open = await verificationRead(`http://127.0.0.1:${start.port}/to-open`, refuse, ['refused.localhost']);
+  assert.equal(open.touched, false);
+  assert.deepEqual(dot.hits, ['/open'], 'the unrefused hop was sent once');
+});
+
 // ── wall_rules (slice B) ───────────────────────────────────────────────────────
 
 const { wallRules, wallRulesTool, PINNABLE_RUNGS } = await import('../dist/tools/walls.js');

@@ -940,10 +940,13 @@ export async function openRungContext(opts: {
   host?: string;
   virtual?: boolean;
   /**
-   * wall_report's verification read (O6, security F1-1): sites this browser must never
-   * reach, on any hop. `refuseNames` (DNS names) fail in the resolver, so a redirect
-   * hop onto one is never sent; `refuse` aborts any routed request to a matching host
-   * (an IP literal included) and marks a main-frame navigation toward one as leftSite.
+   * wall_report's verification read (O6, security F1-1; O8). The control is the caller's
+   * per-request pause (web-fetch.ts holdRequests), which judges every request of the
+   * page, each redirect hop included, before it is sent. Here, belts only: `refuseNames`
+   * (DNS names as spelled) fail in the resolver for what that pause does not see (a
+   * worker's requests); `refuse` aborts the first hop of any routed request to a
+   * matching host and every sub-frame document, and marks a main-frame navigation
+   * toward a refused host as leftSite. Service workers are blocked.
    */
   refuse?: (hostname: string) => boolean;
   refuseNames?: readonly string[];
@@ -971,19 +974,31 @@ export async function openRungContext(opts: {
   const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: [...stealthArgs(opts.gpu), ...(rules ? [`--host-resolver-rules=${rules}`] : [])] });
   const handle = trackBrowser({ kind: 'wall-rung', close: () => browser.close() });
   try {
-    const context = await browser.newContext({ ...stealthContextOptions, ...(opts.storageState ? { storageState: opts.storageState } : {}) });
+    const context = await browser.newContext({
+      ...stealthContextOptions,
+      ...(opts.storageState ? { storageState: opts.storageState } : {}),
+      // A worker the page registers could answer requests no route or pause sees.
+      ...(opts.refuse ? { serviceWorkers: 'block' as const } : {}),
+    });
     let touched = false;
     const refuse = opts.refuse;
     if (refuse) {
       const refused = (url: string) => {
         try {
           const u = new URL(url);
-          return (u.protocol === 'http:' || u.protocol === 'https:') && refuse(u.hostname.toLowerCase().replace(/^\[|\]$/g, ''));
+          return (u.protocol === 'http:' || u.protocol === 'https:') && refuse(u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''));
         } catch {
           return true; // cannot tell: the safe side
         }
       };
       await context.route('**/*', (route) => {
+        let subFrame = false;
+        try {
+          subFrame = route.request().resourceType() === 'document' && route.request().frame().parentFrame() !== null;
+        } catch {
+          subFrame = true;
+        }
+        if (subFrame) return route.abort('blockedbyclient');
         if (!refused(route.request().url())) return route.fallback();
         try {
           if (route.request().isNavigationRequest() && !route.request().frame().parentFrame()) touched = true;

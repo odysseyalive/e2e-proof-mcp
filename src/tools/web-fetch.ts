@@ -547,11 +547,15 @@ export async function fetchUrl(
 }
 
 /**
- * wall_report's verification read (O6, security F1-1): one plain render in a separate
- * short-lived browser that can reach no refused site on any hop (the walled site, and
- * hosts whose keys web_fetch stopped for). No gate, no ladder, no window, nothing
- * learned. `touched` is true when a main-frame navigation went toward a refused site:
- * the caller does not count that read, whatever it returned.
+ * wall_report's verification read (O6, security F1-1; O8): one plain render in a separate
+ * short-lived browser. Every request the page's own target sends, each redirect hop
+ * included, is paused and judged on its own host before it is sent (holdRequests): one
+ * to a refused site (the walled site, and hosts whose keys web_fetch stopped for; an IP
+ * literal or a trailing-dot spelling alike) is failed unsent. No sub-frame is loaded,
+ * and no service worker runs. A dedicated or shared worker's own requests are outside
+ * that pause: they keep the first-hop route and the resolver rule (DNS names only). No
+ * gate, no ladder, no window, nothing learned. `touched` is true when a main-frame
+ * navigation went toward a refused site: the caller does not count that read.
  */
 export async function verificationRead(
   url: string,
@@ -1105,7 +1109,7 @@ interface RungLaunch {
   virtual?: boolean;
   /** Set by the render: a main-frame navigation off the walled site was refused (or, with `refuse`, toward a refused site). */
   leftSite?: boolean;
-  /** wall_report's verification read: sites no hop may reach (openRungContext). */
+  /** wall_report's verification read: hosts no request of the page may reach (holdRequests, openRungContext). */
   refuse?: (hostname: string) => boolean;
   refuseNames?: readonly string[];
 }
@@ -1182,7 +1186,19 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
         return rung.close();
       };
       page = await rung.context.newPage();
-      if (launch.headers) await routeRuleHeaders(page, url, launch.headers);
+      if (launch.refuse) {
+        // wall_report's verification read: every request is judged on its own URL before it is sent.
+        const refuse = launch.refuse;
+        await holdRequests(page, (hop, kind) => {
+          if (!/^https?:$/.test(hop.protocol)) return false;
+          // A sub-frame is never loaded: a verification read needs the page's own text, and a
+          // frame in another process is a target this pause does not see.
+          if (kind === 'frame') return true;
+          const refused = refuse(hop.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''));
+          if (refused && kind === 'main') launch.leftSite = true;
+          return refused;
+        });
+      } else if (launch.headers) await routeRuleHeaders(page, url, launch.headers);
     } else if (opts.session) {
       const file = sessionFilePath(opts.session);
       if (!fs.existsSync(file)) {
@@ -1547,6 +1563,36 @@ async function routeRuleHeaders(page: Page, url: string, rule: HeaderRule): Prom
   });
   // Documents only: subresources are never paused, so they never wait on this.
   await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }] });
+}
+
+/**
+ * Pause EVERY request this page's own target makes, redirect hops included, inside
+ * Chrome's network stack, and fail the ones `refuse` names before a byte is sent (O8,
+ * security O6 re-review: a refused IP literal or trailing-dot host was reached through a
+ * redirect, because Playwright's route sees only the first hop and the resolver rule
+ * matches names as spelled). CDP Fetch at the request stage pauses each redirect hop
+ * again as its own request (as routeRuleHeaders relies on), so every hop is judged on its
+ * own URL. `kind`: `main` is a main-frame document (a navigation or one of its hops),
+ * `frame` another frame's document, `other` a subresource. A URL that does not parse is
+ * refused. A judge that throws refuses.
+ */
+async function holdRequests(page: Page, refuse: (hop: URL, kind: 'main' | 'frame' | 'other') => boolean): Promise<void> {
+  const cdp = await page.context().newCDPSession(page);
+  const tree = (await cdp.send('Page.getFrameTree')) as { frameTree: { frame: { id: string } } };
+  const mainFrame = tree.frameTree.frame.id;
+  cdp.on('Fetch.requestPaused', (e: { requestId: string; frameId: string; resourceType: string; request: { url: string } }) => {
+    let stop = true;
+    try {
+      const kind = e.resourceType !== 'Document' ? 'other' : e.frameId === mainFrame ? 'main' : 'frame';
+      stop = refuse(new URL(e.request.url), kind);
+    } catch {
+      /* cannot tell: the safe side */
+    }
+    void cdp
+      .send(stop ? 'Fetch.failRequest' : 'Fetch.continueRequest', stop ? { requestId: e.requestId, errorReason: 'BlockedByClient' } : { requestId: e.requestId })
+      .catch(() => {});
+  });
+  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
 }
 
 /** A PDF's header may sit anywhere in its first kilobyte (PDF 1.7, 7.5.2 note). */

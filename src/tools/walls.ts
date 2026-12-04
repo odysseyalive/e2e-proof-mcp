@@ -75,7 +75,8 @@ export type FindingRejection =
 export interface ReportSeams {
   /**
    * Replaces the verification read (tests). The default is verificationRead: a plain
-   * render in a short-lived browser that can reach no refused site on any hop.
+   * render in a short-lived browser whose every page request, each redirect hop
+   * included, is judged before it is sent; one to a refused host is failed unsent.
    */
   fetch?: (url: string, refuse: (hostname: string) => boolean, refuseNames: readonly string[]) => Promise<FetchResult | { result: FetchResult; touched: boolean }>;
   now?: number;
@@ -130,9 +131,11 @@ function reportBody(host: string, state: HostState, now: number): string {
  * Verify the findings and build the report. Refuses (constant text) unless at least
  * one finding is an http(s) URL off the walled site that passes the outbound guard
  * and that web_fetch reads `ok`. The read is verificationRead (src/tools/web-fetch.ts):
- * a plain render in a short-lived browser that opens no window, walks no ladder, writes
- * no learned state and can reach the walled site, or a host web_fetch has stopped for,
- * on no hop; a finding whose own key is not open gets no request at all.
+ * a plain render in a short-lived browser that opens no window, walks no ladder and writes
+ * no learned state. Each request of its page, every redirect hop included, is judged
+ * before it is sent: one to the walled site or a host web_fetch has stopped for is failed
+ * unsent, and a read that tried is not counted. A finding whose own key is not open gets
+ * no request at all.
  */
 export async function wallReport(args: Record<string, unknown>, seams: ReportSeams = {}): Promise<ReportResult> {
   const now = seams.now ?? Date.now();
