@@ -887,3 +887,48 @@ test('solve-profile rung (O4): the site it is held to is the walled host\'s, an 
   assert.equal(identitySite('localhost'), 'localhost');
   assert.doesNotMatch(IDENTITY_OFF_SITE, /https?:|\//, 'constant text: no URL');
 });
+
+// The solve-profile rung (O4) runs on the host's identity profile under login-profiles/,
+// which the orphan reaper's patterns leave alone on purpose (a human's solve window uses
+// it). So its Chrome is ours to close only through the registry: tracked as `wall-rung`
+// with that dir and the pid found for it, which is what shutdown kills and what a later
+// server's reaper kills once this one is gone. Closed with its one render, never idle.
+test('solve-profile rung (O4): registered as wall-rung on the identity profile with its Chrome pid, reapable after a crash, gone on close', { skip: E2E_SKIP, timeout: 90_000 }, async () => {
+  const { openRungContext, identityRungOpen } = await import('../dist/browser.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-identity-'));
+  const dir = path.join(root, 'wall-127.0.0.1');
+  fs.mkdirSync(dir, { mode: 0o700 }); // the profile a human solve made
+  const before = trackedBrowsers().filter((b) => b.kind === 'wall-rung').length;
+  try {
+    const rung = await openRungContext({ gpu: false, profileDir: dir, host: '127.0.0.1' });
+    let entry;
+    try {
+      const live = trackedBrowsers().filter((b) => b.kind === 'wall-rung');
+      assert.equal(live.length, before + 1);
+      entry = live.find((b) => b.userDataDir === dir);
+      assert.ok(entry, `a wall-rung entry on the identity profile: ${JSON.stringify(live)}`);
+      assert.equal(entry.idleClose, false, 'never idle-closed: it lives for one render');
+      assert.notEqual(entry.reapable, false, 'reapable: it is not the user\'s own profile');
+      assert.equal(identityRungOpen(dir), true);
+      // The pid is the Chrome root on that dir: what shutdown kills, and what the reaper matches.
+      assert.ok(entry.pid, 'its Chrome pid was found');
+      const table = lifetime.procTable();
+      assert.equal(chromeRootDir(table.get(entry.pid)), dir);
+      assert.deepEqual(processesOn(dir).filter((pid) => pid === entry.pid), [entry.pid]);
+      // Owned by a live server (this one): nothing kills it; no pattern takes a login profile.
+      assert.ok(!planReap(table, []).kill.some((k) => k.pid === entry.pid), 'not an orphan while its server lives');
+      // Listed by a server that is gone (a crash skipped shutdown): the next server reaps it.
+      const dead = { file: 'dead.json', data: { format: 1, server: { pid: DEAD_PID, start: 1, startedAt: '' }, client: { pid: DEAD_PID }, browsers: [entry] } };
+      const k = planReap(table, [dead]).kill.find((x) => x.pid === entry.pid);
+      assert.ok(k, 'a dead server\'s identity rung is reaped');
+      assert.equal(k.userDataDir, dir);
+    } finally {
+      await rung.close();
+    }
+    assert.equal(trackedBrowsers().filter((b) => b.kind === 'wall-rung').length, before, 'unregistered on close');
+    assert.equal(identityRungOpen(dir), false, 'the profile is free again');
+    await assertAllGone([dir]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
