@@ -212,17 +212,38 @@ test('round-robin order is pure: served-longest-ago session first, FIFO within o
   assert.deepEqual(order, ['4', '3', '1', '5', '2']);
 });
 
+/**
+ * Milliseconds this thread has spent runnable but waiting for a CPU (Linux schedstat "run_delay"),
+ * or undefined where there is no such file. That wait is the machine's, not the code's: under a load
+ * average of 30 on 4 cores it was most of a 1 ms call's wall time. Time the thread spent on a CPU,
+ * asleep or blocked on I/O is not in it, so a lane that burns CPU or waits still shows.
+ */
+function runQueueMs() {
+  try {
+    return Number(fs.readFileSync('/proc/thread-self/schedstat', 'utf8').split(' ')[1]) / 1e6;
+  } catch {
+    return undefined;
+  }
+}
+
 test('uncontended overhead: taking and releasing a render slot costs a few ms', async (t) => {
   const l = lane();
   withEnv(t, { PLAYWRIGHT_MCP_E2E_SLOT_DIR: l.dir, E2E_PROOF_MCP_RENDER_SLOTS: '2' });
   const { takeRender } = await import('../dist/render-lane.js');
   (await takeRender('warm-up')).release();
   const N = 200;
+  const q0 = runQueueMs();
   const t0 = process.hrtime.bigint();
   for (let i = 0; i < N; i++) (await takeRender('browser_snapshot')).release();
-  const perCallMs = Number(process.hrtime.bigint() - t0) / 1e6 / N;
-  console.log(`# render lane, uncontended take+release: ${perCallMs.toFixed(3)} ms per call (${N} calls)`);
-  assert.ok(perCallMs < 10, `${perCallMs} ms per call`);
+  const wallMs = Number(process.hrtime.bigint() - t0) / 1e6;
+  // Every call here runs on this one thread (sync fs, an already-settled start time), so wall time
+  // less this thread's wait for a CPU is the calls' own cost: the same number on a quiet machine.
+  const queuedMs = q0 === undefined ? 0 : runQueueMs() - q0;
+  // A clock that read garbage (NaN, more wait than wall time) must fail, never pass by subtracting it.
+  assert.ok(queuedMs >= 0 && queuedMs <= wallMs, `CPU wait ${queuedMs} ms is not within the ${wallMs} ms wall time`);
+  const perCallMs = (wallMs - queuedMs) / N;
+  console.log(`# render lane, uncontended take+release: ${perCallMs.toFixed(3)} ms per call (${(wallMs / N).toFixed(3)} wall, ${(queuedMs / N).toFixed(3)} of it waiting for a CPU; ${N} calls)`);
+  assert.ok(perCallMs < 10, `${perCallMs} ms per call (${wallMs / N} wall, ${queuedMs / N} waiting for a CPU)`);
 });
 
 test('the status shows render holders and waiters by session', async () => {
