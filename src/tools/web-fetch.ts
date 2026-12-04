@@ -39,6 +39,7 @@ import {
   MIN_RATE_COOLDOWN_MS,
   rateCooldownMs,
   recordSuccess,
+  releaseRender,
   recordWall,
   reserveRender,
   reserveWindow,
@@ -219,7 +220,9 @@ export async function fetchUrl(
     if (windowsSpent(host, now(), budgets.windowsPerHostPerDay)) return exhaust(gateClass(host, shape, now()), 'attempts-spent');
     return cooldownResult(opts, setCooldown(host, shape, now(), attemptsFreeAt(host, shape, now()), gateClass(host, shape, now())), 'rest');
   };
-  if (gate.known && !gate.corrupt && reserveRender(host, shape, now(), budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
+  const reservedAt = now();
+  const reserved = gate.known && !gate.corrupt;
+  if (reserved && reserveRender(host, shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
 
   const saved = fs.existsSync(sessionFilePath(wall));
   const first = await fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx);
@@ -232,6 +235,7 @@ export async function fetchUrl(
   }
   // An unreachable read used no clearance: nothing answered to be shown one.
   if (!walled.has(first)) {
+    if (reserved) releaseRender(host, shape, reservedAt, now());
     if (first.fetchStatus === 'ok' && !gate.corrupt) recordSuccess(host, shape, now(), 'baseline', fp);
     return saved && first.fetchStatus !== 'unreachable'
       ? withNote(first, `read with the saved bot-wall clearance "${wall}"`)
@@ -328,13 +332,17 @@ export async function fetchUrl(
     };
   }
   // The retry with what the human earned is a render of this key like any other.
-  if (reserveRender(host, shape, now(), budgets.attemptsPerKeyPerDay) !== 'ok') return exhaust(cls, 'attempts-spent', meta?.vendor);
+  const retryAt = now();
+  if (reserveRender(host, shape, retryAt, budgets.attemptsPerKeyPerDay) !== 'ok') return exhaust(cls, 'attempts-spent', meta?.vendor);
   // The `wall-<host>` file is kept even when this retry is walled too: it is what a
   // real browser earned, it does no harm, and other paths on the host may read with
   // it (Reddit's HTML listings do, its .json does not).
   const retry = await fetchOnce({ ...opts, session: wall }, solvedStillWalledAdvice(dataPath), ctx);
   if (!walled.has(retry)) {
-    if (retry.fetchStatus === 'ok') recordSuccess(host, shape, now(), 'human-window', fp);
+    releaseRender(host, shape, retryAt, now());
+    // The rung that rendered is baseline with the human's clearance: a human rung is
+    // never a winner the walk could start at.
+    if (retry.fetchStatus === 'ok') recordSuccess(host, shape, now(), 'baseline', fp);
     return withNote(retry, `bot wall cleared by the human; saved as "${wall}" for later fetches`);
   }
   recordWall(host, shape, now(), cls, 'human-window', false);

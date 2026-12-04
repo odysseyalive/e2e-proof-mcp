@@ -572,6 +572,38 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.match(r.note, /saved bot-wall clearance/);
   });
 
+  await t.test('a key that walled once and now reads spends no wall budget: every read past the day cap is still ok', async () => {
+    const walls = freshWalls();
+    process.env.DISPLAY = process.env.DISPLAY || ':0';
+    const name = wallSessionName(base);
+    const clearance = path.join(sessions, `${name}.json`);
+    fs.rmSync(clearance, { force: true });
+    let solves = 0;
+    const solve = async () => {
+      solves++;
+      fs.writeFileSync(
+        clearance,
+        JSON.stringify({ cookies: [{ name: 'cleared', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }),
+        { mode: 0o600 },
+      );
+      return { name, path: '', capturedAt: '', mode: 'challenge', ok: true };
+    };
+    const first = await fetchUrl({ url: `${base}/k1/a` }, { trust: 'stdio' }, solve, { notify: () => {} });
+    assert.equal(first.fetchStatus, 'ok');
+    assert.equal(solves, 1);
+    const cap = WR.effectiveBudgets(WR.loadRuleSet()).attemptsPerKeyPerDay;
+    for (let i = 0; i < cap + 3; i++) {
+      const r = await fetchUrl({ url: `${base}/k1/a?i=${i}` }, { trust: 'stdio' }, solve, { notify: () => {} });
+      assert.equal(r.fetchStatus, 'ok', `read ${i}: ${r.wallState ?? ''} ${r.error ?? ''}`);
+      assert.equal(r.wallState, undefined);
+    }
+    assert.equal(solves, 1);
+    const k = WR.readHostState('127.0.0.1', Date.now()).state.keys['/k1/'];
+    assert.equal(k.attempts.length, 1, 'only the walled render is counted');
+    assert.equal(k.winner.rung, 'baseline', 'the rung that rendered, never a human rung');
+    assert.ok(walls);
+  });
+
   await t.test('a redirect to a sign-in page is a login wall, never a bot wall', async () => {
     // LinkedIn, 2026-10-30: a lapsed session landed on /uas/login and was reported as
     // "a bot check or CAPTCHA". It is a login, and no wall window may open for it.
@@ -673,6 +705,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.equal(again.fetchStatus, 'blocked');
     assert.equal(again.wallState, 'exhausted');
     assert.equal(again.retryAt, r.retryAt);
+    assert.equal(again.error, r.error, 'the same text, byte for byte');
     // The HTML page on the same host is another shape: its wall still opens the window.
     fs.rmSync(clearance, { force: true });
     const page = await fresh.fetchUrl({ url: `${base}/r/x/new/` }, { trust: 'stdio' }, solve);
@@ -963,6 +996,33 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.doesNotMatch(last.error, /wall_report|always-2|https?:/, 'names no tool that does not exist, and no path');
     assert.match(last.searchQuery, /^"?[^/?]*127\.0\.0\.1 headless Chrome Playwright/);
     assert.doesNotMatch(last.searchQuery, /always|\//);
+  });
+
+  await t.test('carry-over (i): a 403 "access denied" window that never clears is bounded: 2 windows, then exhausted', async () => {
+    freshWalls();
+    windows = 0;
+    const never = async () => {
+      windows++;
+      return { name: wallSessionName(wall.base), path: '', capturedAt: '', mode: 'challenge', ok: false, error: 'timed out' };
+    };
+    const a = await fetchUrl({ url: `${wall.base}/always-i/a` }, ctx, never, seams(t0));
+    assert.match(a.error, /ended without clearing it/);
+    const b = await fetchUrl({ url: `${wall.base}/always-i/a` }, ctx, never, seams(t0 + 1));
+    assert.match(b.error, /ended without clearing it/);
+    const c = await fetchUrl({ url: `${wall.base}/always-i/a` }, ctx, never, seams(t0 + 2));
+    assert.equal(windows, 2);
+    assert.equal(c.wallState, 'exhausted');
+    const hits = wall.hitsOn('/always-i/');
+    await fetchUrl({ url: `${wall.base}/always-i/a` }, ctx, never, seams(t0 + 3));
+    assert.equal(wall.hitsOn('/always-i/'), hits);
+    assert.equal(windows, 2);
+  });
+
+  await t.test('a host that never walls gets no learned file at all (the host list is history)', async () => {
+    const dir = freshWalls();
+    const r = await fetchUrl({ url: `${wall.base}/echo?never-walled=1` }, ctx, opener, seams(t0));
+    assert.equal(r.fetchStatus, 'ok');
+    assert.equal(fs.existsSync(dir), false);
   });
 
   await t.test('3. a new server process (fresh module) still returns exhausted, with 0 hits and 0 windows', async () => {

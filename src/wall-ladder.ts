@@ -144,6 +144,24 @@ export function reserveRender(host: string, shape: string, now: number, cap: num
   return !r.ok ? 'closed' : r.value ? 'ok' : 'spent';
 }
 
+/**
+ * Give back a render reserved at `at` that came back NOT walled (content, a 404, a
+ * login, an unreachable host): the day's budget counts walled renders only, so a key
+ * that walled once and now reads is never starved by its own good reads.
+ */
+export function releaseRender(host: string, shape: string, at: number, now: number): void {
+  updateHostState(
+    host,
+    now,
+    (s) => {
+      const k = s.keys[shape];
+      const i = k ? k.attempts.lastIndexOf(at) : -1;
+      if (k && i >= 0) k.attempts.splice(i, 1);
+    },
+    WALL_VENDOR_LABELS,
+  );
+}
+
 /** Reserve one human window for the host. False when the day's budget is used or the store failed closed. */
 export function reserveWindow(host: string, now: number, cap: number): boolean {
   const r = updateHostState(host, now, (s) => takeWindow(s, now, cap), WALL_VENDOR_LABELS);
