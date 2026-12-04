@@ -932,8 +932,8 @@ async function seedFromSession(context: BrowserContext, dir: string, file: strin
  * so the only difference from the baseline render is the correction itself.
  * Closed by the caller once the render is done; close() never throws.
  */
-export async function openRungContext(opts: { gpu: boolean; storageState?: string; profileDir?: string }): Promise<SessionContext> {
-  if (opts.profileDir) return openIdentityRung(opts.profileDir, opts.gpu);
+export async function openRungContext(opts: { gpu: boolean; storageState?: string; profileDir?: string; host?: string }): Promise<SessionContext> {
+  if (opts.profileDir) return openIdentityRung(opts.profileDir, opts.gpu, opts.host ?? '');
   const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: stealthArgs(opts.gpu) });
   const handle = trackBrowser({ kind: 'wall-rung', close: () => browser.close() });
   try {
@@ -957,6 +957,42 @@ export async function openRungContext(opts: { gpu: boolean; storageState?: strin
 /** Identity profiles a solve-profile rung has open in this process (one Chrome per profile dir). */
 const identityRungs = new Set<string>();
 
+/**
+ * The site a solve-profile rung is held to (O4): the walled host's registrable-ish
+ * domain (its last two labels, as the window's save is scoped, session.ts
+ * siteDomain), or the host itself for an IP address or a one-label name.
+ */
+export function identitySite(host: string): string {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (/^\d+(\.\d+){3}$/.test(h) || h.includes(':') || !h.includes('.')) return h;
+  return h.split('.').slice(-2).join('.');
+}
+
+/** Chrome's resolver rule for a rung held to `site` (and the vendor sites): nothing else resolves. */
+function hostResolverRules(site: string): string {
+  const keep = [site, ...IDENTITY_VENDOR_SITES].flatMap((d) => (/^[\d.]+$|:/.test(d) ? [d] : [d, `*.${d}`]));
+  return ['MAP * ~NOTFOUND', ...keep.map((d) => `EXCLUDE ${d}`)].join(', ');
+}
+
+/** Whether a cookie domain or a hostname belongs to `site`. */
+function onSite(domain: string, site: string): boolean {
+  const d = domain.replace(/^\./, '').toLowerCase();
+  return d === site || d.endsWith(`.${site}`);
+}
+
+/**
+ * Challenge-vendor domains a solve-profile rung may still reach off the walled
+ * site: NONE. Every clearance cookie this server knows is first-party, set on the
+ * walled site's own domain (cf_clearance, __cf_bm, datadome, _abck, bm_sz, reese84,
+ * incap_*: session.ts CLEARANCE_COOKIES), so replaying a clearance needs no vendor
+ * domain. A fixed code-level list; widened only with evidence that a clearance needs it.
+ */
+const IDENTITY_VENDOR_SITES: readonly string[] = [];
+
+/** Said, and logged, when a solve-profile rung refuses a request off the walled site. Constant server text. */
+export const IDENTITY_OFF_SITE =
+  "solve-profile: a request that left the walled host's site was refused (the identity profile is only ever used on its own host)";
+
 /** Whether this process has a solve-profile rung open on `dir`. */
 export function identityRungOpen(dir: string): boolean {
   return identityRungs.has(dir);
@@ -978,8 +1014,11 @@ export function identityRungOpen(dir: string): boolean {
  * (session.ts sessionAttach). The caller has checked that no Chrome holds the
  * dir; a second launch here would fail on Chrome's lock. It never makes a profile.
  */
-async function openIdentityRung(dir: string, gpu: boolean): Promise<SessionContext> {
+async function openIdentityRung(dir: string, gpu: boolean, host: string): Promise<SessionContext> {
   if (!fs.existsSync(dir)) throw new Error('solve-profile: no identity profile to read');
+  const site = identitySite(host);
+  if (!site) throw new Error('solve-profile: no walled host to hold the identity profile to');
+  const allowed = (domain: string) => onSite(domain, site) || IDENTITY_VENDOR_SITES.some((v) => onSite(domain, v));
   if (identityRungs.has(dir)) throw new Error('solve-profile: the identity profile is in use');
   identityRungs.add(dir);
   let context: BrowserContext | undefined;
@@ -989,20 +1028,68 @@ async function openIdentityRung(dir: string, gpu: boolean): Promise<SessionConte
     context = await chromium.launchPersistentContext(dir, {
       headless: true,
       ...STEALTH_LAUNCH,
-      args: stealthArgs(gpu),
+      // Every hostname off the walled site fails to resolve, in the network stack
+      // itself: that covers what a route never sees (Playwright routes only the first
+      // hop of a redirect) and every frame, worker and socket. Not web-visible.
+      args: [...stealthArgs(gpu), `--host-resolver-rules=${hostResolverRules(site)}`],
       ...stealthContextOptions,
+      // A worker the profile kept for any site could answer requests no route sees.
+      serviceWorkers: 'block',
     });
     const ctx = context;
     const handle = (tracker = trackBrowser({ kind: 'wall-rung', userDataDir: dir, close: () => ctx.close() }));
-    const human = await ctx.cookies();
+    // Nothing leaves the walled site: a top-level navigation or redirect off it, and
+    // every subresource, is aborted before it is sent, so no other site's cookie or
+    // storage in this profile is ever sent, set or read through this browser.
+    let refused = false;
+    let leftSite = false;
+    await ctx.route('**/*', (route) => {
+      let h = '';
+      try {
+        const u = new URL(route.request().url());
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return route.fallback();
+        h = u.hostname;
+      } catch {
+        /* unparseable: refused below */
+      }
+      if (h && allowed(h)) return route.fallback();
+      if (!refused) log(IDENTITY_OFF_SITE);
+      refused = true;
+      // A main-frame navigation (a redirect, a script's location change) off the site: the read failed.
+      try {
+        if (route.request().isNavigationRequest() && !route.request().frame().parentFrame()) leftSite = true;
+      } catch {
+        leftSite = true; // cannot tell: the safe side
+      }
+      return route.abort('blockedbyclient');
+    });
+    // A redirect hop is never routed (above), but it is announced: a main-frame
+    // request off the site, which the resolver rule then fails, is a read that left.
+    ctx.on('request', (req) => {
+      try {
+        if (!req.isNavigationRequest() || req.frame().parentFrame()) return;
+        const u = new URL(req.url());
+        if ((u.protocol === 'http:' || u.protocol === 'https:') && !allowed(u.hostname)) {
+          if (!refused) log(IDENTITY_OFF_SITE);
+          refused = leftSite = true;
+        }
+      } catch {
+        /* a request whose frame is gone: nothing reads it */
+      }
+    });
+    // The only cookies this rung ever reads: the walled site's (and an allowlisted
+    // vendor's), kept to put back what the render changed.
+    const human = (await ctx.cookies()).filter((c) => allowed(c.domain));
+    const touched = new RegExp(`(^|\\.)(${[site, ...IDENTITY_VENDOR_SITES].map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})$`);
     await ctx.addInitScript(STEALTH_INIT);
     return {
       context: ctx,
       profile: dir,
+      leftSite: () => leftSite,
       close: async () => {
-        // Back to what the human's solve left, before Chrome writes its cookie store on the way out.
+        // Back to what the human's solve left (the site's cookies only: no other site's can change), before Chrome writes its cookie store on the way out.
         try {
-          await ctx.clearCookies();
+          await ctx.clearCookies({ domain: touched });
           if (human.length) await ctx.addCookies(human);
         } catch (err) {
           log(`solve-profile: could not put the identity profile's cookies back (${err instanceof Error ? err.message : String(err)})`);
@@ -1022,6 +1109,8 @@ async function openIdentityRung(dir: string, gpu: boolean): Promise<SessionConte
 
 export interface SessionContext {
   context: BrowserContext;
+  /** solve-profile only: whether a main-frame navigation off the walled site was refused. */
+  leftSite?: () => boolean;
   /** The read profile it runs on; undefined on the ephemeral fallback. */
   profile?: string;
   /** Close the browser and let the next read of this name in. Never throws. */

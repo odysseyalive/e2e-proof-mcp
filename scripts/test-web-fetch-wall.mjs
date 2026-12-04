@@ -1417,6 +1417,7 @@ test('web_fetch identity (O4): the window solves in the identity profile once a 
     { name: 'cf_clearance', value: 'human', domain: '127.0.0.1', path: '/', expires },
     { name: 'pm', value: 'profile', domain: '127.0.0.1', path: '/', expires },
     { name: 'elsewhere', value: 'x', domain: 'other.example', path: '/', expires },
+    { name: 'elsewhere', value: 'x', domain: 'localhost', path: '/', expires },
   ]);
   await seed.close();
   // The saved clearance carries the clearance cookie only (a device-bound clearance does not export).
@@ -1441,7 +1442,23 @@ test('web_fetch identity (O4): the window solves in the identity profile once a 
   const after = await chromium.launchPersistentContext(dir, { headless: true, channel: BROWSER_CHANNEL });
   const jar = (await after.cookies()).map((c) => `${c.domain}|${c.name}=${c.value}`).sort();
   await after.close();
-  assert.deepEqual(jar, ['127.0.0.1|cf_clearance=human', '127.0.0.1|pm=profile', 'other.example|elsewhere=x'], 'the profile\'s cookie set is unchanged');
+  assert.deepEqual(jar, ['127.0.0.1|cf_clearance=human', '127.0.0.1|pm=profile', 'localhost|elsewhere=x', 'other.example|elsewhere=x'], 'the profile\'s cookie set is unchanged');
+  // Nothing the rung returns carries another site's cookie, and nothing left the walled site:
+  // the page's image on `localhost` (another site, whose cookie the profile holds) was never sent.
+  assert.doesNotMatch(JSON.stringify(r), /elsewhere/);
+  const offSite = () => srv.hits.filter((h) => (h.headers.host ?? '').startsWith('localhost')).length;
+  assert.equal(offSite(), 0, 'no request left the walled host\'s site');
+  // An off-site top-level redirect is refused, with constant server text, and is never a read.
+  const leave = await fetchUrl({ url: `${srv.base}/identity/away` }, ctx, async () => ({ name: wall, path: '', capturedAt: '', mode: 'challenge', ok: false, cancelled: true }), seams);
+  assert.notEqual(leave.fetchStatus, 'ok', 'the page that left is never returned as a read');
+  assert.doesNotMatch(JSON.stringify(leave), /elsewhere|left=1/);
+  const key = WL.wallKeyOf(`${srv.base}/identity/away`);
+  assert.ok(WR.readHostState(key.host, Date.now()).state.keys[key.shape].failures['solve-profile'], 'counted as the rung failing');
+  assert.equal(offSite(), 0, 'the redirect target was never requested');
+  const after2 = await chromium.launchPersistentContext(dir, { headless: true, channel: BROWSER_CHANNEL });
+  const jar2 = (await after2.cookies()).map((c) => `${c.domain}|${c.name}=${c.value}`).sort();
+  await after2.close();
+  assert.deepEqual(jar2, jar, 'unchanged after the refused redirect too');
 
   // (3) Held: a Chrome is running on the identity profile (an open solve window), so
   // solve-profile is unavailable and the fetch waits on the human as before.

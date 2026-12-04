@@ -877,3 +877,13 @@ test('solve-profile rung (O4): it only reads a profile a human solve made, never
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('solve-profile rung (O4): the site it is held to is the walled host\'s, an IP is itself, and no vendor domain is let through', async () => {
+  const { identitySite, IDENTITY_OFF_SITE } = await import('../dist/browser.js');
+  assert.equal(identitySite('babel.hathitrust.org'), 'hathitrust.org');
+  assert.equal(identitySite('WWW.Example.COM'), 'example.com');
+  assert.equal(identitySite('127.0.0.1'), '127.0.0.1', 'an IP is never widened to its last two octets');
+  assert.equal(identitySite('[::1]'), '::1');
+  assert.equal(identitySite('localhost'), 'localhost');
+  assert.doesNotMatch(IDENTITY_OFF_SITE, /https?:|\//, 'constant text: no URL');
+});

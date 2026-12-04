@@ -37,6 +37,9 @@
 //                    only the host's identity profile holds (the saved clearance file does
 //                    not: a device-bound clearance). A pass sets cf_clearance=refreshed,
 //                    the cookie a headless read must never write back over the human's.
+//                    The page loads an image from `localhost` (another site, this same
+//                    server), and /identity/away redirects there: the identity rung must
+//                    send neither (hits with a `localhost` Host header are the leak).
 //   /clearance/...   the browser_* clearance fixture (O4): a `cf-mitigated: challenge` 403
 //                    unless the request carries cf_clearance=human (or the
 //                    cf_clearance=refreshed a pass sets, as a live site's refresh stays good).
@@ -89,8 +92,13 @@ export async function startWallServer() {
     if (url.pathname.startsWith('/always')) return html(403, ACCESS_DENIED_403);
     if (url.pathname.startsWith('/identity/')) {
       const jar = new Set((req.headers.cookie ?? '').split(/;\s*/));
-      if (jar.has('cf_clearance=human') && jar.has('pm=profile'))
-        return html(200, PAGE('Identity Page'), { 'set-cookie': 'cf_clearance=refreshed; Path=/' });
+      if (jar.has('cf_clearance=human') && jar.has('pm=profile')) {
+        // Another site, the same server: `localhost` is a different site from 127.0.0.1.
+        const away = `http://localhost:${server.address().port}`;
+        if (url.pathname === '/identity/away') return res.writeHead(302, { location: `${away}/echo?left=1` }).end();
+        const beacon = `<img src="${away}/echo?beacon=1">`;
+        return html(200, PAGE('Identity Page').replace('</body>', `${beacon}</body>`), { 'set-cookie': 'cf_clearance=refreshed; Path=/' });
+      }
       return html(403, CF_CHALLENGE_403, { 'cf-mitigated': 'challenge' });
     }
     if (url.pathname.startsWith('/clearance/')) {

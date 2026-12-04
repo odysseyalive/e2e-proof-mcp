@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import type { Page, Response } from 'playwright';
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-import { getStealthContext, identityRungOpen, openRungContext, openSessionContext, pace, useStealthContext, writeBackSessionJar } from '../browser.js';
+import { getStealthContext, IDENTITY_OFF_SITE, identityRungOpen, openRungContext, openSessionContext, pace, useStealthContext, writeBackSessionJar } from '../browser.js';
 import { hostGpu, usableGpu } from '../stealth.js';
 import { dismissConsent } from '../consent.js';
 import { guardOutbound, sessionAllowsUrl, wrapUntrusted } from '../exfil.js';
@@ -279,7 +279,14 @@ export async function fetchUrl(
         return Promise.resolve(held);
       }
       const gpu = rule.gpu !== false && usableGpu() && !hostGpu();
-      return fetchOnce(opts, undefined, ctx, { rung: id, gpu, profileDir: dir });
+      const launch: RungLaunch = { rung: id, gpu, profileDir: dir, host };
+      return fetchOnce(opts, undefined, ctx, launch).then((r) => {
+        if (!launch.leftSite) return r;
+        // The page tried to take the identity profile off its own site: never a read.
+        const off = errorResult(canonicalUrl(opts.url), 'blocked', IDENTITY_OFF_SITE, opts.links);
+        walled.add(off);
+        return off;
+      });
     }
     return fetchOnce(opts, undefined, ctx, {
           rung: id,
@@ -990,8 +997,11 @@ interface RungLaunch {
   headers?: HeaderRule;
   /** The host's saved wall clearance. */
   storageState?: string;
-  /** solve-profile (O4): render IN this identity profile, read only, instead of a fresh browser. */
+  /** solve-profile (O4): render IN this identity profile, held to `host`'s site, instead of a fresh browser. */
   profileDir?: string;
+  host?: string;
+  /** Set by the render: a main-frame navigation off the walled site was refused. */
+  leftSite?: boolean;
 }
 
 async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch): Promise<FetchResult> {
@@ -1052,8 +1062,11 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     if (launch) {
       // A wall rung: its own short-lived browser, never the shared profile, closed
       // with the page. Nothing is written back from it.
-      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState, profileDir: launch.profileDir });
-      cleanup = () => rung.close();
+      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState, profileDir: launch.profileDir, host: launch.host });
+      cleanup = () => {
+        if (rung.leftSite?.()) launch.leftSite = true;
+        return rung.close();
+      };
       page = await rung.context.newPage();
       if (launch.headers) await routeRuleHeaders(page, url, launch.headers);
     } else if (opts.session) {
