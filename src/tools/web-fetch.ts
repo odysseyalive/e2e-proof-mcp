@@ -573,7 +573,7 @@ export async function fetchUrl(
  */
 export async function verificationRead(
   url: string,
-  refuse: (hostname: string) => boolean,
+  refuse: (hostname: string, url?: URL) => boolean,
   refuseNames: readonly string[],
 ): Promise<{ result: FetchResult; touched: boolean; otherChannel: boolean }> {
   const launch: RungLaunch = { rung: 'baseline', gpu: false, refuse, refuseNames };
@@ -1127,7 +1127,7 @@ interface RungLaunch {
   /** Set by a verification render that saw a worker, a WebSocket or a second page open (O8 R3): not counted. */
   otherChannel?: boolean;
   /** wall_report's verification read: hosts no request of the page may reach (holdRequests, openRungContext). */
-  refuse?: (hostname: string) => boolean;
+  refuse?: (hostname: string, url?: URL) => boolean;
   refuseNames?: readonly string[];
 }
 
@@ -1248,7 +1248,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
           // A sub-frame is never loaded: a verification read needs the page's own text, and a
           // frame in another process is a target this pause does not see.
           if (kind === 'frame') return true;
-          const refused = refuse(canonicalHost(hop.hostname).replace(/^\[|\]$/g, ''));
+          const refused = refuse(canonicalHost(hop.hostname).replace(/^\[|\]$/g, ''), hop);
           if (refused && kind === 'main') launch.leftSite = true;
           return refused;
         });

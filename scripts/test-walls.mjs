@@ -418,6 +418,31 @@ test('O8 R3: every other channel of a verification read sends 0 requests to a re
   assert.deepEqual(got.rejected, [{ index: 0, why: 'opened-another-channel' }]);
 });
 
+test('O8 R4: the verification read refuses a stopped key by its full URL, port and hashed store name included', async () => {
+  freshWalls();
+  const now = Date.now();
+  const fp = WL.fingerprintKey(WR.loadRuleSet());
+  const seed = (url) => {
+    const { host, shape } = WL.wallKeyOf(url);
+    WL.recordWall(host, shape, now - 10, 'fingerprint', 'baseline', true, {});
+    WL.setExhausted(host, shape, now - 5, fp, 'fingerprint', 'windows-spent');
+  };
+  const stopped = ['https://walled.example/r/x/', 'https://[2001:db8::1]/a/', 'https://[2001:db8::2]:8443/a/', 'http://203.0.113.9:8080/a/', 'http://stopped.example:8080/a/', 'http://a_b.example:8080/a/'];
+  for (const u of stopped) seed(u);
+  assert.ok(WR.hostFileName('[2001:db8::2]:8443').startsWith('_h-') && WR.hostFileName('a_b.example:8080').startsWith('_h-'), 'these two are kept under hashed names');
+  let refuse;
+  const r = await wallReport(
+    { host: 'walled.example', findings: [{ url: 'https://docs.example.org/a', finding: 'x' }] },
+    { fetch: async (url, rf) => ((refuse = rf), { url, fetchStatus: 'ok', citation: { title: 't' }, text: 'b' }), now },
+  );
+  assert.equal(r.ok, true);
+  const bareHost = (u) => new URL(u).hostname.replace(/^\[|\]$/g, '');
+  for (const u of stopped) assert.equal(refuse(bareHost(u), new URL(u)), true, `refused: ${u}`);
+  // Another path on the same stopped key is the same key; an open key on a host and port nobody stopped is not refused.
+  assert.equal(refuse('2001:db8::2', new URL('https://[2001:db8::2]:8443/a/other')), true);
+  for (const u of ['https://docs.example.org/a', 'http://open.example:8080/a/']) assert.equal(refuse(bareHost(u), new URL(u)), false, `open: ${u}`);
+});
+
 // ── wall_rules (slice B) ───────────────────────────────────────────────────────
 
 const { wallRules, wallRulesTool, PINNABLE_RUNGS } = await import('../dist/tools/walls.js');

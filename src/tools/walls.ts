@@ -84,7 +84,7 @@ export interface ReportSeams {
    * render in a short-lived browser whose every page request, each redirect hop
    * included, is judged before it is sent; one to a refused host is failed unsent.
    */
-  fetch?: (url: string, refuse: (hostname: string) => boolean, refuseNames: readonly string[]) => Promise<FetchResult | { result: FetchResult; touched: boolean; otherChannel?: boolean }>;
+  fetch?: (url: string, refuse: (hostname: string, url?: URL) => boolean, refuseNames: readonly string[]) => Promise<FetchResult | { result: FetchResult; touched: boolean; otherChannel?: boolean }>;
   now?: number;
   /**
    * Lets a finding on a loopback address count. Only the tests set it, by calling
@@ -172,7 +172,11 @@ export async function wallReport(args: Record<string, unknown>, seams: ReportSea
   );
   // A host kept under a hashed file name (an IPv6 literal) has no name in that list: read its own file.
   const stoppedByFile = (h: string) => wallHost(h.includes(':') ? `[${h}]` : h, now)?.keys.some((k) => k.state !== 'open') ?? false;
-  const refuse = (h: string) => h === walledName || registrableDomain(h) === walledSite || stopped.has(h) || stoppedByFile(h);
+  // And each request by its full URL with the store's own key (O8 R4): a stopped key whose host
+  // carries a port, or whose store file is hashed (`[2001:db8::2]:8443`, `a_b.example:8080`),
+  // matches no bare hostname above, but gateFor reads it by key.
+  const refuse = (h: string, url?: URL) =>
+    h === walledName || registrableDomain(h) === walledSite || stopped.has(h) || stoppedByFile(h) || (url !== undefined && gateFor(url.href, now, rules, fp).kind !== 'open');
   const refuseNames = [walledSite, ...stopped];
   const read_ = seams.fetch ?? ((url: string) => verificationRead(url, refuse, refuseNames));
   const found: { url: string; title: string; finding: string }[] = [];

@@ -949,7 +949,7 @@ export async function openRungContext(opts: {
    * matching host and every sub-frame document, and marks a main-frame navigation
    * toward a refused host as leftSite. Service workers are blocked.
    */
-  refuse?: (hostname: string) => boolean;
+  refuse?: (hostname: string, url?: URL) => boolean;
   refuseNames?: readonly string[];
 }): Promise<SessionContext> {
   if (opts.profileDir && opts.virtual) {
@@ -990,7 +990,7 @@ export async function openRungContext(opts: {
       const refused = (url: string) => {
         try {
           const u = new URL(url);
-          return (u.protocol === 'http:' || u.protocol === 'https:') && refuse(canonicalHost(u.hostname).replace(/^\[|\]$/g, ''));
+          return (u.protocol === 'http:' || u.protocol === 'https:') && refuse(canonicalHost(u.hostname).replace(/^\[|\]$/g, ''), u);
         } catch {
           return true; // cannot tell: the safe side
         }
