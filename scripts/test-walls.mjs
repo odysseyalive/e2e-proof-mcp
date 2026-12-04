@@ -443,7 +443,9 @@ test('wall_rules reset bound (BROWSER=1): twenty reset-then-fetch cycles stay wi
 const { execFileSync, spawnSync } = await import('node:child_process');
 const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'dist', 'index.js');
 function cli(args, env = {}) {
-  const r = spawnSync(process.execPath, [BIN, 'walls', ...args], { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  // The CLI never starts the server, but it is dist/index.js: its own cache and browser_* root all the same.
+  const iso = { XDG_CACHE_HOME: path.join(root, 'cache'), PWMCP_PROFILES_DIR_FOR_TEST: path.join(root, 'msp') };
+  const r = spawnSync(process.execPath, [BIN, 'walls', ...args], { env: { ...process.env, ...iso, ...env }, encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 

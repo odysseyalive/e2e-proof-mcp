@@ -99,3 +99,24 @@ test('anchor: browser_evaluate is UNTOUCHED on stdio — visible and reaching up
   assert.notEqual(res.isError, true, 'not rejected on stdio');
   assert.equal(calls.at(-1)?.name, 'browser_evaluate', 'the call reached upstream');
 });
+
+test('O6: the wall tools answer both clients through the outward server, exempted from the untrusted notice by name', async (t) => {
+  const walls = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-parity-walls-'));
+  const prev = process.env.E2E_PROOF_MCP_WALLS;
+  process.env.E2E_PROOF_MCP_WALLS = walls;
+  t.after(() => {
+    if (prev === undefined) delete process.env.E2E_PROOF_MCP_WALLS;
+    else process.env.E2E_PROOF_MCP_WALLS = prev;
+    fs.rmSync(walls, { recursive: true, force: true });
+  });
+  for (const name of ['codex-mcp-client', 'claude-code']) {
+    const { client } = await connect(t, name);
+    const list = await client.callTool({ name: 'wall_rules', arguments: { action: 'list' } });
+    assert.equal(list.content.length, 1, 'no untrusted notice appended to a server-written result');
+    assert.deepEqual(JSON.parse(list.content[0].text), { hosts: [] });
+    const report = await client.callTool({ name: 'wall_report', arguments: { host: 'nowhere.example', findings: [] } });
+    assert.equal(report.isError, true);
+    assert.equal(report.content.length, 1);
+    assert.match(report.content[0].text, /^refused: /);
+  }
+});

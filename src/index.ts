@@ -289,6 +289,16 @@ const NO_PAGE_CONTENT = new Set(['browser_close', 'browser_resize']);
  * in one person's head is how the old scope word here came to be wrong.
  */
 export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
+  wall_report:
+    'formatReport (src/tools/walls.ts) returns two blocks: a server-written report of enumerated labels, numbers ' +
+    'and times from the learned wall store (src/wall-rules.ts, strictly checked) and the filing URL from ' +
+    'package.json, then the findings (each verified page\'s citation title and the agent\'s own line, both through ' +
+    'plainText) inside one wrapUntrusted fence. Refusals are this server\'s sentences and enumerated reasons; no ' +
+    'URL or agent text is echoed outside the fence.',
+  wall_rules:
+    'rulesHandler (src/tools/walls.ts) serialises wallHost/wallHosts (src/wall-ladder.ts): host names and path ' +
+    'shapes from the learned store\'s file names and strictly checked keys, enumerated states, rung ids, counts and ' +
+    'ISO times. Refusals are fixed sentences. No browser, no page.',
   web_fetch:
     'frameFetchResult (src/tools/web-fetch.ts) is the provenance boundary: it partitions the ' +
     'result and hands the page-derived half (text, citation, cms, links, references, errorDetail) ' +
@@ -352,7 +362,8 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
     'handler (src/tools/browsers.ts) serialises browserStatus() (src/lifetime.ts): pids, start ' +
     'times, kinds, profile paths and session NAMES this server or a sibling wrote into the registry, ' +
     'plus numbers read from /proc, and pendingWalls() (src/tools/web-fetch.ts): hosts parsed from ' +
-    'URLs callers asked web_fetch for, times and counts, never page content. Its e2eSlot field is slotStatus() ' +
+    'URLs callers asked web_fetch for, times and counts, never page content; its walls field is wallStatusRows() ' +
+    '(src/tools/browsers.ts): learned-store hosts, path shapes, enumerated states and times. Its e2eSlot field is slotStatus() ' +
     '(src/e2e-slot.ts) and renderLane is renderStatus() (src/render-lane.ts): ticket and claim files other local processes wrote — pids, timestamps, a session id, and a cwd and ' +
     'command clamped to 200 printable characters — never page content. renderLane.log is the turn log as its path ' +
     'and numbers (turn counts, waits), no session, tool or URL. queue is browserQueue.snapshot() (src/queue.ts), ' +
