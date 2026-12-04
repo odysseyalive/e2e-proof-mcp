@@ -112,8 +112,10 @@ test('O6: the wall tools answer both clients through the outward server, exempte
   for (const name of ['codex-mcp-client', 'claude-code']) {
     const { client } = await connect(t, name);
     const list = await client.callTool({ name: 'wall_rules', arguments: { action: 'list' } });
-    assert.equal(list.content.length, 1, 'no untrusted notice appended to a server-written result');
-    assert.deepEqual(JSON.parse(list.content[0].text), { hosts: [] });
+    assert.equal(list.content.length, 2, 'the note and one envelope; no untrusted notice appended to it (O8)');
+    assert.match(list.content[0].text, /^What web_fetch learned about bot walls/);
+    const body = /^<untrusted-content source="wall_rules" [^>]*>\n([\s\S]*)\n<\/untrusted-content>$/.exec(list.content[1].text)?.[1];
+    assert.deepEqual(JSON.parse(body), { hosts: [] });
     const report = await client.callTool({ name: 'wall_report', arguments: { host: 'nowhere.example', findings: [] } });
     assert.equal(report.isError, true);
     assert.equal(report.content.length, 1);

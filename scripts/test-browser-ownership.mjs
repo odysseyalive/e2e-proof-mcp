@@ -855,7 +855,8 @@ test('--browsers prints the machine\'s browsers without a client, and reaps noth
     }, 5_000, 'the listing to show web_fetch');
     assert.match(listing, new RegExp(`^${s.child.pid}\\s`, 'm'), 'owner server pid');
     assert.match(listing, /SERVER\s+CLIENT\s+KIND/);
-    const status = JSON.parse((await s.call('browser_status')).text);
+    // The first block is the server JSON; the walls follow in their own envelope (O8).
+    const status = JSON.parse((await s.call('browser_status')).text.split('\n<untrusted-content ')[0]);
     const row = status.browsers.find((b) => b.kind === 'web_fetch' && b.serverPid === s.child.pid);
     assert.ok(row?.alive && row.serverAlive && row.rssBytes > 0, JSON.stringify(row));
     assert.equal(row.clientPid, process.pid, 'the client is this test process');

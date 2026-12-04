@@ -290,15 +290,17 @@ const NO_PAGE_CONTENT = new Set(['browser_close', 'browser_resize']);
  */
 export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
   wall_report:
-    'formatReport (src/tools/walls.ts) returns two blocks: a server-written report of enumerated labels, numbers ' +
-    'and times from the learned wall store (src/wall-rules.ts, strictly checked) and the filing URL from ' +
-    'package.json, then the findings (each verified page\'s citation title and the agent\'s own line, both through ' +
-    'plainText) inside one wrapUntrusted fence. Refusals are this server\'s sentences and enumerated reasons; no ' +
-    'URL or agent text is echoed outside the fence.',
+    'formatReport (src/tools/walls.ts) returns two blocks: constant filing instructions with the filing URL from ' +
+    'package.json and enumerated rejection reasons, then ONE wrapUntrusted fence holding the report and the findings. ' +
+    'The report\'s host name and path shapes are the learned store\'s keys, taken from URLs web_fetch was asked to ' +
+    'read, so a page can steer them: they are never printed outside the fence. The findings (each verified page\'s ' +
+    'citation title and the agent\'s own line, both through plainText) are in the same fence. Refusals are this ' +
+    'server\'s sentences; no host, path shape, URL or agent text is echoed outside the fence.',
   wall_rules:
-    'rulesHandler (src/tools/walls.ts) serialises wallHost/wallHosts (src/wall-ladder.ts): host names and path ' +
-    'shapes from the learned store\'s file names and strictly checked keys, enumerated states, rung ids, counts and ' +
-    'ISO times. Refusals are fixed sentences. No browser, no page.',
+    'rulesHandler (src/tools/walls.ts) returns the constant WALL_RULES_NOTE, then wallHost/wallHosts ' +
+    '(src/wall-ladder.ts) as JSON inside one wrapUntrusted fence: host names and path shapes are the learned ' +
+    'store\'s keys, taken from URLs web_fetch was asked to read, beside enumerated states, rung ids, counts and ' +
+    'ISO times. Refusals are fixed sentences that echo no host or shape. No browser, no page.',
   web_fetch:
     'frameFetchResult (src/tools/web-fetch.ts) is the provenance boundary: it partitions the ' +
     'result and hands the page-derived half (text, citation, cms, links, references, errorDetail) ' +
@@ -361,9 +363,10 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
   browser_status:
     'handler (src/tools/browsers.ts) serialises browserStatus() (src/lifetime.ts): pids, start ' +
     'times, kinds, profile paths and session NAMES this server or a sibling wrote into the registry, ' +
-    'plus numbers read from /proc, and pendingWalls() (src/tools/web-fetch.ts): hosts parsed from ' +
-    'URLs callers asked web_fetch for, times and counts, never page content; its walls field is wallStatusRows() ' +
-    '(src/tools/browsers.ts): learned-store hosts, path shapes, enumerated states and times. Its e2eSlot field is slotStatus() ' +
+    'plus numbers read from /proc. pendingWalls() (src/tools/web-fetch.ts: hosts parsed from URLs callers asked ' +
+    'web_fetch for, times and counts) and wallStatusRows() (src/tools/browsers.ts: learned-store hosts, path shapes, ' +
+    'enumerated states and times) carry names a page can steer, so they are a second block inside one wrapUntrusted ' +
+    'fence, never in the server JSON. Its e2eSlot field is slotStatus() ' +
     '(src/e2e-slot.ts) and renderLane is renderStatus() (src/render-lane.ts): ticket and claim files other local processes wrote — pids, timestamps, a session id, and a cwd and ' +
     'command clamped to 200 printable characters — never page content. renderLane.log is the turn log as its path ' +
     'and numbers (turn counts, waits), no session, tool or URL. queue is browserQueue.snapshot() (src/queue.ts), ' +

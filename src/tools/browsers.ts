@@ -23,6 +23,7 @@ import { slotStatus } from '../e2e-slot.js';
 import { renderStatus } from '../render-lane.js';
 import { browserStatus, idleMs } from '../lifetime.js';
 import { browserQueue } from '../queue.js';
+import { wrapUntrusted } from '../exfil.js';
 import { pendingWalls } from './web-fetch.js';
 import { wallHosts } from '../wall-ladder.js';
 
@@ -56,7 +57,8 @@ const definition: Tool = {
     `after ${Math.round(idleMs() / 60_000)} min unused and when its server exits; the next call relaunches it. ` +
     'pendingWalls lists bot-wall windows web_fetch opened that wait on the human (host, opened at, cleared, ' +
     'fetches waiting); once cleared, retry those fetches. walls lists hosts and path shapes web_fetch has stopped ' +
-    'for (exhausted, policy, cooldown, each with until) or that wall_rules disabled. e2eSlot shows the machine-wide e2e suite slot: ' +
+    'for (exhausted, policy, cooldown, each with until) or that wall_rules disabled. pendingWalls and walls come in a ' +
+    'second block, inside the untrusted-content envelope (their hosts come from URLs fetched). e2eSlot shows the machine-wide e2e suite slot: ' +
     'slots (configured), slotsOpen (how many may hold now: equals slots when the pressure gate is open, ' +
     '1 when it is shut), slotsNote (why, in words), workersCap, containerCpus (advisory, 2), ' +
     'holder (session/cwd, command, held for, overdue) and the queue; renderLane shows the machine-wide render ' +
@@ -81,8 +83,6 @@ async function handler(): Promise<CallToolResult> {
           {
             browsers: rows,
             idleCloseAfterSec: Math.round(idleMs() / 1000),
-            pendingWalls: walls,
-            walls: wallStatusRows(),
             e2eSlot,
             renderLane,
             // In memory, so only the server answering this call: its pid ties it to the browsers rows.
@@ -95,6 +95,9 @@ async function handler(): Promise<CallToolResult> {
           1,
         ),
       },
+      // Host names and path shapes from URLs callers asked web_fetch for (a page can steer
+      // those): data, inside the envelope, never this server's own text (O8).
+      { type: 'text', text: wrapUntrusted(JSON.stringify({ pendingWalls: walls, walls: wallStatusRows() }, null, 1), 'browser_status walls') },
     ],
   };
 }
