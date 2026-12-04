@@ -324,3 +324,72 @@ test('the ladder walk: promote, start at the winner, demote, budgets, host-heade
     assert.equal(rungLive(), false);
   });
 });
+
+// ── O8 item 1: a key that only ever answers rate limits calls it quits ─────────
+// The user, 2026-12-03: "there should not be an endless loop of retrying fixes. There does
+// need to be a time where we call it quits and ask the user to submit a bug report."
+
+test('rate limits (O8): 3 in 24 h with no ok read between exhaust the key; an ok read, or a spread over more than a day, does not', () => {
+  const fp = WL.fingerprintKey(WR.loadRuleSet());
+  const url = 'https://rl.example/r/mcp/search.json?q=x';
+  const T = Date.UTC(2026, 11, 4, 12);
+  const { host, shape } = WL.wallKeyOf(url);
+  const rest = (t) => t + 120_000;
+  assert.equal(WL.RATE_LIMITS_TO_EXHAUST, 3);
+
+  freshWalls();
+  assert.equal(WL.recordRateLimit(host, shape, T, rest(T), fp, 429).exhausted, undefined);
+  assert.equal(WL.gateFor(url, T + 1, WR.loadRuleSet(), fp).kind, 'cooldown');
+  assert.equal(WL.recordRateLimit(host, shape, T + 200_000, rest(T + 200_000), fp, 429).exhausted, undefined);
+  const third = WL.recordRateLimit(host, shape, T + 400_000, rest(T + 400_000), fp, 429);
+  assert.deepEqual(third.exhausted, { since: T + 400_000, until: T + 400_000 + WL.EXHAUSTED_TTL_MS, fp, cls: 'rate-limit', reason: 'rate-limited' });
+  const g = WL.gateFor(url, T + 600_000, WR.loadRuleSet(), fp);
+  assert.equal(g.kind, 'exhausted', 'the cooldown is over and the key stays stopped');
+  assert.deepEqual(g.exhausted, third.exhausted);
+  const k = WR.readHostState(host, T + 600_000).state.keys[shape];
+  assert.equal(k.lastStatus, 429, 'wall_report gets the status');
+  assert.equal(k.lastClass, 'rate-limit');
+  assert.equal(WL.searchQueryFor(host, 'rate-limit'), '"429" rate limit rl.example headless Chrome Playwright refused after clearance', 'labels and the host only');
+
+  // 2 x 429, then an ok read, then a 429: the streak restarted, not exhausted.
+  freshWalls();
+  WL.recordRateLimit(host, shape, T, rest(T), fp, 429);
+  WL.recordRateLimit(host, shape, T + 200_000, rest(T + 200_000), fp, 429);
+  WL.endRateStreak(host, shape, T + 300_000);
+  assert.equal(WL.recordRateLimit(host, shape, T + 400_000, rest(T + 400_000), fp, 429).exhausted, undefined);
+  // recordSuccess (a rung read the page) ends it the same way.
+  WL.recordRateLimit(host, shape, T + 600_000, rest(T + 600_000), fp, 429);
+  WL.recordSuccess(host, shape, T + 700_000, 'baseline', fp);
+  assert.equal(WL.recordRateLimit(host, shape, T + 800_000, rest(T + 800_000), fp, 429).exhausted, undefined);
+  assert.equal(WL.gateFor(url, T + 1_000_000, WR.loadRuleSet(), fp).kind, 'open');
+
+  // Spread over more than 24 h: never 3 in one rolling day.
+  freshWalls();
+  for (const t of [T, T + 13 * 3_600_000, T + 26 * 3_600_000, T + 39 * 3_600_000]) {
+    assert.equal(WL.recordRateLimit(host, shape, t, rest(t), fp, 429).exhausted, undefined, `at +${(t - T) / 3_600_000} h`);
+  }
+});
+
+test('rate limits (O8): a reset lifts the exhausted state but keeps the day\'s rate-limit answers, so the next one exhausts again; a corrupt file records nothing', () => {
+  const fp = WL.fingerprintKey(WR.loadRuleSet());
+  const url = 'https://rl2.example/r/mcp/search.json';
+  const T = Date.UTC(2026, 11, 4, 12);
+  const { host, shape } = WL.wallKeyOf(url);
+  freshWalls();
+  for (const t of [T, T + 200_000, T + 400_000]) WL.recordRateLimit(host, shape, t, t + 120_000, fp, 429);
+  assert.equal(WL.gateFor(url, T + 600_000, WR.loadRuleSet(), fp).kind, 'exhausted');
+  assert.deepEqual(WL.resetWalls(host, T + 600_000), { ok: true });
+  assert.equal(WL.gateFor(url, T + 600_001, WR.loadRuleSet(), fp).kind, 'open', 'reset lifted it');
+  assert.equal(WR.readHostState(host, T + 600_001).state.keys[shape].rateLimits.length, 3, 'the answers stay');
+  const again = WL.recordRateLimit(host, shape, T + 700_000, T + 820_000, fp, 429);
+  assert.equal(again.exhausted?.reason, 'rate-limited', 'one more 429 after a reset exhausts it again');
+
+  // A file that does not validate fails closed: nothing is written, nothing exhausts it.
+  freshWalls();
+  fs.mkdirSync(WR.learnedDir(), { recursive: true });
+  fs.writeFileSync(WR.learnedPath(host), '{"schema":1,');
+  for (const t of [T, T + 200_000, T + 400_000]) assert.deepEqual(WL.recordRateLimit(host, shape, t, t + 120_000, fp, 429), { until: t + 120_000 });
+  assert.equal(fs.readFileSync(WR.learnedPath(host), 'utf8'), '{"schema":1,');
+  // A stored rateLimits that is not a list of times makes the file corrupt (strict check).
+  assert.equal(WR.checkHostState({ schema: 1, windows: [], keys: { '*.json': { attempts: [], failures: {}, rateLimits: ['x'] } } }), undefined);
+});

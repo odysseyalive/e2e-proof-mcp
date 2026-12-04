@@ -61,7 +61,7 @@ export const ADVICE_IDS = ['html-page-or-login', 'login'] as const;
 export type AdviceId = (typeof ADVICE_IDS)[number];
 
 /** Why a key ran out of corrections (an enumerated label, stored with `exhausted`). */
-export const EXHAUST_REASONS = ['solved-still-walled', 'windows-spent', 'no-display', 'attempts-spent'] as const;
+export const EXHAUST_REASONS = ['solved-still-walled', 'windows-spent', 'no-display', 'attempts-spent', 'rate-limited'] as const;
 export type ExhaustReason = (typeof EXHAUST_REASONS)[number];
 
 // ── Budgets ────────────────────────────────────────────────────────────────────
@@ -550,6 +550,12 @@ export interface KeyState {
   cfMitigated?: boolean;
   /** A rung fixed for this key by wall_rules `pin` (an enumerated id only). A user rule's pin wins over it. */
   pin?: RungId;
+  /**
+   * When this key was answered with a rate limit, since its last `ok` read (rolling 24 h).
+   * RATE_LIMITS_TO_EXHAUST of them exhaust the key (src/wall-ladder.ts recordRateLimit).
+   * A reset keeps them, as it keeps the rate limit itself.
+   */
+  rateLimits?: number[];
 }
 
 export interface HostState {
@@ -591,7 +597,7 @@ function checkStamps(v: unknown, where: string): number[] {
 
 function checkKeyState(v: unknown, where: string, vendors: readonly string[]): KeyState {
   need(isObj(v), where);
-  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin'], where);
+  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin', 'rateLimits'], where);
   const out: KeyState = { attempts: checkStamps(v.attempts, `${where}.attempts`), failures: {} };
   need(isObj(v.failures), `${where}.failures`);
   for (const [rung, at] of Object.entries(v.failures)) {
@@ -646,6 +652,7 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
     need(oneOf(RUNG_IDS, v.pin) && !HUMAN_RUNGS.includes(v.pin), `${where}.pin`);
     out.pin = v.pin;
   }
+  if (v.rateLimits !== undefined) out.rateLimits = checkStamps(v.rateLimits, `${where}.rateLimits`);
   return out;
 }
 
@@ -765,9 +772,13 @@ export function pruneHostState(s: HostState, now: number): void {
     if (k.policy && k.policy.until <= now) delete k.policy;
     if (k.exhausted && k.exhausted.until <= now) delete k.exhausted;
     if (k.failedPassAt !== undefined && now - k.failedPassAt >= DAY_MS) delete k.failedPassAt;
+    if (k.rateLimits) {
+      k.rateLimits = recent(k.rateLimits);
+      if (!k.rateLimits.length) delete k.rateLimits;
+    }
     const empty =
       !k.attempts.length && !Object.keys(k.failures).length && !k.winner && k.cooldownUntil === undefined && !k.policy && !k.exhausted &&
-      k.failedPassAt === undefined && k.pin === undefined;
+      k.failedPassAt === undefined && k.pin === undefined && k.rateLimits === undefined;
     if (!empty) live.push([shape, k, Math.max(0, ...k.attempts, k.winner?.at ?? 0, k.policy?.since ?? 0, k.exhausted?.since ?? 0)]);
   }
   live.sort((a, b) => b[2] - a[2]);

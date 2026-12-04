@@ -1132,6 +1132,40 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.equal(windows, 0);
   });
 
+  await t.test('7b (O8). a key that answers 429 every time is exhausted on the 3rd, then sends nothing; a reset and one more 429 exhaust it again', async () => {
+    freshWalls();
+    windows = 0;
+    const url = `${wall.base}/rate/r/mcp/search.json?q=hiring`;
+    const before = wall.hitsOn('/rate/');
+    const r1 = await fetchUrl({ url }, ctx, opener, seams(t0));
+    const r2 = await fetchUrl({ url }, ctx, opener, seams(t0 + 121_000));
+    assert.deepEqual([r1.wallState, r2.wallState], ['cooldown', 'cooldown']);
+    const r3 = await fetchUrl({ url }, ctx, opener, seams(t0 + 242_000));
+    assert.equal(r3.wallState, 'exhausted');
+    assert.equal(r3.fetchStatus, 'blocked');
+    assert.match(r3.error, /rate limit \(HTTP 429, a Retry-After, or a 503\) 3 times in a row/);
+    assert.match(r3.error, /You MUST first run your own web search/);
+    assert.match(r3.error, /wall_report/);
+    assert.equal(r3.searchQuery, '"429" rate limit 127.0.0.1 headless Chrome Playwright refused after clearance');
+    assert.doesNotMatch(r3.error, /hiring|search\.json/, 'no path or query in the server text');
+    assert.equal(wall.hitsOn('/rate/'), before + 3);
+    for (const dt of [400_000, 3_600_000, 6 * 86_400_000]) {
+      const r = await fetchUrl({ url }, ctx, opener, seams(t0 + dt));
+      assert.equal(r.wallState, 'exhausted');
+      assert.equal(r.error, r3.error, 'the same result every time');
+    }
+    assert.equal(wall.hitsOn('/rate/'), before + 3, '0 requests while it holds');
+    assert.equal(windows, 0, 'no window ever');
+    const key = WR.readHostState(new URL(wall.base).host, t0 + 400_000).state.keys['*.json'];
+    assert.equal(key.lastStatus, 429, 'the status is recorded for wall_report');
+    // A reset lifts it; the day's rate-limit answers stay, so the next 429 exhausts again.
+    assert.deepEqual(WL.resetWalls(new URL(wall.base).host, t0 + 500_000), { ok: true });
+    const r4 = await fetchUrl({ url }, ctx, opener, seams(t0 + 500_000));
+    assert.equal(r4.wallState, 'exhausted');
+    assert.equal(wall.hitsOn('/rate/'), before + 4, 'exactly one request after the reset');
+    assert.equal(windows, 0);
+  });
+
   await t.test('8. a policy rule: 0 windows and 0 requests, still none after 20 fetches', async () => {
     const dir = freshWalls();
     fs.mkdirSync(dir, { recursive: true });

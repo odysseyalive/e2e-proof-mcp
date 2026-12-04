@@ -55,6 +55,15 @@ export const EXHAUSTED_TTL_MS = REFUSAL_TTL_MS;
 export const MIN_RATE_COOLDOWN_MS = 60_000;
 /** And at most this long. */
 export const MAX_RATE_COOLDOWN_MS = DAY_MS;
+/**
+ * This many rate-limit answers for one key within a rolling 24 h, with no `ok` read
+ * between them, exhaust it (`rate-limited`). Waiting is the only answer to a rate limit
+ * (DESIGN §5), and three waits that each ended in another refusal say waiting is not
+ * working: the user, 2026-12-03, "there should not be an endless loop of retrying
+ * fixes". Three, as the day allows at most 2 windows and 12 renders a key (§7.1): it
+ * stops well inside them, and a site whose Retry-After is a day still stops in 3 days.
+ */
+export const RATE_LIMITS_TO_EXHAUST = 3;
 
 let version: string | undefined;
 /** This server's version, from its package.json (fixed for the life of the process). */
@@ -311,11 +320,64 @@ export function recordSuccess(host: string, shape: string, now: number, rung: Ru
       if (!k) return;
       k.winner = { rung, at: now, fp };
       delete k.winnerMisses;
+      delete k.rateLimits;
       delete k.failures[rung];
       delete k.lastClass;
     },
     WALL_VENDOR_LABELS,
   );
+}
+
+/**
+ * An `ok` read of a key that answered rate limits before (a read with no winner to
+ * record: a plain read by a clearance's name, or a disabled host): the streak ends.
+ */
+export function endRateStreak(host: string, shape: string, now: number): void {
+  if (!fs.existsSync(learnedPath(host))) return;
+  updateHostState(
+    host,
+    now,
+    (s) => {
+      if (s.keys[shape]) delete s.keys[shape].rateLimits;
+    },
+    WALL_VENDOR_LABELS,
+  );
+}
+
+/**
+ * The one place a rate-limit answer is recorded (an HTTP 429, a Retry-After, a 503
+ * with no wall markers, or a window whose real Chrome got a 429): the key rests until
+ * `until`, the answer is counted in its rolling day, and the HTTP status is kept for
+ * wall_report. The RATE_LIMITS_TO_EXHAUST-th in 24 h with no `ok` read between exhausts
+ * the key (`rate-limited`): the same result as any other exhausted key. A store that
+ * cannot be written records nothing and returns the rest alone, as setCooldown does.
+ */
+export function recordRateLimit(
+  host: string,
+  shape: string,
+  now: number,
+  until: number,
+  fp: string,
+  status?: number,
+): { until: number; exhausted?: Exhausted } {
+  const r = updateHostState(
+    host,
+    now,
+    (s) => {
+      const k = (s.keys[shape] ??= emptyKeyState());
+      k.cooldownUntil = Math.max(k.cooldownUntil ?? 0, until);
+      k.lastClass = 'rate-limit';
+      if (Number.isInteger(status) && (status as number) >= 100 && (status as number) <= 599) k.lastStatus = status;
+      k.rateLimits = [...(k.rateLimits ?? []).filter((t) => now - t < DAY_MS && t <= now), now];
+      if (k.exhausted && k.exhausted.fp === fp && k.exhausted.since <= now && now < k.exhausted.until) return k.exhausted;
+      if (k.rateLimits.length < RATE_LIMITS_TO_EXHAUST) return undefined;
+      const ex: Exhausted = { since: now, until: now + EXHAUSTED_TTL_MS, fp, cls: 'rate-limit', reason: 'rate-limited' };
+      k.exhausted = ex;
+      return ex;
+    },
+    WALL_VENDOR_LABELS,
+  );
+  return r.ok && r.value ? { until, exhausted: r.value } : { until };
 }
 
 /** Rest a key until `until`. */
@@ -529,7 +591,7 @@ function manage(host: string, now: number, fn: (s: HostState) => boolean, shape?
 /**
  * Reset a host (or one path shape of it): its exhausted, policy, cooldown (but never
  * a rate limit still in force), rung failures, winner, pin and last-seen labels are cleared. Its rolling-24 h walled
- * renders and human windows are NOT: they are what the hard caps count, so no
+ * renders, rate-limit answers and human windows are NOT: they are what the hard caps count, so no
  * number of reset-and-fetch cycles gets past the day's caps (the user: "there should
  * not be an endless loop of retrying fixes").
  */
@@ -542,7 +604,13 @@ export function resetWalls(host: string, now: number, shape?: string): ManageRes
       // A rate limit is the site's own answer (HTTP 429, Retry-After): a reset never
       // lifts it before its time (security O6 F3-2). Any other rest is cleared.
       const rate = k.lastClass === 'rate-limit' && k.cooldownUntil !== undefined && now < k.cooldownUntil;
-      s.keys[sh] = { attempts: k.attempts, failures: {}, ...(rate ? { cooldownUntil: k.cooldownUntil, lastClass: 'rate-limit' as const } : {}) };
+      // The day's rate-limit answers stay too: after a reset, the key's next one exhausts it again.
+      s.keys[sh] = {
+        attempts: k.attempts,
+        failures: {},
+        ...(k.rateLimits?.length ? { rateLimits: k.rateLimits } : {}),
+        ...(rate ? { cooldownUntil: k.cooldownUntil, lastClass: 'rate-limit' as const } : {}),
+      };
     }
     return true;
   }, shape);

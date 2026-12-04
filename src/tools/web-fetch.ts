@@ -45,9 +45,11 @@ import {
   lastWalledRenderAt,
   gateFor,
   isIdentityHost,
-  MIN_RATE_COOLDOWN_MS,
   noteWalledFetch,
   rateCooldownMs,
+  recordRateLimit,
+  endRateStreak,
+  RATE_LIMITS_TO_EXHAUST,
   recordSuccess,
   releaseRender,
   recordWall,
@@ -240,6 +242,14 @@ export async function fetchUrl(
   const plainOnly = !trusted || Boolean(opts.session) || gate.disabled === true;
   const exhaust = (cls: WallClass, reason: ExhaustReason, vendor?: string) =>
     exhaustedResult(opts, setExhausted(keyHost, shape, now(), fp, cls, reason, vendor));
+  // Every rate-limit answer goes through here (recordRateLimit): the key rests for what
+  // the site asked (at least a minute, at most a day) and no window opens, since there
+  // is nothing for a human to solve; the RATE_LIMITS_TO_EXHAUST-th in a day exhausts it.
+  const rateLimited = (m: WallMeta | undefined): FetchResult => {
+    const t = now();
+    const r = recordRateLimit(keyHost, shape, t, t + rateCooldownMs(m?.retryAfter, t), fp, m?.status);
+    return r.exhausted ? exhaustedResult(opts, r.exhausted) : cooldownResult(opts, r.until, 'rate-limit');
+  };
 
   // A key that walled before is rendered only within its day's budget, reserved
   // before the render so concurrent fetches (and servers) cannot overrun it.
@@ -254,11 +264,10 @@ export async function fetchUrl(
   if (plainOnly) {
     const r = await fetchOnce(opts, undefined, ctx);
     const m = wallMeta.get(r);
-    if (m?.cls === 'rate-limit' && !gate.corrupt) {
-      return cooldownResult(opts, setCooldown(keyHost, shape, now(), now() + rateCooldownMs(m.retryAfter, now()), 'rate-limit'), 'rate-limit');
-    }
+    if (m?.cls === 'rate-limit' && !gate.corrupt) return rateLimited(m);
     if (!walled.has(r)) {
       if (reserved) releaseRender(keyHost, shape, reservedAt, now());
+      if (r.fetchStatus === 'ok' && gate.known && !gate.corrupt) endRateStreak(keyHost, shape, now());
       return r;
     }
     const c: WallClass = m?.cls && m.cls !== 'rate-limit' ? m.cls : 'unknown-wall';
@@ -351,12 +360,8 @@ export async function fetchUrl(
   const firstRung = order[0];
   const first = await renderRung(firstRung);
   const meta = wallMeta.get(first);
-  // A rate limit: rest the key for what the site asked (at least a minute, at most a
-  // day) and open no window, since there is nothing for a human to solve.
-  if (meta?.cls === 'rate-limit' && !gate.corrupt) {
-    const until = now() + rateCooldownMs(meta.retryAfter, now());
-    return cooldownResult(opts, setCooldown(keyHost, shape, now(), until, 'rate-limit'), 'rate-limit');
-  }
+  // A rate limit: rested and counted (rateLimited), never a window.
+  if (meta?.cls === 'rate-limit' && !gate.corrupt) return rateLimited(meta);
   // An unreachable read used no clearance: nothing answered to be shown one.
   if (!walled.has(first)) {
     if (reserved) releaseRender(keyHost, shape, reservedAt, now());
@@ -395,10 +400,7 @@ export async function fetchUrl(
       if (r.fetchStatus === 'ok') recordSuccess(keyHost, shape, now(), id, fp);
       return withNote(r, rungNote(id));
     }
-    if (m?.cls === 'rate-limit') {
-      const until = now() + rateCooldownMs(m.retryAfter, now());
-      return cooldownResult(opts, setCooldown(keyHost, shape, now(), until, 'rate-limit'), 'rate-limit');
-    }
+    if (m?.cls === 'rate-limit') return rateLimited(m);
     recordWall(keyHost, shape, now(), cls, id, false, { status: m?.status, cfMitigated: m?.cfMitigated });
   }
 
@@ -443,6 +445,8 @@ export async function fetchUrl(
   const notify = seams.notify ?? notifyWallWindow;
   const stop = startHeartbeat(ctx, `bot wall at ${host}`, wallHeartbeat);
   let waited: WallWait;
+  // A 429 in the window's real Chrome, counted like any other (rateLimited): exhausted when it was the last one allowed.
+  let windowRateLimit: FetchResult | undefined;
   // A host with its own identity (a rule, or learned after two walled fetches)
   // solves in its kept `wall-<host>` profile; any other host in a throwaway one.
   const identity = isIdentityHost(rules, opts.url, now()) ? wall : undefined;
@@ -467,7 +471,7 @@ export async function fetchUrl(
           .then(open)
           .then((r) => {
             if (r.refusedInRealBrowser === 'blocked') setPolicy(opts.url, now(), fp);
-            else if (r.refusedInRealBrowser === 'rate-limited') setCooldown(keyHost, shape, now(), now() + MIN_RATE_COOLDOWN_MS, 'rate-limit');
+            else if (r.refusedInRealBrowser === 'rate-limited') windowRateLimit = rateLimited({ status: 429 });
             return r;
           })
           .finally(releaseMarker),
@@ -490,6 +494,7 @@ export async function fetchUrl(
     };
   }
   const solved = waited.result;
+  if (windowRateLimit?.wallState === 'exhausted') return windowRateLimit;
   if (solved.refusedInRealBrowser) {
     return withSearch({
       ...first,
@@ -630,6 +635,9 @@ export function exhaustedResult(opts: FetchOptions, ex: Exhausted): FetchResult 
       'There is no display here to open the window a human clears it in, and this wall is not a challenge a ' +
       `window can clear. ${alternatives}`,
     'attempts-spent': `The renders allowed for this host and kind of path today are used up. ${alternatives}`,
+    'rate-limited':
+      `The site answered with a rate limit (HTTP 429, a Retry-After, or a 503) ${RATE_LIMITS_TO_EXHAUST} times in a row ` +
+      `within a day, each after the wait it asked for, so waiting is not working either. ${alternatives}`,
   };
   const until = new Date(ex.until).toISOString();
   const error =
