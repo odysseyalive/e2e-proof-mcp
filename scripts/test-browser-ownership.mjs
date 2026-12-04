@@ -879,9 +879,21 @@ test('solve-profile rung (O4): it only reads a profile a human solve made, never
 });
 
 test('solve-profile rung (O4): the site it is held to is the walled host\'s, an IP is itself, and no vendor domain is let through', async () => {
-  const { identitySite, IDENTITY_OFF_SITE } = await import('../dist/browser.js');
-  assert.equal(identitySite('babel.hathitrust.org'), 'hathitrust.org');
-  assert.equal(identitySite('WWW.Example.COM'), 'example.com');
+  const { identitySite, IDENTITY_OFF_SITE, cookieSentTo } = await import('../dist/browser.js');
+  // The exact host, never a parent (F1: a parent can be a public suffix).
+  assert.equal(identitySite('babel.hathitrust.org'), 'babel.hathitrust.org');
+  assert.equal(identitySite('WWW.Example.COM'), 'www.example.com');
+  assert.equal(identitySite('foo.example.co.uk'), 'foo.example.co.uk', 'never co.uk');
+  assert.equal(identitySite('x.github.io'), 'x.github.io', 'never github.io');
+  assert.equal(identitySite('www.example.com.'), 'www.example.com', 'a trailing dot is the same host, never com.');
+  // The cookies it reads: those the host is sent (RFC 6265 domain-match).
+  assert.equal(cookieSentTo('victim.co.localhost', 'victim.co.localhost'), true);
+  assert.equal(cookieSentTo('victim.co.localhost', '.co.localhost'), true, 'a Domain= parent is sent');
+  assert.equal(cookieSentTo('victim.co.localhost', 'bank.co.localhost'), false, 'a sibling is not');
+  assert.equal(cookieSentTo('victim.co.localhost', '.bank.co.localhost'), false);
+  assert.equal(cookieSentTo('victim.co.localhost', 'co.localhost'), false, 'a host-only parent is not');
+  assert.equal(cookieSentTo('www.example.com.', '.example.com'), true);
+  assert.equal(cookieSentTo('xexample.com', '.example.com'), false, 'no partial-label match');
   assert.equal(identitySite('127.0.0.1'), '127.0.0.1', 'an IP is never widened to its last two octets');
   assert.equal(identitySite('[::1]'), '::1');
   assert.equal(identitySite('localhost'), 'localhost');
@@ -929,6 +941,76 @@ test('solve-profile rung (O4): registered as wall-rung on the identity profile w
     assert.equal(identityRungOpen(dir), false, 'the profile is free again');
     await assertAllGone([dir]);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// engineering-security review of 62194de, F1 (its PoC, as a .localhost analog: Chrome
+// resolves *.localhost itself, no DNS). Walled host victim.co.localhost; the identity
+// profile also holds BANK for bank.co.localhost, a sibling under the same two labels. The
+// rung reaches the walled host with its clearance and nothing of the sibling: no request
+// to it (a script navigation, a redirect hop, a subresource), so BANK is never sent, the
+// read counts as having left the site, and the profile's jar is unchanged.
+test('solve-profile rung (F1): held to the exact walled host; a sibling under a shared suffix is never reached and its cookie never sent', { skip: E2E_SKIP, timeout: 120_000 }, async () => {
+  const { openRungContext } = await import('../dist/browser.js');
+  const { chromium } = await import('playwright');
+  const { BROWSER_CHANNEL } = await import('../dist/stealth.js');
+  const hits = [];
+  const srv = http.createServer((req, res) => {
+    hits.push({ host: req.headers.host ?? '', path: req.url, cookie: req.headers.cookie ?? '' });
+    const p = srv.address().port;
+    const bank = `http://bank.co.localhost:${p}/hit`;
+    const page = (body) => res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><title>t</title><p>on-site</p>${body}`);
+    if (req.url === '/js') return page(`<img src="${bank}?img"><script>setTimeout(() => { location.href = '${bank}?js' }, 50)</script>`);
+    if (req.url === '/redirect') return res.writeHead(302, { location: `${bank}?redirect` }).end();
+    return page('');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-identity-'));
+  const dir = path.join(root, 'wall-victim.co.localhost');
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const expires = Math.floor(Date.now() / 1000) + 3600;
+  const jar = async () => {
+    const c = await chromium.launchPersistentContext(dir, { headless: true, channel: BROWSER_CHANNEL });
+    try {
+      return (await c.cookies()).map((x) => `${x.domain}|${x.name}=${x.value}`).sort();
+    } finally {
+      await c.close();
+    }
+  };
+  try {
+    const seed = await chromium.launchPersistentContext(dir, { headless: true, channel: BROWSER_CHANNEL });
+    await seed.addCookies([
+      { name: 'cf_clearance', value: 'human', domain: 'victim.co.localhost', path: '/', expires },
+      { name: 'BANK', value: 'bank-secret', domain: 'bank.co.localhost', path: '/', expires },
+      { name: 'SHARED', value: 'parent', domain: '.co.localhost', path: '/', expires },
+    ]);
+    await seed.close();
+    const before = await jar();
+    assert.equal(before.length, 3, before.join(', '));
+    for (const v of ['js', 'redirect']) {
+      const n = hits.length;
+      const rung = await openRungContext({ gpu: false, profileDir: dir, host: 'victim.co.localhost' });
+      try {
+        const page = await rung.context.newPage();
+        await page.goto(`http://victim.co.localhost:${port}/${v}`, { waitUntil: 'commit', timeout: 10_000 }).catch(() => {});
+        await page.waitForTimeout(1500);
+        const mine = hits.slice(n);
+        // Positive control: the walled host itself was reached, with its clearance.
+        const onHost = mine.filter((h) => h.host.startsWith('victim.co.localhost'));
+        assert.ok(onHost.length >= 1, `${v}: the walled host was reached: ${JSON.stringify(mine)}`);
+        assert.match(onHost[0].cookie, /cf_clearance=human/, `${v}: with its clearance`);
+        assert.deepEqual(mine.filter((h) => !h.host.startsWith('victim.co.localhost')), [], `${v}: nothing reached the sibling`);
+        assert.ok(!mine.some((h) => /BANK=/.test(h.cookie)), `${v}: BANK was never sent`);
+        assert.equal(rung.leftSite?.(), true, `${v}: the read counts as having left the site`);
+      } finally {
+        await rung.close();
+      }
+    }
+    assert.deepEqual(await jar(), before, 'the identity profile\'s jar is unchanged, BANK included');
+  } finally {
+    srv.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

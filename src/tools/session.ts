@@ -42,11 +42,11 @@ import {
   humanCapturePath,
   OwnerOnlyError,
 } from '../secrets.js';
-import { storageStateDomains, wrapUntrusted } from '../exfil.js';
+import { registrableDomain, storageStateDomains, wrapUntrusted } from '../exfil.js';
 import { startDoneButton, type DoneButton } from '../login-done.js';
 import { classifyHealth, extractReadable, isBotManagerCookie, jarWorthKeeping } from '../extract.js';
 import { bindSession } from '../upstream.js';
-import { openSessionContext, writeBackSessionJar, type SessionContext } from '../browser.js';
+import { cookieSentTo, identitySite, openSessionContext, writeBackSessionJar, type SessionContext } from '../browser.js';
 import { browserQueue, leaseArg, LEASE_PROPERTY, queueLabel, type RunOptions } from '../queue.js';
 import { idleMs, killTree, trackBrowser, type BrowserHandle } from '../lifetime.js';
 import {
@@ -1329,13 +1329,41 @@ function profileInUse(dir: string): boolean {
   return fs.existsSync(path.join(dir, 'SingletonLock')) || fs.existsSync(path.join(dir, 'SingletonSocket'));
 }
 
-/** The registrable-ish domain of a URL (last two labels) — good enough to scope a cookie jar. */
+/**
+ * The registrable domain of a URL, for a login's scope: exfil.ts registrableDomain,
+ * which strips a trailing dot and keeps three labels under a known multi-part
+ * suffix (co.uk, com.au, ...), so it is never wider than the last two labels. A
+ * cleared wall is scoped tighter, to its exact host (scopeToHost).
+ */
 function siteDomain(u: string): string {
   try {
-    return new URL(u).hostname.split('.').slice(-2).join('.').toLowerCase();
+    return registrableDomain(new URL(u).hostname);
   } catch {
     return '';
   }
+}
+
+/**
+ * Keep only what `host` itself is sent: cookies that domain-match it (RFC 6265,
+ * browser.ts cookieSentTo: the host's own and its parents' Domain= cookies) and the
+ * host's own origins. A challenge window's save (O4, security review of 62194de, F1):
+ * a site scope taken from the last labels can be a public suffix (x.github.io ->
+ * github.io), and the save is bound into browser_* on its own, so a sibling site's
+ * cookie the human set in that window must never ride along.
+ */
+export function scopeToHost(state: StorageState, host: string): StorageState {
+  const h = identitySite(host);
+  if (!h) return { cookies: [], origins: [] };
+  return {
+    cookies: (state.cookies ?? []).filter((c) => cookieSentTo(h, c.domain ?? '')),
+    origins: (state.origins ?? []).filter((o) => {
+      try {
+        return identitySite(new URL(o.origin ?? '').hostname) === h;
+      } catch {
+        return false;
+      }
+    }),
+  };
 }
 
 type StorageState = {
@@ -1774,7 +1802,8 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     // A cleared wall is only worth the walled site's cookies, whatever the profile:
     // anything else the human did in that window (another site, a login elsewhere)
     // must not ride along into a clearance web_fetch replays on its own.
-    if (prof.scope || opts.challenge) state = scopeStorageState(state, siteDomain(opts.loginUrl));
+    if (opts.challenge) state = scopeToHost(state, URL.canParse(opts.loginUrl) ? new URL(opts.loginUrl).hostname : '');
+    else if (prof.scope) state = scopeStorageState(state, siteDomain(opts.loginUrl));
 
     // Same invariant sessionLogin() enforces, adapted: attach connects AFTER the
     // human is done, so there is no before/after delta to take. What holds for both

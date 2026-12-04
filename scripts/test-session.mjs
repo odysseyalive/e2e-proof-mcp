@@ -29,7 +29,7 @@ fs.writeFileSync(
   'DEMO_USER=demo\nDEMO_PASS=secret\nDEMO_BADPASS=wrong\n',
 );
 
-const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, challengeCleared, challengeVerdict, readOutVerdict, readOutDue, MIN_READOUT_GAP_MS, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
+const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, scopeToHost, challengeCleared, challengeVerdict, readOutVerdict, readOutDue, MIN_READOUT_GAP_MS, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
   await import('../dist/tools/session.js');
 const { parseReadOut, READ_OUT_EXPR } = await import('../dist/tools/session.js');
 const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
@@ -758,6 +758,45 @@ test('challenge window: an odd-title 403 ends refusedInRealBrowser and saves not
   assert.equal(cleared.ok, true, cleared.error);
   assert.equal(cleared.refusedInRealBrowser, undefined);
   assert.ok(fs.existsSync(cleared.path));
+});
+
+// engineering-security review of 62194de, F1: a site scope taken from the host's last two
+// labels can be a public suffix (x.github.io -> github.io, foo.example.co.uk -> co.uk), and
+// a challenge save is bound into browser_* on its own. It keeps what the host is sent.
+test('challenge save scope (F1): only cookies the walled host is sent, and only its own origins', () => {
+  const state = {
+    cookies: [
+      { domain: 'victim.co.localhost', name: 'cf_clearance' }, // host-only, the host
+      { domain: '.co.localhost', name: 'shared' },             // a Domain= parent: sent to the host
+      { domain: 'bank.co.localhost', name: 'BANK' },           // a sibling under the suffix
+      { domain: 'co.localhost', name: 'apex' },                // host-only on a parent: never sent
+      { domain: '.victim.co.localhost', name: 'd' },
+      { domain: 'api.victim.co.localhost', name: 'child' },    // a child host's own cookie
+    ],
+    origins: [{ origin: 'http://victim.co.localhost:8080' }, { origin: 'http://bank.co.localhost:8080' }, { origin: 'not a url' }],
+  };
+  const scoped = scopeToHost(state, 'victim.co.localhost');
+  assert.deepEqual(scoped.cookies.map((c) => c.name).sort(), ['cf_clearance', 'd', 'shared']);
+  assert.deepEqual(scoped.origins, [{ origin: 'http://victim.co.localhost:8080' }]);
+  // A trailing dot is the same host, never a scope of `com.`.
+  const dotted = scopeToHost({ cookies: [{ domain: '.example.com', name: 'cf' }, { domain: 'evil.com', name: 'x' }] }, 'www.example.com.');
+  assert.deepEqual(dotted.cookies.map((c) => c.name), ['cf']);
+  assert.deepEqual(scopeToHost({ cookies: [{ domain: 'y.github.io', name: 'o' }, { domain: 'x.github.io', name: 'm' }] }, 'x.github.io').cookies.map((c) => c.name), ['m']);
+  assert.deepEqual(scopeToHost(state, ''), { cookies: [], origins: [] }, 'no host: nothing is kept');
+});
+
+test('challenge window (F1): the save never keeps a sibling site\'s cookie set in that window under a shared suffix', { skip: skipNoShebang }, async (t) => {
+  const wall = await startWallServer();
+  t.after(() => wall.close());
+  const port = new URL(wall.base).port;
+  const r = await challengeCapture('wall-victim.co.localhost', `http://victim.co.localhost:${port}/sibling/start`);
+  assert.equal(r.ok, true, r.error);
+  assert.equal(wall.hitsOn('/sibling/bank'), 1, 'the window did pass through the sibling, which set BANK');
+  const saved = JSON.parse(fs.readFileSync(r.path, 'utf8'));
+  const got = saved.cookies.map((c) => `${c.domain}|${c.name}`);
+  assert.ok(got.includes('victim.co.localhost|cf_clearance'), got.join(', '));
+  assert.ok(!saved.cookies.some((c) => c.name === 'BANK' || /bank/.test(c.domain)), `no sibling cookie: ${got.join(', ')}`);
+  assert.ok(saved.origins.every((o) => new URL(o.origin).hostname === 'victim.co.localhost'), JSON.stringify(saved.origins));
 });
 
 test('challenge: clearanceSummary reports expiry, and WARNS when nothing was actually cleared', () => {

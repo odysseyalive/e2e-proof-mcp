@@ -958,19 +958,20 @@ export async function openRungContext(opts: { gpu: boolean; storageState?: strin
 const identityRungs = new Set<string>();
 
 /**
- * The site a solve-profile rung is held to (O4): the walled host's registrable-ish
- * domain (its last two labels, as the window's save is scoped, session.ts
- * siteDomain), or the host itself for an IP address or a one-label name.
+ * The host a solve-profile rung is held to (O4): the walled hostname itself,
+ * lowercased, without IPv6 brackets or a trailing dot. Never a parent of it. Without a
+ * public-suffix list a parent cannot be told from a public suffix (foo.example.co.uk ->
+ * co.uk, x.github.io -> github.io), and a suffix would let in every sibling site's
+ * requests and cookies (security review of 62194de, F1). A cookie the host is sent
+ * from a parent domain is still read: cookieSentTo.
  */
 export function identitySite(host: string): string {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
-  if (/^\d+(\.\d+){3}$/.test(h) || h.includes(':') || !h.includes('.')) return h;
-  return h.split('.').slice(-2).join('.');
+  return host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 }
 
-/** Chrome's resolver rule for a rung held to `site` (and the vendor sites): nothing else resolves. */
+/** Chrome's resolver rule for a rung held to `site` (and the vendor sites): nothing else resolves. The walled host is exact, never `*.` of it. */
 function hostResolverRules(site: string): string {
-  const keep = [site, ...IDENTITY_VENDOR_SITES].flatMap((d) => (/^[\d.]+$|:/.test(d) ? [d] : [d, `*.${d}`]));
+  const keep = [site, ...IDENTITY_VENDOR_SITES.flatMap((d) => (/^[\d.]+$|:/.test(d) ? [d] : [d, `*.${d}`]))];
   return ['MAP * ~NOTFOUND', ...keep.map((d) => `EXCLUDE ${d}`)].join(', ');
 }
 
@@ -978,6 +979,21 @@ function hostResolverRules(site: string): string {
 function onSite(domain: string, site: string): boolean {
   const d = domain.replace(/^\./, '').toLowerCase();
   return d === site || d.endsWith(`.${site}`);
+}
+
+/**
+ * RFC 6265 domain-match, as a browser applies it: whether a cookie with this
+ * `domain` (as Playwright reports it: a leading dot for a Domain= cookie, none for a
+ * host-only one) is sent to `host`. A host-only cookie only to its own host; a
+ * Domain= cookie to its domain and every host under it. No public-suffix list is
+ * needed: the browser never stored a Domain= cookie on a public suffix.
+ */
+export function cookieSentTo(host: string, domain: string): boolean {
+  const h = identitySite(host);
+  const d = domain.toLowerCase().replace(/\.+$/, '');
+  if (!d.startsWith('.')) return d === h;
+  const bare = d.slice(1);
+  return h === bare || h.endsWith(d);
 }
 
 /**
@@ -1018,7 +1034,9 @@ async function openIdentityRung(dir: string, gpu: boolean, host: string): Promis
   if (!fs.existsSync(dir)) throw new Error('solve-profile: no identity profile to read');
   const site = identitySite(host);
   if (!site) throw new Error('solve-profile: no walled host to hold the identity profile to');
-  const allowed = (domain: string) => onSite(domain, site) || IDENTITY_VENDOR_SITES.some((v) => onSite(domain, v));
+  const allowed = (hostname: string) => identitySite(hostname) === site || IDENTITY_VENDOR_SITES.some((v) => onSite(hostname, v));
+  // The cookies this rung reads and puts back: those the walled host is sent (and an allowlisted vendor's).
+  const readable = (domain: string) => cookieSentTo(site, domain) || IDENTITY_VENDOR_SITES.some((v) => onSite(domain, v));
   if (identityRungs.has(dir)) throw new Error('solve-profile: the identity profile is in use');
   identityRungs.add(dir);
   let context: BrowserContext | undefined;
@@ -1077,10 +1095,9 @@ async function openIdentityRung(dir: string, gpu: boolean, host: string): Promis
         /* a request whose frame is gone: nothing reads it */
       }
     });
-    // The only cookies this rung ever reads: the walled site's (and an allowlisted
-    // vendor's), kept to put back what the render changed.
-    const human = (await ctx.cookies()).filter((c) => allowed(c.domain));
-    const touched = new RegExp(`(^|\\.)(${[site, ...IDENTITY_VENDOR_SITES].map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})$`);
+    // The only cookies this rung ever reads: those the walled host is sent (and an
+    // allowlisted vendor's), kept to put back what the render changed.
+    const human = (await ctx.cookies()).filter((c) => readable(c.domain));
     await ctx.addInitScript(STEALTH_INIT);
     return {
       context: ctx,
@@ -1089,7 +1106,8 @@ async function openIdentityRung(dir: string, gpu: boolean, host: string): Promis
       close: async () => {
         // Back to what the human's solve left (the site's cookies only: no other site's can change), before Chrome writes its cookie store on the way out.
         try {
-          await ctx.clearCookies({ domain: touched });
+          // Exactly the set the snapshot took: a wider clear would drop cookies never put back.
+          for (const c of (await ctx.cookies()).filter((c) => readable(c.domain))) await ctx.clearCookies({ name: c.name, domain: c.domain, path: c.path });
           if (human.length) await ctx.addCookies(human);
         } catch (err) {
           log(`solve-profile: could not put the identity profile's cookies back (${err instanceof Error ? err.message : String(err)})`);

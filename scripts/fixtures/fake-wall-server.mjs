@@ -101,6 +101,15 @@ export async function startWallServer() {
       }
       return html(403, CF_CHALLENGE_403, { 'cf-mitigated': 'challenge' });
     }
+    // F1 (security review of 62194de): two sites under one multi-label suffix. A walled
+    // host's window passes through a sibling that sets its own cookie, then comes back.
+    if (url.pathname.startsWith('/sibling/')) {
+      const p = server.address().port;
+      if (url.pathname === '/sibling/start') return res.writeHead(302, { location: `http://bank.co.localhost:${p}/sibling/bank` }).end();
+      if (url.pathname === '/sibling/bank')
+        return res.writeHead(302, { location: `http://victim.co.localhost:${p}/sibling/fine`, 'set-cookie': 'BANK=bank-secret; Path=/; Max-Age=3600' }).end();
+      return html(200, PAGE('Sibling Page'), { 'set-cookie': 'cf_clearance=human; Path=/; Max-Age=3600' });
+    }
     if (url.pathname.startsWith('/clearance/')) {
       const jar = new Set((req.headers.cookie ?? '').split(/;\s*/));
       if (jar.has('cf_clearance=human') || jar.has('cf_clearance=refreshed'))

@@ -749,7 +749,9 @@ export function createOutwardServer(
         try {
           // AMENDS DEC-2026-06-07 for wall clearances only (O4, 2026-12-03): browser_*
           // may be bound automatically to a `wall-<host>` storageState, which holds only
-          // that site's cookies (scoped at capture) and is never a login (reservedName
+          // the cookies that host is sent (scoped to the exact host at capture,
+          // session.ts scopeToHost, since the F1 fix; a save made before it was scoped
+          // by the host's last two labels) and is never a login (reservedName
           // keeps logins out of wall- names). It is never done when the user bound a
           // named session, never loads a non-wall session, and the bound context is
           // in-memory, so the clearance never enters the anonymous browser_* profile.
