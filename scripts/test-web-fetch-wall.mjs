@@ -432,8 +432,13 @@ test('thrownStatus: our own failure is never a wall; a refusal stays blocked', (
   assert.equal(thrownStatus(new Error('Target page, context or browser has been closed'), 'rendering'), 'blocked');
 });
 
-test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
-  let jsonRefused = true;
+/**
+ * The walled site the `web_fetch wall handling` parts share, one per part (O8: one parent ran
+ * near node:test's per-test limit under load, so it is split; every subtest is unchanged). `last`
+ * removes the sessions dir as the single parent did when it ended.
+ */
+async function wallHandlingSite(t, { last = false } = {}) {
+  const state = { jsonRefused: true };
   // Requests that reached the site, by path: a fetch the learned store answers sends none.
   const hits = [];
   const server = http.createServer((req, res) => {
@@ -454,7 +459,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     }
     // A data path that refuses the headless browser with or without a clearance, until told not to.
     if (req.url?.startsWith('/r/') && /\.json(\?|$)/.test(req.url)) {
-      res.end(jsonRefused ? WALL : PAGE);
+      res.end(state.jsonRefused ? WALL : PAGE);
       return;
     }
     // A page that refuses the headless browser whatever clearance it carries.
@@ -475,9 +480,13 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     for (const k of Object.keys(display)) if (display[k] === undefined) delete process.env[k];
     server.close();
     await closeBrowser();
-    fs.rmSync(sessions, { recursive: true, force: true });
+    if (last) fs.rmSync(sessions, { recursive: true, force: true });
   });
+  return { base, hits, state };
+}
 
+test('web_fetch wall handling (1/3): tiers, the window, a saved clearance', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { base, hits, state } = await wallHandlingSite(t);
   await t.test('cloud tier: blocked, no window, no reuse', async () => {
     const r = await fetchUrl({ url: `${base}/a` }, { trust: 'cloud' });
     assert.equal(r.fetchStatus, 'blocked');
@@ -576,6 +585,10 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.match(r.note, /saved bot-wall clearance/);
   });
 
+});
+
+test('web_fetch wall handling (2/3): a key that walled once and now reads spends no wall budget', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { base, hits, state } = await wallHandlingSite(t);
   await t.test('a key that walled once and now reads spends no wall budget: every read past the day cap is still ok', async () => {
     const walls = freshWalls();
     process.env.DISPLAY = process.env.DISPLAY || ':0';
@@ -608,6 +621,10 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.ok(walls);
   });
 
+});
+
+test('web_fetch wall handling (3/3): login walls, session jars, refusal after a solve, unreachable, no ctx', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { base, hits, state } = await wallHandlingSite(t, { last: true });
   await t.test('a redirect to a sign-in page is a login wall, never a bot wall', async () => {
     // LinkedIn, 2026-10-30: a lapsed session landed on /uas/login and was reported as
     // "a bot check or CAPTCHA". It is a login, and no wall window may open for it.
@@ -723,7 +740,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.equal(expired.wallState, 'exhausted');
     // Q5 (user-decided, DESIGN §13a): while exhausted, even a site that would now serve
     // the page gets no request; the key re-opens on expiry or a fingerprint key change.
-    jsonRefused = false;
+    state.jsonRefused = false;
     try {
       const before = hits.length;
       const still = await fresh.fetchUrl({ url: `${base}/r/w/new.json` }, { trust: 'stdio' }, solve, { now: later + 1000 });
@@ -735,7 +752,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
       assert.equal(ok.fetchStatus, 'ok');
       assert.equal(hits.slice(before).filter((u) => u.startsWith('/r/')).length, 1, 'exactly one request re-opened it');
     } finally {
-      jsonRefused = true;
+      state.jsonRefused = true;
     }
     assert.equal(solves, 3);
   });
@@ -791,6 +808,7 @@ test('web_fetch wall handling', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TE
     assert.equal(r.fetchStatus, 'blocked');
   });
 });
+
 
 // i3, 2026-12-01, end to end: a page whose CSS jsdom cannot parse is read, not
 // called a wall; a page with no text, or an HTTP 4xx, is an error page, not ok.
@@ -937,7 +955,11 @@ test('web_fetch: a window whose real Chrome is refused too is a learned policy a
 // DESIGN §7.5: the loop ends. A fake site that walls every request (counted per path),
 // an opener seam that counts windows and "clears" (saving nothing, so the retry is
 // walled again), and an injected clock.
-test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhausted is final until expiry or a new fingerprint key', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+/**
+ * The site the loop-termination parts share (DESIGN §7.5), one per part: a wall server, a
+ * display for the window, and no clearance on disk (O8: split, every subtest unchanged).
+ */
+async function loopSite(t) {
   const wall = await startWallServer();
   const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
   process.env.DISPLAY = display.DISPLAY || ':0';
@@ -948,10 +970,20 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     await closeBrowser();
   });
   fs.rmSync(path.join(sessions, `${wallSessionName(wall.base)}.json`), { force: true });
-  let windows = 0;
-  // "Clears" as the real window does: it saves a clearance, which this site ignores.
-  const opener = async () => {
-    windows++;
+  return {
+    wall,
+    display,
+    seams: (now) => ({ notify: () => {}, now, boundMs: 5_000, sleep: async () => {} }),
+    ctx: { trust: 'stdio' },
+    budgets: WR.effectiveBudgets(WR.loadRuleSet()),
+    t0: Date.now(),
+  };
+}
+
+/** "Clears" as the real window does: it saves a clearance, which this site ignores. `seen` counts windows. */
+function clearingOpener(wall, seen) {
+  return async () => {
+    seen();
     fs.writeFileSync(
       path.join(sessions, `${wallSessionName(wall.base)}.json`),
       JSON.stringify({ cookies: [{ name: 'cleared', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }),
@@ -959,10 +991,14 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     );
     return { name: wallSessionName(wall.base), path: '', capturedAt: '', mode: 'challenge', ok: true };
   };
-  const seams = (now) => ({ notify: () => {}, now, boundMs: 5_000, sleep: async () => {} });
-  const ctx = { trust: 'stdio' };
-  const budgets = WR.effectiveBudgets(WR.loadRuleSet());
-  const t0 = Date.now();
+}
+
+test('web_fetch loop termination (DESIGN §7.5), part 1/3: one key exhausted, then a new process, a week later, a clearance name and a login read on it', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { wall, display, seams, ctx, budgets, t0 } = await loopSite(t);
+  let windows = 0;
+  const opener = clearingOpener(wall, () => windows++);
+  let walls2;
+  let last;
 
   await t.test('1. one fetch: hits <= 1 + automatic budget (+1 post-solve retry); windows <= 1', async () => {
     freshWalls();
@@ -973,8 +1009,6 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.equal(r.wallState, 'exhausted');
   });
 
-  let walls2;
-  let last;
   await t.test('2. twenty fetches: hits <= the day cap, windows <= 2, and from the first exhausted on nothing more is sent', async () => {
     walls2 = freshWalls();
     windows = 0;
@@ -1026,6 +1060,66 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     }
   });
 
+  await t.test('3. a new server process (fresh module) still returns exhausted, with 0 hits and 0 windows', async () => {
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const fresh = await import('../dist/tools/web-fetch.js?loop-new-run');
+    const hits = wall.hitsOn('/always-2/');
+    windows = 0;
+    const r = await fresh.fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(t0 + 100));
+    assert.equal(JSON.stringify(r), JSON.stringify(last));
+    assert.equal(wall.hitsOn('/always-2/'), hits);
+    assert.equal(windows, 0);
+  });
+
+  await t.test('5. clock + 7 days: exactly one probe re-opens it; a changed fingerprint key re-opens it too', async () => {
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const week = t0 + 7 * 86_400_000 + 60_000;
+    const hits = wall.hitsOn('/always-2/');
+    windows = 0;
+    const r = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week));
+    assert.equal(wall.hitsOn('/always-2/'), hits + 2, 'one baseline probe, then the one retry after the window');
+    assert.equal(windows, 1);
+    assert.equal(r.wallState, 'exhausted');
+    const again = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week + 1));
+    assert.equal(wall.hitsOn('/always-2/'), hits + 2, 'then nothing');
+    assert.equal(again.wallState, 'exhausted');
+    // A rules edit is a new fingerprint key: what was exhausted under the old one re-opens.
+    fs.writeFileSync(path.join(walls2, 'rules.json'), JSON.stringify({ schema: 1, budgets: { windowsPerHostPerDay: 0 } }));
+    const reopened = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week + 2));
+    assert.equal(wall.hitsOn('/always-2/'), hits + 3, 'the ladder re-opens with one render');
+    assert.equal(windows, 1, 'no window: this rules file allows none');
+    assert.equal(reopened.wallState, 'exhausted', 'and the key is exhausted again at once');
+  });
+
+  await t.test('G5: a session named "wall-<host>" passes the gate: an exhausted key sends nothing to it either', async () => {
+    // The key test 5 left exhausted (from a week after t0, under its rules file).
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const hits = wall.hitsOn('/always-2/');
+    for (const trust of ['stdio', undefined]) {
+      const r = await fetchUrl({ url: `${wall.base}/always-2/a`, session: wallSessionName(wall.base) }, trust ? { trust } : undefined, opener, seams(t0 + 7 * 86_400_000 + 60_100));
+      assert.equal(r.wallState, 'exhausted', `trust ${trust}`);
+    }
+    assert.equal(wall.hitsOn('/always-2/'), hits, 'no request');
+  });
+
+  await t.test('a caller-named session passes no gate and writes no learned state', async () => {
+    process.env.E2E_PROOF_MCP_WALLS = walls2;
+    const before = fs.readFileSync(WR.learnedPath(new URL(wall.base).host), 'utf8');
+    const file = path.join(sessions, 'gatejar.json');
+    fs.writeFileSync(file, JSON.stringify({ cookies: [{ name: 'sid', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }), { mode: 0o600 });
+    const hits = wall.hitsOn('/always-2/');
+    const r = await fetchUrl({ url: `${wall.base}/always-2/a`, session: 'gatejar' }, ctx, opener, seams(t0 + 200));
+    assert.equal(wall.hitsOn('/always-2/'), hits + 1, 'the login read is sent');
+    assert.equal(r.wallState, undefined);
+    assert.equal(fs.readFileSync(WR.learnedPath(new URL(wall.base).host), 'utf8'), before);
+  });
+});
+
+test('web_fetch loop termination (DESIGN §7.5), part 2/3: carry-over, a host that never walls, concurrency, a corrupt file', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { wall, display, seams, ctx, budgets, t0 } = await loopSite(t);
+  let windows = 0;
+  const opener = clearingOpener(wall, () => windows++);
+
   await t.test('carry-over (i): a 403 "access denied" window that never clears is bounded: 2 windows, then exhausted', async () => {
     freshWalls();
     windows = 0;
@@ -1053,17 +1147,6 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.equal(fs.existsSync(dir), false);
   });
 
-  await t.test('3. a new server process (fresh module) still returns exhausted, with 0 hits and 0 windows', async () => {
-    process.env.E2E_PROOF_MCP_WALLS = walls2;
-    const fresh = await import('../dist/tools/web-fetch.js?loop-new-run');
-    const hits = wall.hitsOn('/always-2/');
-    windows = 0;
-    const r = await fresh.fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(t0 + 100));
-    assert.equal(JSON.stringify(r), JSON.stringify(last));
-    assert.equal(wall.hitsOn('/always-2/'), hits);
-    assert.equal(windows, 0);
-  });
-
   await t.test('4. two concurrent fetches never exceed the caps', async () => {
     freshWalls();
     windows = 0;
@@ -1080,26 +1163,6 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.ok(st.keys['/always-4/'].attempts.length <= budgets.attemptsPerKeyPerDay);
   });
 
-  await t.test('5. clock + 7 days: exactly one probe re-opens it; a changed fingerprint key re-opens it too', async () => {
-    process.env.E2E_PROOF_MCP_WALLS = walls2;
-    const week = t0 + 7 * 86_400_000 + 60_000;
-    const hits = wall.hitsOn('/always-2/');
-    windows = 0;
-    const r = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week));
-    assert.equal(wall.hitsOn('/always-2/'), hits + 2, 'one baseline probe, then the one retry after the window');
-    assert.equal(windows, 1);
-    assert.equal(r.wallState, 'exhausted');
-    const again = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week + 1));
-    assert.equal(wall.hitsOn('/always-2/'), hits + 2, 'then nothing');
-    assert.equal(again.wallState, 'exhausted');
-    // A rules edit is a new fingerprint key: what was exhausted under the old one re-opens.
-    fs.writeFileSync(path.join(walls2, 'rules.json'), JSON.stringify({ schema: 1, budgets: { windowsPerHostPerDay: 0 } }));
-    const reopened = await fetchUrl({ url: `${wall.base}/always-2/a` }, ctx, opener, seams(week + 2));
-    assert.equal(wall.hitsOn('/always-2/'), hits + 3, 'the ladder re-opens with one render');
-    assert.equal(windows, 1, 'no window: this rules file allows none');
-    assert.equal(reopened.wallState, 'exhausted', 'and the key is exhausted again at once');
-  });
-
   await t.test('6. a corrupt state file: no window opens', async () => {
     freshWalls();
     windows = 0;
@@ -1113,6 +1176,12 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     assert.equal(windows, 0);
     assert.equal(fs.readFileSync(WR.learnedPath(new URL(wall.base).host), 'utf8'), '{"schema":1,', 'nothing written over it');
   });
+});
+
+test('web_fetch loop termination (DESIGN §7.5), part 3/3: rate limits, policy rules, no display, legacy records, ports', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { wall, display, seams, ctx, budgets, t0 } = await loopSite(t);
+  let windows = 0;
+  const opener = clearingOpener(wall, () => windows++);
 
   await t.test('7. a 429 with Retry-After: 120 sends nothing before clock + 120 s, and opens no window', async () => {
     freshWalls();
@@ -1239,17 +1308,6 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
     }
   });
 
-  await t.test('G5: a session named "wall-<host>" passes the gate: an exhausted key sends nothing to it either', async () => {
-    // The key test 5 left exhausted (from a week after t0, under its rules file).
-    process.env.E2E_PROOF_MCP_WALLS = walls2;
-    const hits = wall.hitsOn('/always-2/');
-    for (const trust of ['stdio', undefined]) {
-      const r = await fetchUrl({ url: `${wall.base}/always-2/a`, session: wallSessionName(wall.base) }, trust ? { trust } : undefined, opener, seams(t0 + 7 * 86_400_000 + 60_100));
-      assert.equal(r.wallState, 'exhausted', `trust ${trust}`);
-    }
-    assert.equal(wall.hitsOn('/always-2/'), hits, 'no request');
-  });
-
   await t.test('F1: the window budget is per hostname, whatever the port', async () => {
     freshWalls();
     windows = 0;
@@ -1268,19 +1326,9 @@ test('web_fetch loop termination (DESIGN §7.5): hits and windows stop; exhauste
       for (const w of others) await w.close();
     }
   });
-
-  await t.test('a caller-named session passes no gate and writes no learned state', async () => {
-    process.env.E2E_PROOF_MCP_WALLS = walls2;
-    const before = fs.readFileSync(WR.learnedPath(new URL(wall.base).host), 'utf8');
-    const file = path.join(sessions, 'gatejar.json');
-    fs.writeFileSync(file, JSON.stringify({ cookies: [{ name: 'sid', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }), { mode: 0o600 });
-    const hits = wall.hitsOn('/always-2/');
-    const r = await fetchUrl({ url: `${wall.base}/always-2/a`, session: 'gatejar' }, ctx, opener, seams(t0 + 200));
-    assert.equal(wall.hitsOn('/always-2/'), hits + 1, 'the login read is sent');
-    assert.equal(r.wallState, undefined);
-    assert.equal(fs.readFileSync(WR.learnedPath(new URL(wall.base).host), 'utf8'), before);
-  });
 });
+
+
 
 // Carry-over (iii): the read-out expression reads one document's status and markup in one call.
 test('read-out expression: one evaluate returns the main-frame status and the HTML of the same document', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
