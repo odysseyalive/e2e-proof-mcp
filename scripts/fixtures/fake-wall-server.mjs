@@ -37,6 +37,9 @@
 //                    only the host's identity profile holds (the saved clearance file does
 //                    not: a device-bound clearance). A pass sets cf_clearance=refreshed,
 //                    the cookie a headless read must never write back over the human's.
+//   /clearance/...   the browser_* clearance fixture (O4): a `cf-mitigated: challenge` 403
+//                    unless the request carries cf_clearance=human (or the
+//                    cf_clearance=refreshed a pass sets, as a live site's refresh stays good).
 //   /echo            a 200 page; the request's headers are in `hits` for the echo pins.
 //   anything else    a 200 page that sets a cookie (a cleared site).
 import fs from 'node:fs';
@@ -88,6 +91,12 @@ export async function startWallServer() {
       const jar = new Set((req.headers.cookie ?? '').split(/;\s*/));
       if (jar.has('cf_clearance=human') && jar.has('pm=profile'))
         return html(200, PAGE('Identity Page'), { 'set-cookie': 'cf_clearance=refreshed; Path=/' });
+      return html(403, CF_CHALLENGE_403, { 'cf-mitigated': 'challenge' });
+    }
+    if (url.pathname.startsWith('/clearance/')) {
+      const jar = new Set((req.headers.cookie ?? '').split(/;\s*/));
+      if (jar.has('cf_clearance=human') || jar.has('cf_clearance=refreshed'))
+        return html(200, PAGE('Clearance Page'), { 'set-cookie': 'cf_clearance=refreshed; Path=/' });
       return html(403, CF_CHALLENGE_403, { 'cf-mitigated': 'challenge' });
     }
     if (url.pathname.startsWith('/cf-challenge/')) return html(403, CF_CHALLENGE_403, { 'cf-mitigated': 'challenge' });

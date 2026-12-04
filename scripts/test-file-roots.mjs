@@ -1077,3 +1077,13 @@ test('real: snapshot, console messages and an unnamed screenshot write nothing i
     await s.close();
   }
 });
+
+test('clearance rebind note (O4): constant server text naming only the wall- clearance, never the URL', async () => {
+  const { clearanceReboundNote } = await import('../dist/index.js');
+  const text = clearanceReboundNote('wall-babel.example.org');
+  assert.equal(
+    text,
+    '[e2e-proof-mcp] browser_* was rebound to the saved bot-wall clearance "wall-babel.example.org" for this host before this call; ' +
+      'pages open before it were closed. session_attach({name:null}) returns it to the anonymous profile.',
+  );
+});

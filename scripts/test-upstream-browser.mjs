@@ -466,3 +466,111 @@ test('DEF-Q-17: navigate, close, navigate, close, close all succeed on real chro
     process.chdir(cwd);
   }
 });
+
+// ── O4: browser_* gets a host's saved bot-wall clearance (DESIGN §8.3) ────────
+test('clearance rebind decision (O4): navigation only, wall- only, never over a session the user bound', async () => {
+  const { clearanceBindingFor, bindClearanceInTurn } = await import('../dist/upstream.js');
+  const has = (names) => (n) => names.includes(n);
+  const anon = { session: null, auto: false };
+  const url = 'https://babel.example.org/cgi/pt?id=1';
+  assert.equal(clearanceBindingFor('browser_navigate', url, anon, has(['wall-babel.example.org'])), 'wall-babel.example.org');
+  assert.equal(clearanceBindingFor('browser_tabs', url, anon, has(['wall-babel.example.org'])), 'wall-babel.example.org');
+  assert.equal(clearanceBindingFor('browser_network_request', url, anon, has(['wall-babel.example.org'])), undefined, 'not a navigation');
+  assert.equal(clearanceBindingFor('browser_navigate', url, anon, has([])), undefined, 'no saved clearance');
+  assert.equal(clearanceBindingFor('browser_navigate', 'file:///etc/hostname', anon, () => true), undefined, 'http(s) only');
+  assert.equal(clearanceBindingFor('browser_navigate', 42, anon, () => true), undefined);
+  assert.equal(
+    clearanceBindingFor('browser_navigate', url, { session: 'my-login', auto: false }, () => true),
+    undefined,
+    'the user bound a named session: never rebound',
+  );
+  assert.equal(
+    clearanceBindingFor('browser_navigate', url, { session: 'wall-babel.example.org', auto: false }, () => true),
+    undefined,
+    'a wall- session the user attached by hand is the user\'s too',
+  );
+  assert.equal(clearanceBindingFor('browser_navigate', url, { session: 'wall-babel.example.org', auto: true }, () => true), undefined, 'already bound to it');
+  assert.equal(clearanceBindingFor('browser_navigate', url, { session: 'wall-other.example', auto: true }, () => true), 'wall-babel.example.org', 'an automatic binding follows the host');
+  assert.equal(clearanceBindingFor('browser_navigate', url, anon, () => true, () => false), undefined, 'a rule turned sharing off');
+  // Whatever exists on disk, the only name it ever returns is wall-<the URL's hostname>.
+  for (const u of ['https://a.example/', 'http://127.0.0.1:8080/x', 'https://user:pw@b.example/']) {
+    const n = clearanceBindingFor('browser_navigate', u, anon, () => true);
+    assert.equal(n, `wall-${new URL(u).hostname}`);
+  }
+  await assert.rejects(bindClearanceInTurn('my-login'), /only ever binds a wall- session/, 'never a non-wall session');
+});
+
+test('browser_* navigation to a host with a saved clearance is rebound to it (O4); a named session is left alone; a non-wall session is never loaded; the clearance file is never rewritten', { skip: !BROWSER_TESTS && 'opt-in: needs a real chrome (PLAYWRIGHT_MCP_TEST_BROWSER=1)' }, async (t) => {
+  freshCache();
+  chromium.launchPersistentContext = realPersistent;
+  chromium.launch = realLaunch;
+  const cwd = process.cwd();
+  process.chdir(fixtures[fixtures.length - 1]);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-o4-rebind-'));
+  const prev = { s: process.env.E2E_PROOF_MCP_SESSIONS, w: process.env.E2E_PROOF_MCP_WALLS };
+  process.env.E2E_PROOF_MCP_SESSIONS = path.join(work, 'sessions');
+  process.env.E2E_PROOF_MCP_WALLS = path.join(work, 'walls');
+  fs.mkdirSync(process.env.E2E_PROOF_MCP_SESSIONS, { mode: 0o700 });
+  const { startWallServer } = await import('./fixtures/fake-wall-server.mjs');
+  const { sessionFilePath } = await import('../dist/secrets.js');
+  const { createOutwardServer } = await import('../dist/index.js');
+  const U = await import('../dist/upstream.js');
+  const srv = await startWallServer();
+  const jar = (value) =>
+    JSON.stringify({ cookies: [{ name: 'cf_clearance', value, domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] });
+  const wallFile = sessionFilePath('wall-127.0.0.1');
+  const wallText = jar('human');
+  fs.writeFileSync(wallFile, wallText, { mode: 0o600 });
+  // A login-named session holding a cookie that would pass: loading it unasked would read the page.
+  fs.writeFileSync(sessionFilePath('named'), jar('human'), { mode: 0o600 });
+  t.after(async () => {
+    await U.closeUpstream();
+    await srv.close();
+    process.chdir(cwd);
+    for (const [k, v] of [['E2E_PROOF_MCP_SESSIONS', prev.s], ['E2E_PROOF_MCP_WALLS', prev.w]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(work, { recursive: true, force: true });
+  });
+  await U.initUpstream();
+  const server = createOutwardServer(() => U.getUpstream(), (await U.getUpstream().listTools()).tools);
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  const client = new Client({ name: 'o4-test', version: '0' });
+  await client.connect(a);
+  const nav = async (p) => {
+    const r = await client.callTool({ name: 'browser_navigate', arguments: { url: `${srv.base}${p}` } });
+    return (r.content ?? []).map((c) => c.text ?? '').join('\n');
+  };
+  const REBOUND = /rebound to the saved bot-wall clearance "wall-127\.0\.0\.1"/;
+
+  let text = await nav('/clearance/a');
+  assert.match(text, /Clearance Page/, 'the page read with the clearance');
+  assert.match(text, REBOUND, 'and the result says the browser was swapped');
+  assert.equal(U.boundSession(), 'wall-127.0.0.1');
+  assert.equal(U.boundAutomatically(), true);
+  text = await nav('/clearance/b');
+  assert.match(text, /Clearance Page/);
+  assert.doesNotMatch(text, REBOUND, 'already bound: no second swap');
+  // Write-back is unchanged (§8.4): the site set cf_clearance=refreshed; the human's file is as it was.
+  assert.equal(fs.readFileSync(wallFile, 'utf8'), wallText, 'the clearance file was never rewritten');
+
+  // Never a non-wall session: with no wall- file, the navigation stays anonymous and walled,
+  // though a session named "named" holds a cookie that would pass.
+  await U.bindSession(null);
+  fs.rmSync(wallFile);
+  text = await nav('/clearance/c');
+  assert.doesNotMatch(text, /Clearance Page/);
+  assert.doesNotMatch(text, REBOUND);
+  assert.equal(U.boundSession(), null, 'no session loaded');
+
+  // A named session the user bound is never rebound, even with a clearance on disk.
+  fs.writeFileSync(wallFile, wallText, { mode: 0o600 });
+  await U.bindSession('named');
+  text = await nav('/clearance/d');
+  assert.doesNotMatch(text, REBOUND);
+  assert.equal(U.boundSession(), 'named');
+  assert.equal(U.boundAutomatically(), false);
+  await client.close();
+});

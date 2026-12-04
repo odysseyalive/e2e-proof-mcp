@@ -22,12 +22,14 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 
+import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
 import { customTools, callCustomTool, isCustomTool, type ToolContext } from './tools.js';
 import { guardOutbound, redactSecretValues, UNTRUSTED_NOTICE, UNTRUSTED_IMAGE_NOTICE } from './exfil.js';
-import { secretInventory, secretsEnvValues } from './secrets.js';
+import { secretInventory, secretsEnvValues, sessionFilePath } from './secrets.js';
+import { effectiveRule, loadRuleSet } from './wall-rules.js';
 import { cleanStaleProfiles, closeBrowser } from './browser.js';
 import {
   armFileGuard,
@@ -35,7 +37,10 @@ import {
   initUpstream,
   getUpstream,
   closeUpstream,
+  bindClearanceInTurn,
+  boundAutomatically,
   boundSession,
+  clearanceBindingFor,
   releaseBrowser,
   touchUpstream,
 } from './upstream.js';
@@ -497,6 +502,18 @@ function outboundUrlArg(args: Record<string, unknown> | undefined): string | und
   return /^https?:\/\//i.test(raw) ? raw : undefined;
 }
 
+/**
+ * Said on a browser_* result whose call rebound the browser to a saved bot-wall
+ * clearance (O4). Server text: the name is `wall-` plus the hostname of the URL the
+ * caller passed, never anything a page wrote.
+ */
+export function clearanceReboundNote(name: string): string {
+  return (
+    `[e2e-proof-mcp] browser_* was rebound to the saved bot-wall clearance "${name}" for this host before this call; ` +
+    'pages open before it were closed. session_attach({name:null}) returns it to the anonymous profile.'
+  );
+}
+
 /** Appended to every upstream tool's description: the queue is not upstream's, so its text cannot say so. */
 const QUEUED_NOTE =
   '(e2e-proof-mcp: queued — waits its turn on the shared browser, one call at a time; pass `lease` from ' +
@@ -716,6 +733,7 @@ export function createOutwardServer(
       // raw: upstream gets the tool the client asked for.
       const { lease: _lease, _meta: _argsMeta, ...forward } = args ?? {};
       let renderWait: string | undefined;
+      let rebound: string | undefined;
       const result = await browserQueue.run(async () => {
         // The machine-wide render slot (src/render-lane.ts) is taken INSIDE this
         // server's queue turn, never around it. Taken outside, a call would hold a
@@ -729,6 +747,26 @@ export function createOutwardServer(
         const turn = await takeRender(name, { signal: ctx.signal, progress: ctx.progress });
         renderWait = renderNote(turn);
         try {
+          // AMENDS DEC-2026-06-07 for wall clearances only (O4, 2026-12-03): browser_*
+          // may be bound automatically to a `wall-<host>` storageState, which holds only
+          // that site's cookies (scoped at capture) and is never a login (reservedName
+          // keeps logins out of wall- names). It is never done when the user bound a
+          // named session, never loads a non-wall session, and the bound context is
+          // in-memory, so the clearance never enters the anonymous browser_* profile.
+          // A rebind rather than context.addCookies for that last reason: the unbound
+          // browser_* runs on a persistent pooled profile, where an added cookie stays.
+          // Decided and done inside this turn, so nothing lands between it and the call.
+          const clearance = clearanceBindingFor(
+            name,
+            forward.url,
+            { session: boundSession(), auto: boundAutomatically() },
+            (n) => fs.existsSync(sessionFilePath(n)),
+            (u) => effectiveRule(loadRuleSet(), u).shareClearanceWithBrowserTools !== false,
+          );
+          if (clearance) {
+            await bindClearanceInTurn(clearance);
+            rebound = clearance;
+          }
           // Every call, not only one naming a file: URL: a call can remove the
           // guard's route, and a page's own links name no URL here (src/upstream.ts).
           if (opensFile) await armFileGuard();
@@ -761,6 +799,7 @@ export function createOutwardServer(
       const redacted = redactSecretValues(result, secretsEnvValues());
       const shown = withUntrustedNotice(withSessionBanner(redacted, boundSession()), name);
       if (renderWait && Array.isArray(shown.content)) shown.content = [...shown.content, { type: 'text', text: renderWait }];
+      if (rebound && Array.isArray(shown.content)) shown.content = [...shown.content, { type: 'text', text: clearanceReboundNote(rebound) }];
       return shown;
     } catch (err) {
       return {

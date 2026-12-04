@@ -78,6 +78,8 @@ interface Bound {
   client: Client;
   /** Session name whose storageState this browser was launched with, if any. */
   session: string | null;
+  /** Bound by the clearance rebind (O4), not by the user: a later navigation may move it to another host's clearance. */
+  auto: boolean;
   /** That session's file, so an idle close can bring the same binding back. */
   storageState?: string;
   /** Close the browser this connection launched. Upstream never does. */
@@ -406,7 +408,7 @@ export function browserOwner(storageState?: string, launch = launchBrowser, sess
   };
 }
 
-async function connect(session: string | null, storageState?: string): Promise<Bound> {
+async function connect(session: string | null, storageState?: string, auto = false): Promise<Bound> {
   const { getContext, closeBrowser, guardFiles, isLive, touch } = browserOwner(
     storageState,
     launchBrowser,
@@ -417,7 +419,7 @@ async function connect(session: string | null, storageState?: string): Promise<B
   await server.connect(serverTransport);
   const client = new Client({ name: 'e2e-proof-mcp-proxy', version: '0.4.0' });
   await client.connect(clientTransport);
-  return { server, client, session, storageState, closeBrowser, guardFiles, isLive, touch };
+  return { server, client, session, auto, storageState, closeBrowser, guardFiles, isLive, touch };
 }
 
 /**
@@ -426,7 +428,7 @@ async function connect(session: string | null, storageState?: string): Promise<B
  * a turn in the browser queue.
  */
 async function replaceConnection(previous: Bound): Promise<void> {
-  current = await connect(previous.session, previous.storageState);
+  current = await connect(previous.session, previous.storageState, previous.auto);
   await disconnect(previous);
 }
 
@@ -497,7 +499,7 @@ export function bindSession(
   return browserQueue.run(() => rebind(name), turn);
 }
 
-async function rebind(name: string | null): Promise<{ session: string | null }> {
+async function rebind(name: string | null, auto = false): Promise<{ session: string | null }> {
   let storageState: string | undefined;
   if (name) {
     const file = sessionFilePath(name);
@@ -509,12 +511,62 @@ async function rebind(name: string | null): Promise<{ session: string | null }> 
   }
 
   const previous = current;
-  current = await connect(name, storageState);
+  current = await connect(name, storageState, auto);
   // Close the old one only after the new one is up, so a failed rebind leaves a
   // working browser rather than none.
   if (previous) await disconnect(previous);
   log(name ? `browser bound to session "${name}"` : 'browser unbound (anonymous profile)');
   return { session: name };
+}
+
+/** The saved bot-wall clearances (web_fetch's `wall-<host>`), the only sessions browser_* is ever bound to unasked. */
+const WALL_PREFIX = 'wall-';
+/** The upstream tools whose `url` is a navigation: the only ones a clearance rebind runs for. */
+const NAVIGATES = new Set(['browser_navigate', 'browser_tabs']);
+
+/** Whether browser_* was bound by the clearance rebind rather than by the user. */
+export function boundAutomatically(): boolean {
+  return current?.auto ?? false;
+}
+
+/**
+ * The clearance browser_* should be rebound to before this call, or undefined (O4,
+ * DESIGN §8.3). Pure, so the T1 tier proves every refusal without a browser:
+ *   - only a navigation (browser_navigate, browser_tabs) with an http(s) url;
+ *   - only to `wall-<hostname>`, the clearance web_fetch saved for the target, when
+ *     it exists and no rule turned it off (shareClearanceWithBrowserTools: false);
+ *   - NEVER when the user bound a named session (anything not bound by this rebind),
+ *     and never a name that is not a `wall-` one.
+ */
+export function clearanceBindingFor(
+  tool: string,
+  url: unknown,
+  bound: { session: string | null; auto: boolean },
+  has: (name: string) => boolean,
+  shared: (url: string) => boolean = () => true,
+): string | undefined {
+  if (!NAVIGATES.has(tool) || typeof url !== 'string' || !/^https?:\/\//i.test(url)) return undefined;
+  if (bound.session !== null && !bound.auto) return undefined;
+  let hostname: string;
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+  if (!hostname) return undefined;
+  const name = `${WALL_PREFIX}${hostname}`;
+  if (name === bound.session || !has(name) || !shared(url)) return undefined;
+  return name;
+}
+
+/**
+ * Bind browser_* to a saved bot-wall clearance, inside the CALLER'S turn in the
+ * browser queue (src/index.ts), so no other call lands between the rebind and the
+ * navigation it is for. Only ever a `wall-` name: this never loads a login.
+ */
+export async function bindClearanceInTurn(name: string): Promise<void> {
+  if (!name.startsWith(WALL_PREFIX)) throw new Error('a clearance rebind only ever binds a wall- session');
+  await rebind(name, true);
 }
 
 /**
