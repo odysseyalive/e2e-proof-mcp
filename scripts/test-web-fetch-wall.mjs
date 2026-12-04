@@ -1810,3 +1810,233 @@ test('O8: web_fetch never follows a redirect onto a key it has stopped for: 0 re
   assert.ok(wall.hitsOn('/docs/') >= 1, 'the open hop was sent');
   assert.equal(wall.hitsOn('/always-x/'), 0);
 });
+
+/**
+ * O9 (the user's "no endless loop"): a key web_fetch has stopped for (exhausted, policy)
+ * gets no request from anything a fetched page asks for. Counted at the stopped listener
+ * as raw TCP connections, so a preconnect or a handshake counts as well as a request.
+ * The page is on 127.0.0.1; its cross-site frame is on localhost (a separate site, so
+ * Chrome gives it a process of its own).
+ */
+async function stoppedKeySite(t) {
+  const walls = freshWalls();
+  const stopped = { conns: 0, urls: [] };
+  const sSrv = http.createServer((req, res) => {
+    stopped.urls.push(req.url);
+    res.setHeader('content-type', 'text/html');
+    res.end('<p>stopped</p>');
+  });
+  sSrv.on('connection', () => stopped.conns++);
+  sSrv.on('upgrade', (req, sock) => {
+    stopped.urls.push(`upgrade ${req.url}`);
+    sock.destroy();
+  });
+  await new Promise((r) => sSrv.listen(0, '127.0.0.1', r));
+  const S = `http://127.0.0.1:${sSrv.address().port}`;
+  // The same path shape on another port: a key of its own, open.
+  const other = { hits: [] };
+  const oSrv = http.createServer((req, res) => {
+    other.hits.push(req.url);
+    res.end('x');
+  });
+  await new Promise((r) => oSrv.listen(0, '127.0.0.1', r));
+  const O = `http://127.0.0.1:${oSrv.address().port}`;
+  const pages = {};
+  const site = { hits: [] };
+  const aSrv = http.createServer((req, res) => {
+    site.hits.push(req.url);
+    const u = req.url ?? '';
+    const js = (body) => res.writeHead(200, { 'content-type': 'text/javascript' }).end(body);
+    if (u.startsWith('/redir/')) return res.writeHead(302, { location: `${S}/s/via-redirect-${u.slice(7)}` }).end();
+    if (u === '/worker.js') return js(`fetch("${S}/s/dedicated-worker").catch(()=>{});fetch("/redir/dedicated-worker").catch(()=>{})`);
+    if (u === '/xframe-hop') {
+      return res.writeHead(200, { 'content-type': 'text/html' }).end(`<p>frame</p><img src="/redir/oopif-img"><script>fetch("/redir/oopif-fetch").catch(()=>{})</script>`);
+    }
+    if (u === '/sw.js') return js(`self.addEventListener('install',()=>fetch("${S}/s/service-worker").catch(()=>{}))`);
+    if (u === '/xframe') {
+      return res.writeHead(200, { 'content-type': 'text/html' }).end(
+        `<p>frame</p><img src="${S}/s/oopif-img"><script>fetch("${S}/s/oopif-fetch").catch(()=>{})</script>`,
+      );
+    }
+    const page = pages[u.split('?')[0]];
+    if (!page) return res.writeHead(404).end();
+    res.writeHead(200, { 'content-type': 'text/html' }).end(page);
+  });
+  await new Promise((r) => aSrv.listen(0, '127.0.0.1', r));
+  const port = aSrv.address().port;
+  const A = `http://127.0.0.1:${port}`;
+  const text = `<h1>Results</h1><p>${'Registry row with enough words to read as an article. '.repeat(12)}</p>`;
+  pages['/all'] =
+    `<html><head><title>All channels</title></head><body>${text}` +
+    `<img src="${S}/s/img"><img src="/redir/img">` +
+    `<iframe src="${S}/s/same-site-frame"></iframe><iframe src="http://localhost:${port}/xframe"></iframe>` +
+    `<script>
+fetch("${S}/s/fetch").catch(()=>{});
+var x=new XMLHttpRequest();x.open('GET',"${S}/s/xhr");x.onerror=function(){};x.send();
+navigator.sendBeacon("${S}/s/beacon","x");
+new Worker("/worker.js");
+try{navigator.serviceWorker.register("/sw.js").catch(()=>{})}catch(e){}
+addEventListener('pagehide',function(){fetch("${S}/s/keepalive",{keepalive:true})});
+try{window.open("${S}/s/popup")}catch(e){}try{window.open("/redir/popup")}catch(e){}
+</script></body></html>`;
+  pages['/hops'] =
+    `<html><head><title>Hops</title></head><body>${text}<iframe src="http://localhost:${port}/xframe-hop"></iframe>` +
+    '</body></html>';
+  pages['/sess/page'] = `<html><head><title>Session</title></head><body>${text}<img src="${S}/s/session-img"><script>fetch("${S}/s/session-fetch").catch(()=>{})</script></body></html>`;
+  pages['/img-only'] = `<html><head><title>Images</title></head><body>${text}<img src="${S}/s/img2"></body></html>`;
+  pages['/policy'] = `<html><head><title>Policy</title></head><body>${text}<img src="${S}/p/img"><script>fetch("${S}/p/fetch").catch(()=>{})</script></body></html>`;
+  pages['/precise'] =
+    `<html><head><title>Precise</title></head><body>${text}<img src="${S}/o/sibling"><img src="${O}/s/other-port"></body></html>`;
+  const sHost = `127.0.0.1:${sSrv.address().port}`;
+  const set = WR.loadRuleSet();
+  WL.setExhausted(sHost, '/s/', Date.now(), WL.fingerprintKey(set), 'fingerprint', 'attempts-spent');
+  const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  // No window may open here: a stop is never a wall.
+  delete process.env.DISPLAY;
+  delete process.env.WAYLAND_DISPLAY;
+  t.after(async () => {
+    Object.assign(process.env, display);
+    for (const k of Object.keys(display)) if (display[k] === undefined) delete process.env[k];
+    for (const s of [aSrv, sSrv, oSrv]) s.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  const storeFile = (host) => WR.learnedPath(host);
+  const snapshot = () =>
+    Object.fromEntries(
+      [sHost, `127.0.0.1:${port}`, `localhost:${port}`].map((h) => [h, fs.existsSync(storeFile(h)) ? fs.readFileSync(storeFile(h), 'utf8') : null]),
+    );
+  /** Late channels (a service worker's install, a keepalive at close) get a moment to try. */
+  const settle = () => new Promise((r) => setTimeout(r, 1500));
+  return { A, S, O, sHost, port, stopped, other, site, snapshot, settle, walls };
+}
+
+const STOPPED_NOTE = /\d+ requests? this page made to a host and kind of path web_fetch has stopped for (was|were) not sent; parts of the page may be missing\./;
+
+test('O9: no request of a web_fetch render reaches a stopped key: every channel, every caller tier, nothing written, the note only when the page changed', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const site = await stoppedKeySite(t);
+  const { A, stopped, other, snapshot, settle } = site;
+
+  await t.test('an exhausted key: 0 connections from image, frames (same-site and cross-site), fetch, XHR, a redirect, a dedicated and a service worker, a beacon, a keepalive at close and popups', async () => {
+    const before = snapshot();
+    const r = await fetchUrl({ url: `${A}/all` }, { trust: 'stdio' });
+    await settle();
+    assert.equal(r.fetchStatus, 'ok', r.error);
+    assert.match(r.text, /Registry row/);
+    assert.deepEqual(stopped.urls, [], 'no request reached the stopped listener');
+    assert.match(r.note ?? '', STOPPED_NOTE, 'a blocked frame, fetch and script changed the page');
+    assert.doesNotMatch(r.note ?? '', /127\.0\.0\.1|localhost/, 'no page-chosen host in server text');
+    assert.deepEqual(snapshot(), before, 'a blocked request writes nothing, on either key');
+    // The open parts did load: the redirect's first hop and the cross-site frame.
+    assert.ok(site.site.hits.includes('/redir/img') && site.site.hits.includes('/xframe'), site.site.hits.join(' '));
+  });
+
+  await t.test('a page a stop left unchanged (an image only) carries no note; nor is a noted page cached', async () => {
+    const r = await fetchUrl({ url: `${A}/img-only` }, { trust: 'stdio' });
+    assert.equal(r.fetchStatus, 'ok');
+    assert.doesNotMatch(r.note ?? '', STOPPED_NOTE);
+    assert.deepEqual(stopped.urls, []);
+    const hits = site.site.hits.filter((u) => u === '/all').length;
+    await fetchUrl({ url: `${A}/all` }, { trust: 'stdio' });
+    assert.equal(site.site.hits.filter((u) => u === '/all').length, hits + 1, 'rendered again, not served from the cache');
+    await settle();
+    assert.deepEqual(stopped.urls, []);
+  });
+
+  await t.test('an untrusted caller\'s read and a policy key from a user rule are held to it too', async () => {
+    const r = await fetchUrl({ url: `${A}/all?cloud` }, { trust: 'cloud' });
+    await settle();
+    assert.equal(r.fetchStatus, 'ok', r.error);
+    assert.deepEqual(stopped.urls, []);
+    fs.mkdirSync(site.walls, { recursive: true });
+    fs.writeFileSync(path.join(site.walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { paths: [{ match: '/p/**', class: 'policy' }] } } }));
+    try {
+      const p = await fetchUrl({ url: `${A}/policy` }, { trust: 'stdio' });
+      assert.equal(p.fetchStatus, 'ok', p.error);
+      assert.deepEqual(stopped.urls, []);
+      assert.match(p.note ?? '', STOPPED_NOTE);
+    } finally {
+      fs.rmSync(path.join(site.walls, 'rules.json'), { force: true });
+    }
+  });
+
+  await t.test('a caller-named session read: its own stopped key is still read (it passes no gate), another stopped key gets nothing', async () => {
+    // The asked key itself is stopped: a session read passes no gate by design (D1).
+    WL.setExhausted(`127.0.0.1:${site.port}`, '/sess/', Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
+    fs.writeFileSync(path.join(sessions, 'o9sess.json'), JSON.stringify({ cookies: [], origins: [] }), { mode: 0o600 });
+    const before = snapshot();
+    const r = await fetchUrl({ url: `${A}/sess/page`, session: 'o9sess' }, { trust: 'stdio' });
+    await settle();
+    assert.equal(r.fetchStatus, 'ok', r.error);
+    assert.match(r.text, /Registry row/);
+    assert.ok(site.site.hits.includes('/sess/page'));
+    assert.deepEqual(stopped.urls, []);
+    assert.match(r.note ?? '', STOPPED_NOTE);
+    assert.deepEqual(snapshot(), before, 'nothing written for either key');
+  });
+
+  // A shared worker's own requests are NOT covered (O9 scope-out, measured): Playwright
+  // attaches no shared-worker target, and none is a child of the page's.
+  await t.test('another target\'s own requests: a redirect hop inside a cross-site frame is paused in that frame\'s target', async () => {
+    const r = await fetchUrl({ url: `${A}/hops` }, { trust: 'stdio' });
+    await settle();
+    assert.equal(r.fetchStatus, 'ok', r.error);
+    assert.ok(site.site.hits.includes('/redir/oopif-img'), 'the frame\'s first hop was sent (open host)');
+    assert.deepEqual(stopped.urls, []);
+  });
+
+  // A store key is host + port + path shape. Chrome may open a bare TCP connection to a
+  // navigation's origin before its request exists (a preconnect: no path, no request bytes),
+  // which no key can judge; it is reported, not asserted (engineering-lead, O9 B1). What
+  // is asserted is that no HTTP request reached the stopped key over the whole parent.
+  await t.test('over every read above, no HTTP request reached the stopped key; bare preconnects are reported', async (st) => {
+    await settle();
+    assert.deepEqual(stopped.urls, []);
+    st.diagnostic(`bare TCP connections to the stopped listener (preconnects, no request bytes): ${stopped.conns}`);
+  });
+
+  await t.test('key precision: another path shape on the stopped host and the same path on another port still load', async () => {
+    const r = await fetchUrl({ url: `${A}/precise` }, { trust: 'stdio' });
+    assert.equal(r.fetchStatus, 'ok');
+    assert.deepEqual(stopped.urls, ['/o/sibling']);
+    assert.deepEqual(other.hits, ['/s/other-port']);
+    assert.doesNotMatch(r.note ?? '', STOPPED_NOTE);
+  });
+});
+
+test('O9: with no stopped key in the store a render is not routed, so the headers a site sees are unchanged; a guarded render\'s route is removed after it', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  freshWalls();
+  const seen = {};
+  const srv = http.createServer((req, res) => {
+    seen[req.url] = req.headers;
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<html><head><title>Echo</title></head><body><h1>Echo</h1><p>${'Registry row with enough words to read as an article. '.repeat(12)}</p></body></html>`);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const E = `http://127.0.0.1:${srv.address().port}`;
+  t.after(async () => {
+    srv.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  const names = (h) => Object.keys(h).sort().join(',');
+  const plain = await fetchUrl({ url: `${E}/plain` }, { trust: 'stdio' });
+  assert.equal(plain.fetchStatus, 'ok', plain.error);
+  const h0 = seen['/plain'];
+  assert.equal(h0.pragma, undefined, 'no Pragma on an unguarded render');
+  assert.equal(h0['cache-control'], undefined, 'no Cache-Control on an unguarded render');
+  // A stopped key elsewhere (another port): this render is guarded. What the route costs is measured, not hidden.
+  WL.setExhausted('127.0.0.1:9', '/x/', Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
+  const guarded = await fetchUrl({ url: `${E}/guarded` }, { trust: 'stdio' });
+  assert.equal(guarded.fetchStatus, 'ok', guarded.error);
+  const h1 = seen['/guarded'];
+  t.diagnostic(`guarded render, headers added: ${Object.keys(h1).filter((k) => !(k in h0)).map((k) => `${k}: ${h1[k]}`).join('; ') || '(none)'}`);
+  // The store is clear again: the next render on the same shared context is unrouted, headers as the first.
+  freshWalls();
+  const after = await fetchUrl({ url: `${E}/after` }, { trust: 'stdio' });
+  assert.equal(after.fetchStatus, 'ok', after.error);
+  const h2 = seen['/after'];
+  assert.equal(h2.pragma, undefined);
+  assert.equal(h2['cache-control'], undefined);
+  assert.equal(names(h2), names(h0), 'the same header names as a render before any guard');
+});

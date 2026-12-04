@@ -140,6 +140,12 @@ function readRecords(): Records {
   return records;
 }
 
+/** Whether any live legacy record exists at all (the stop guard's cheap pre-check, src/stop-guard.ts). */
+export function anyLegacyRefusal(now = Date.now()): boolean {
+  for (const at of readRecords().values()) if (at <= now && now - at < REFUSAL_TTL_MS) return true;
+  return false;
+}
+
 /**
  * When a live legacy record was written for this URL's host and path shape, or
  * undefined. Read from disk on every call. `now` is for tests.

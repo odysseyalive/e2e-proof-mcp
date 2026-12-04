@@ -34,6 +34,7 @@ import {
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
+import { anyStopped, guardRender, stoppedNote, type StopGuard } from '../stop-guard.js';
 import { findXvfb } from '../xvfb.js';
 import { canonicalHost, isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
 import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, takeWindowMarker, windowOpenElsewhere, type WindowMarker, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
@@ -1214,6 +1215,10 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
   // the place of its text (below). The jar write-back is decided on this, never on
   // the rewritten status: a sign-in page that also lists posts is still a sign-in.
   let classified: FetchStatus | undefined;
+  // The stop guard (O9, src/stop-guard.ts): no request of this render reaches a stopped key.
+  let stopGuard: StopGuard | undefined;
+  // Where the page ended, read before the guard leaves it (quiet) for the jar write-back.
+  let landedUrl: string | undefined;
   try {
     if (launch) {
       // A wall rung: its own short-lived browser, never the shared profile, closed
@@ -1293,7 +1298,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
         // wall just rewrote, must never overwrite the captured one. A read that
         // threw never sets `keepJar` at all.
         try {
-          const landed = page.url();
+          const landed = landedUrl ?? page.url();
           if (keepJar && !looksLikeSignIn(landed)) await writeBackSessionJar(context, file, session.profile);
         } catch {
           /* write-back is best-effort; the read result is unaffected */
@@ -1327,7 +1332,14 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
   }
   try {
     // fetchUrl's per-hop gate (O8). The host-headers rung judges hops in its own pause (routeRuleHeaders).
-    if (stop && !launch?.refuse && !launch?.headers) await holdRequests(page, (hop, kind) => kind === 'main' && stopHop(stop, hop), true);
+    // Every render but wall_report's verification read, which refuses through its own judge
+    // (above). It also carries fetchUrl's per-hop gate (O8) for main-frame hops; the
+    // host-headers rung judges those in routeRuleHeaders' own pause as before.
+    // Unguarded when the store holds no stopped key at all (anyStopped: a route changes
+    // the headers a site sees), with O8's per-hop gate alone, as before O9.
+    if (!launch?.refuse && anyStopped(Date.now(), loadRuleSet())) {
+      stopGuard = await guardRender(page, url, stop && !launch?.headers ? (hop) => stopHop(stop, hop) : undefined);
+    } else if (stop && !launch?.refuse && !launch?.headers) await holdRequests(page, (hop, kind) => kind === 'main' && stopHop(stop, hop), true);
     await pace();
     // Wait for the document to COMMIT, then for DOMContentLoaded separately.
     // DOMContentLoaded waits on every deferred and module script, so one stalled
@@ -1394,11 +1406,28 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     if (!loaded) {
       result = withNote(result, `the page had not finished loading after ${FETCH_TIMEOUT_MS / 1000}s; this is what had rendered`);
     }
+    // A stop that changed the page (O9 D5) is said, in constant text. A page it left
+    // reading as a wall is no wall of the asked key (D4): its missing parts were ours.
+    const stopped = stopGuard?.changed() ?? 0;
+    if (stopped) {
+      const wasWall = walled.has(result);
+      result = withNote(result, stoppedNote(stopped));
+      if (wasWall) {
+        result = {
+          ...result,
+          fetchStatus: 'blocked',
+          error:
+            'the page came back looking like a bot check, but requests it made to a host and kind of path web_fetch has ' +
+            'stopped for were not sent, so it is not counted as a wall of this URL. Read it later, or ask the user.',
+        };
+      }
+    }
     keepJar = jarWorthKeeping(result.fetchStatus) && (classified === undefined || jarWorthKeeping(classified));
     if (opts.quality === 'research') result.appraisalRequested = true;
     // A failure is not cached: a wall must be seen again after a solve, and a
     // transient one (a 503, a half-loaded page) must not stick for five minutes.
-    if (!walled.has(result) && !result.error && loaded) cache.set(cacheKey, result);
+    // Nor is a page a stop changed: once the key is reset, the next fetch reads it whole.
+    if (!walled.has(result) && !result.error && loaded && !stopped) cache.set(cacheKey, result);
     return result;
   } catch (err) {
     // Two provenances, two arguments: `error` is the server's own sentence, and the
@@ -1434,6 +1463,14 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
       briefly(err),
     );
   } finally {
+    if (stopGuard) {
+      try {
+        landedUrl = page!.url();
+      } catch {
+        /* no page */
+      }
+      await stopGuard.quiet();
+    }
     await cleanup?.();
   }
 }

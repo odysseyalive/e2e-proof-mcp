@@ -123,6 +123,7 @@
         "src/wall-refusals.ts",
         "src/wall-rules.ts",
         "src/wall-ladder.ts",
+        "src/stop-guard.ts",
         "templates/wall-rules/defaults.json",
         "src/render-lane.ts",
         "src/cache.ts",
