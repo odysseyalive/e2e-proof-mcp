@@ -16,6 +16,7 @@ MCP (Model Context Protocol) lets an AI assistant call tools provided by an exte
 - [Browse and fetch](#browse-and-fetch)
   - [How it layers in](#how-it-layers-in)
   - [Page fetching with web\_fetch](#page-fetching-with-web_fetch)
+  - [Bot walls and the correction ladder](#bot-walls-and-the-correction-ladder)
 - [Sites behind a login](#sites-behind-a-login)
 - [Authenticated end-to-end tests](#authenticated-end-to-end-tests)
 - [Test-suite builder](#test-suite-builder)
@@ -120,7 +121,70 @@ This server has nothing to do with web search. Claude runs its own native WebSea
 
 `web_fetch` stealth-renders a URL (HTML or PDF), returns readable text plus the citation and health data described in [How it layers in](#how-it-layers-in). A page that lists posts (Reddit subreddit listings and search results) returns one entry per post as its text, giving title, url, date, author, score and comments in the page's own order, with only the posts the page rendered without scrolling. Entries whose URL is off the page's site or carries credentials are dropped.
 
-When a page comes back as a CAPTCHA or bot wall, it opens the same window `session_solve_challenge` does, sends a desktop notification on Linux (critical urgency, so it stays up until you dismiss it), and waits up to 90 seconds for you to clear it, then retries. If you're not there, the fetch comes back `awaiting-human`, not `blocked`, and its error tells the agent not to drop the source but to report the URL to you (or to its parent agent, for a background subagent) and retry later. A later fetch that finds the window still open gets the same answer and notifies you again, at most once per host every 5 minutes. The window stays open for up to 4 hours, is never closed for being idle, and closes with its server. Once you solve it the next fetch goes straight through. `blocked` is reserved for a wall no window can open for (no display), for hard refusals, and for remembered refusals (below). The bot walls web_fetch knows by their markup include Cloudflare, DataDome, LiteSpeed, F5 and Imperva's "Pardon Our Interruption" page, which counts as a wall however much inline script and CSS it carries. The clearance is saved as `wall-<host>` and every later fetch to that host reuses it until it lapses, so you only see the window again when the site asks again. Some sites refuse a headless browser on some pages even with a fresh clearance (eBay's item pages, Reddit's `.json` API paths, for two). When the retry right after you solved it is walled again, the refusal is remembered on disk for 7 days, keyed by the host and a coarse path shape (the file extension for `.json`/`.rss`/`.xml`/`.atom` paths, or the first path segment for anything else). Later fetches of that host and shape return `blocked` at once and open no window. For a data path (`.json`, `.rss`, `.xml`, `.atom`) the advice says to fetch the HTML page of the same listing or search instead, which may read with the saved clearance. A successful read of the same host and shape clears the record. A logged-in session captured with `session_login` may also get through. That happens on stdio. If Claude Code denies `session_solve_challenge`, the user can add the allow rule `mcp__e2e-proof-mcp__session_solve_challenge` (see [Session tool permissions](#session-tool-permissions)).
+### Bot walls and the correction ladder
+
+When `web_fetch` hits a CAPTCHA or bot wall, the server classifies the wall and walks a correction ladder, trying different browser configurations until one reads the page or the budgets run out. The wall classes are `challenge` (a CAPTCHA), `fingerprint` (bot detection), `rate-limit` (429 / Retry-After), `policy` (the site blocks anonymous automated access) and `unknown-wall`. The bot walls recognised by their markup include Cloudflare, DataDome, LiteSpeed, F5 and Imperva's "Pardon Our Interruption" page.
+
+**The ladder.** Each rung is a correction the server can try, in order:
+
+1. **baseline** -- the stealth headless Chrome that every fetch starts with.
+2. **host-headers** -- added only when a user rule in `walls/rules.json` writes headers for this host and path. Not in the shipped ladder.
+3. **gpu** -- enables WebGL rendering on the host's GPU, per host, only when a wall is seen and the host has a usable GPU. A rule's `gpu: false` turns it off for a host.
+4. **solve-profile** -- launches real Chrome (when present) on the host's persistent `wall-<host>` identity profile, reusing the cookies and storage the human earned there. Runs only when no other Chrome holds that profile directory.
+5. **headed-virtual** -- runs real Chrome headed on a private Xvfb display. Linux only, requires Xvfb on PATH. The user's own display, session bus and Wayland handle are stripped from the environment; it never touches them.
+6. **human-window** -- opens a real Chrome window for the person to solve the challenge. Sends a desktop notification on Linux (critical urgency, stays until dismissed). The window stays open for up to 4 hours, is never closed for being idle, and closes with its server. If nobody solves it, the fetch returns `awaiting-human`; a later fetch to the same host notifies again, at most once per host every 5 minutes. Only one window per host is open across all servers on the machine.
+7. **human-harvest** -- reads the page from the human's window after they solved it, so its fresh cookies carry the clearance the human earned. This is a human rung: it runs inside the window's capture, never as an automatic retry.
+
+`new-headless` is defined but deferred (not available in this build) until it is measured on a host without Chrome for Chromium's new headless mode.
+
+**Budgets and hard caps.** Every budget is per host and path shape, rolling 24 hours, shared across all servers on the machine:
+
+| Budget | Shipped default | Hard cap / floor |
+|---|---|---|
+| Automatic rungs per fetch | 3 | cap 5 |
+| Automatic wall-clock per fetch | 60 s | cap 120 s |
+| Walled renders per key per day | 12 | cap 30 |
+| Human windows per host per day | 2 | cap 3 |
+| Cooldown after a full pass fails | 30 min | floor 5 min |
+| Minimum interval between renders | 2 s | floor 350 ms, cap 60 s |
+
+A user rule in `walls/rules.json` can lower a ceiling or raise a floor. It can never raise a ceiling past the hard cap or lower a floor past the hard floor. 429 and `Retry-After` are obeyed: the cooldown is at least 60 seconds and at most 24 hours, whatever the header says.
+
+**Exhausted.** When every correction has been tried and the page is still walled, the key (host + path shape) is marked `exhausted` for 7 days. While exhausted, every fetch of that host and shape returns at once with zero requests and zero windows. The result carries a `wallState: "exhausted"` field, a `searchQuery` for the agent to use, and the reason (one of `solved-still-walled`, `windows-spent`, `no-display`, `attempts-spent`). A new server version, a new browser, or a change to the wall rules resets the fingerprint key and re-opens exhausted keys.
+
+**When a wall is exhausted, the agent must search first.** The exhausted result tells the agent to run a web search (the `searchQuery` is a starting point), read the top results with `web_fetch`, and then call `wall_report`. The server does not search anything itself. This is not optional: `wall_report` refuses until it has verified findings.
+
+**`wall_report`** writes a bug report for the user to file. It refuses unless at least one finding is an http(s) URL off the walled site that `web_fetch` reads `ok`. Each finding is re-read by the server (at most 5). The report contains the server version, browser kind and Chrome major version, GPU state, fingerprint key, wall class, vendor, rungs tried and their timestamps, and the number of windows in the last 24 hours. It never contains a cookie, session contents, the walled URL's path or query, page text from the walled site, an IP address or a file path. The agent's findings are returned inside the untrusted-content envelope, never as server text. The server files nothing: the user pastes the report into a new issue.
+
+**`wall_rules`** lets an agent see and manage what `web_fetch` learned. Its actions are `list`, `inspect`, `reset`, `disable`, `enable` and `pin`. It operates only on hosts that already walled on this machine. `reset` clears the exhausted state, policy, cooldown, failures, winner and pin, but the 24-hour render and window counts stay, so the day's caps still hold. `disable` / `enable` turns corrections and windows off or on for a host (its renders still count). `pin` fixes a rung for a path shape. `wall_rules` cannot write headers or any text: a model-writable header would be a channel out to any host. Header rules are the human's.
+
+**The `e2e-proof-mcp walls` CLI.** Run `e2e-proof-mcp walls list` to see every host the server learned a wall at, `inspect <host>` for one host, `reset <host> [pathShape]` to clear learned state (same as `wall_rules reset`), `edit` to open `walls/rules.json` in `$VISUAL` / `$EDITOR`, and `validate` to check that file. `walls/rules.json` is the user's own rules file, hand-edited or written by the CLI. It is the only place headers can be set.
+
+**`E2E_PROOF_MCP_WALLS`** overrides the walls directory (default `<config>/e2e-proof-mcp/walls`). To manually reset a single host, delete `walls/learned/<host>.json`.
+
+**One identity per host.** A host that walls twice gets a persistent browser identity: a `wall-<host>` profile directory holding the cookies and storage the human earned there. The clearance is saved as `wall-<host>` and every later fetch to that host reuses it until it lapses. The scope is exact-host: `www.example.com` and `example.com` are separate identities.
+
+**`browser_*` auto-rebinding.** When `browser_navigate` or `browser_tabs` navigates to a host that has a saved `wall-<host>` clearance, the browser is automatically rebound to that clearance, unless the user has bound a named session (which is never overridden) or a rule sets `shareClearanceWithBrowserTools: false`.
+
+**One window per host across servers.** At most one human-solve window is open per host, machine-wide, enforced by a marker file. A second server that needs a window for the same host sees the first server's window and opens none.
+
+**What the server does not do.** It does not solve CAPTCHAs (a human does). It does not rotate IPs or use proxies. It does not circumvent rate limits (429 and Retry-After are obeyed, and per-host caps are ceilings, never targets). It does not perform web search (the agent searches; the server verifies what the agent found).
+
+**Users' own agents.** When a wall is exhausted, the agent should search first (the result provides a `searchQuery`), verify the top results with `web_fetch`, and then call `wall_report` with what it found. The server enforces this: `wall_report` refuses without verified findings.
+
+**Terms of service.** Users are responsible for the sites they read. A `policy` result is the site's answer: it means the site blocks anonymous automated access to that kind of path, and the advice is a login the human performs or the HTML page the site serves to readers. The server reads pages at low volume, with a human solving any challenge. This is not legal advice.
+
+**Accepted limits.**
+
+- A kill or shutdown mid-render can leave the walled site's own refreshed cookies in its identity profile.
+- A CDN-dependent page reads degraded in the identity rung (the identity profile has no CDN cookies from other sites).
+- An apex/www redirect (e.g. `example.com` redirecting to `www.example.com`) fails the identity rung because the scope is exact-host.
+- A trailing-dot host (e.g. `example.com.`) cannot use the wall system.
+- Clearances saved before this release kept a two-label scope until the next solve.
+- The proxy case (a machine behind an HTTP proxy) is unverified.
+- Hosts with bundled Chromium but no Chrome still use the headless shell (`new-headless` rung deferred).
+
+If Claude Code denies `session_solve_challenge`, the user can add the allow rule `mcp__e2e-proof-mcp__session_solve_challenge` (see [Session tool permissions](#session-tool-permissions)).
 
 [&#8593; Back to contents](#contents)
 
