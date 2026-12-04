@@ -45,7 +45,7 @@ const {
   WALL_NOTIFY_EVERY_MS,
 } = await import('../dist/tools/web-fetch.js');
 const { closeBrowser } = await import('../dist/browser.js');
-const { startWallServer, MARKER } = await import('./fixtures/fake-wall-server.mjs');
+const { startWallServer, MARKER, ACCESS_DENIED_403 } = await import('./fixtures/fake-wall-server.mjs');
 const { BROWSER_CHANNEL, setGpuProbe } = await import('../dist/stealth.js');
 // These tests count requests exactly, so the wall ladder's `gpu` rung (which runs only
 // where a GPU is confirmed) must not depend on the machine: this file is a host with no
@@ -1858,6 +1858,8 @@ async function stoppedKeySite(t) {
         `<p>frame</p><img src="${S}/s/oopif-img"><script>fetch("${S}/s/oopif-fetch").catch(()=>{})</script>`,
       );
     }
+    // A page that looks like a wall and also loads a stopped key's script (O9 F4).
+    if (u.startsWith('/w4/')) return res.writeHead(403, { 'content-type': 'text/html' }).end(ACCESS_DENIED_403.replace('</body>', `<script src="${S}/s/w4.js"></script></body>`));
     const page = pages[u.split('?')[0]];
     if (!page) return res.writeHead(404).end();
     res.writeHead(200, { 'content-type': 'text/html' }).end(page);
@@ -1887,6 +1889,12 @@ try{window.open("${S}/s/popup")}catch(e){}try{window.open("/redir/popup")}catch(
   pages['/policy'] = `<html><head><title>Policy</title></head><body>${text}<img src="${S}/p/img"><script>fetch("${S}/p/fetch").catch(()=>{})</script></body></html>`;
   pages['/precise'] =
     `<html><head><title>Precise</title></head><body>${text}<img src="${S}/o/sibling"><img src="${O}/s/other-port"></body></html>`;
+  // O9 F1: a learned policy at /r/private/ on the page's own host. A sibling /r/ page and an
+  // open /r/ request first must not open /r/private/ (the guard decides as finely as gateFor).
+  pages['/r/forhire'] =
+    `<html><head><title>Forhire</title></head><body>${text}<img src="/r/private/exempt-img"><script>fetch("/r/private/exempt-fetch").catch(()=>{})</script></body></html>`;
+  pages['/f1b'] =
+    `<html><head><title>Memo</title></head><body>${text}<script>fetch("/r/public/first").then(()=>fetch("/r/private/memo-fetch")).catch(()=>{})</script></body></html>`;
   const sHost = `127.0.0.1:${sSrv.address().port}`;
   const set = WR.loadRuleSet();
   WL.setExhausted(sHost, '/s/', Date.now(), WL.fingerprintKey(set), 'fingerprint', 'attempts-spent');
@@ -2008,6 +2016,64 @@ test('O9: no request of a web_fetch render reaches a stopped key: every channel,
     assert.deepEqual(other.hits, ['/s/other-port']);
     assert.doesNotMatch(r.note ?? '', STOPPED_NOTE);
   });
+});
+
+test('O9 F1: the guard decides as finely as gateFor: a sibling asked key and an open request first never open a policy key under the same shape', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const site = await stoppedKeySite(t);
+  const { A, settle } = site;
+  WL.setPolicy(`${A}/r/private/x`, Date.now(), WL.fingerprintKey(WR.loadRuleSet()));
+  assert.equal(WL.gateFor(`${A}/r/private/x`, Date.now(), WR.loadRuleSet(), WL.fingerprintKey(WR.loadRuleSet())).kind, 'policy');
+  const privateHits = () => site.site.hits.filter((u) => u.toLowerCase().startsWith('/r/private/'));
+  const before = site.snapshot();
+  // (a) The asked page is an open sibling key (/r/forhire): it exempts nothing else.
+  const a = await fetchUrl({ url: `${A}/r/forhire` }, { trust: 'stdio' });
+  await settle();
+  assert.equal(a.fetchStatus, 'ok', `${a.error} ${a.errorDetail ?? ''}`);
+  assert.deepEqual(privateHits(), [], 'the asked sibling key did not open /r/private/');
+  assert.match(a.note ?? '', STOPPED_NOTE);
+  // (b) An open /r/ request first does not stand in for /r/private/ (no verdict cached by shape).
+  const b = await fetchUrl({ url: `${A}/f1b` }, { trust: 'stdio' });
+  await settle();
+  assert.equal(b.fetchStatus, 'ok', b.error);
+  assert.ok(site.site.hits.includes('/r/public/first'), 'the open request was sent');
+  assert.deepEqual(privateHits(), [], 'an open /r/ verdict did not open /r/private/');
+  assert.match(b.note ?? '', STOPPED_NOTE);
+  assert.deepEqual(site.snapshot(), before, 'nothing written');
+});
+
+test('O9 F4: a page that looks like a wall and also loaded a stopped key still ends: repeated reads of the asked key stop sending', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const site = await stoppedKeySite(t);
+  const { A, stopped } = site;
+  const seams = { notify: () => {}, sleep: async () => {} };
+  const askedHits = () => site.site.hits.filter((u) => u.startsWith('/w4/')).length;
+  let ended;
+  for (let i = 0; i < 10 && !ended; i++) {
+    const r = await fetchUrl({ url: `${A}/w4/page` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+    if (r.wallState === 'exhausted' || r.wallState === 'cooldown') ended = r;
+  }
+  assert.ok(ended, `the asked key reached exhausted or cooldown within 10 reads (it was read ${askedHits()} times)`);
+  const sent = askedHits();
+  const again = await fetchUrl({ url: `${A}/w4/page` }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+  assert.ok(again.wallState === 'exhausted' || again.wallState === 'cooldown', JSON.stringify(again.wallState));
+  assert.equal(askedHits(), sent, 'a read after the end sends nothing');
+  assert.deepEqual(stopped.urls, [], 'the stopped key got nothing on any rung');
+});
+
+test('O9: anyStopped is true whenever a policy wall rule exists (host-wide or a path), with no until, and false with none', async () => {
+  const { anyStopped } = await import('../dist/stop-guard.js');
+  const walls = freshWalls();
+  try {
+    const later = Date.now() + 365 * 24 * 3_600_000;
+    assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), false, 'the shipped defaults hold no policy rule');
+    fs.mkdirSync(walls, { recursive: true });
+    for (const rule of [{ class: 'policy' }, { paths: [{ match: '/p/**', class: 'policy' }] }]) {
+      fs.writeFileSync(path.join(walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'example.test': rule } }));
+      assert.equal(anyStopped(Date.now(), WR.loadRuleSet()), true, JSON.stringify(rule));
+      assert.equal(anyStopped(later, WR.loadRuleSet()), true, 'a rule has no until: a year on, still stopped');
+    }
+  } finally {
+    freshWalls();
+  }
 });
 
 test('O9: with no stopped key in the store a render is not routed, so the headers a site sees are unchanged; a guarded render\'s route is removed after it', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {

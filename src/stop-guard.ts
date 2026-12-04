@@ -5,11 +5,11 @@
  * key gets zero requests, and that holds for what a fetched page asks for (images,
  * frames, scripts, fetch/XHR, workers, beacons), not only for the URL asked.
  *
- * Judged per request on its own full URL, by the store's own key (wallKeyOf: host,
- * non-default port, path shape) and gate (gateFor). Only `exhausted` and `policy` stop a
- * sub-request; a `cooldown` key keeps O8's main-frame hop gate alone. The asked URL's
- * own key is never stopped by this guard (it passed fetchUrl's gate, or the read passes
- * none by design). A blocked request writes nothing to the store and spends no budget:
+ * Judged per request on its own full URL by the store's own gate (gateFor), a verdict
+ * held per render under host, port and whole pathname (verdictId). Only `exhausted` and `policy` stop a
+ * sub-request; a `cooldown` key keeps O8's main-frame hop gate alone. The asked URL is
+ * exempt only when it is itself stopped (a caller-named session read passes no gate by
+ * design), and then only its own path. A blocked request writes nothing to the store and spends no budget:
  * this module only reads it.
  *
  * Three layers, because no one of them sees every request (DIAGNOSIS botwall-o9 § Sources):
@@ -40,7 +40,10 @@
  *  - A redirect hop of a service worker's request (only its first hop is routed).
  *  - The context route costs headers: while any key is stopped, Playwright turns the HTTP
  *    cache off for the routed context, so every plain web_fetch render on it sends
- *    `Pragma: no-cache` and `Cache-Control: no-cache` (bounded by the stop's `until`).
+ *    `Pragma: no-cache` and `Cache-Control: no-cache`. For a learned exhausted or policy key
+ *    that lasts until the stop's `until`; a `class: "policy"` wall rule has no `until`, so
+ *    while one exists (the shipped defaults hold none) every guarded render carries them,
+ *    indefinitely (tested: anyStopped is true whenever a policy rule exists).
  *    The route stays because without it, measured with the CDP layers alone (C2), a popup's
  *    navigation and a service worker's install fetch reached the stopped key.
  */
@@ -57,7 +60,7 @@ import { loadRuleSet, type RuleSet } from './wall-rules.js';
  * Playwright turn the HTTP cache off, and Chrome then sends `Pragma: no-cache` and
  * `Cache-Control: no-cache` on every request (measured, botwall-o9 C1a), headers a
  * plain Chrome does not send on a first load. So that cost is paid only while some key
- * is stopped.
+ * is stopped: until a learned stop's `until`, and for as long as any policy rule exists.
  */
 export function anyStopped(now: number, set: RuleSet): boolean {
   for (const layer of [set.shipped, set.user]) {
@@ -88,8 +91,22 @@ function httpForm(u: URL): string | undefined {
 }
 
 /**
- * Whether `url` is a stopped key. `memo` holds one verdict per store key for one render
- * (D6: the store is read once per key per render). `exempt` is the asked key. A URL that
+ * The id a verdict is held under: the host with its port, and the whole lowercased
+ * pathname. At least as fine as anything gateFor reads (the key's shape, a learned
+ * policy's two-segment policyShape, a rule's path glob over the whole pathname), so one
+ * verdict never stands for a URL gateFor could decide differently (security O9 F1: a
+ * `host|shape` memo let an open `/r/public/` answer for a policy `/r/private/`).
+ */
+function verdictId(href: string): string | undefined {
+  const key = wallKeyOf(href);
+  if (!key) return undefined;
+  return `${key.host}|${new URL(href).pathname.toLowerCase()}`;
+}
+
+/**
+ * Whether `url` is a stopped key. `memo` holds one verdict per verdict id for one render
+ * (D6: the store is read once per id per render). `exempt` is the asked URL's id, set
+ * only when the asked URL is itself stopped (a caller-named session read). A URL that
  * does not parse is stopped (cannot tell: the safe side).
  */
 function judge(url: string, set: RuleSet, fp: string, memo?: Map<string, boolean>, exempt?: string): boolean {
@@ -100,9 +117,8 @@ function judge(url: string, set: RuleSet, fp: string, memo?: Map<string, boolean
     return true;
   }
   if (!href) return false;
-  const key = wallKeyOf(href);
-  if (!key) return false;
-  const id = `${key.host}|${key.shape}`;
+  const id = verdictId(href);
+  if (!id) return false;
   if (id === exempt) return false;
   const known = memo?.get(id);
   if (known !== undefined) return known;
@@ -245,12 +261,23 @@ export interface StopGuard {
  */
 export async function guardRender(page: Page, askedUrl: string, mainHop?: (hop: URL) => boolean): Promise<StopGuard> {
   const set = loadRuleSet();
-  const asked = wallKeyOf(askedUrl);
+  const fp = fingerprintKey(set);
+  // The asked URL is exempt only when it is itself stopped (a caller-named session read,
+  // which passes no gate by design, D1), and then only its own URL path: an open asked
+  // URL needs no exemption, its own requests are judged open anyway.
+  let exempt: string | undefined;
+  try {
+    const href = httpForm(new URL(askedUrl));
+    const g = href ? gateFor(href, Date.now(), set, fp).kind : 'open';
+    if (href && (g === 'exhausted' || g === 'policy')) exempt = verdictId(href);
+  } catch {
+    /* an asked URL that does not parse exempts nothing */
+  }
   const render: Render = {
     set,
-    fp: fingerprintKey(set),
+    fp,
     memo: new Map(),
-    ...(asked ? { exempt: `${asked.host}|${asked.shape}` } : {}),
+    ...(exempt ? { exempt } : {}),
     ...(mainHop ? { mainHop } : {}),
     changed: new Set(),
   };
@@ -282,24 +309,42 @@ export async function guardRender(page: Page, askedUrl: string, mainHop?: (hop: 
   // included) are paused here before the first one is sent. Playwright's public CDP
   // session reaches only its own session, so children speak through sendMessageToTarget.
   let next = 1;
-  const toChild = (sessionId: string, method: string, params: object) =>
-    cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id: next++, method, params }) }).catch(() => {});
+  /** Child commands awaiting the child's own answer: true when it answered without an error. */
+  const answers = new Map<number, (ok: boolean) => void>();
+  const toChild = (sessionId: string, method: string, params: object): Promise<boolean> => {
+    const id = next++;
+    const answered = new Promise<boolean>((resolve) => answers.set(id, resolve));
+    return cdp
+      .send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id, method, params }) })
+      .then(() => answered, () => {
+        answers.delete(id);
+        return false;
+      });
+  };
   cdp.on('Target.attachedToTarget', (e: { sessionId: string; waitingForDebugger: boolean; targetInfo: { type: string } }) => {
     void (async () => {
       // A frame or a dedicated worker lives and dies with this page. A service worker
       // outlives it, and a pause left in a session that detached with the page would be
       // let go: it stays the context route's (the first hop of its every request).
       const ours = e.targetInfo.type === 'iframe' || e.targetInfo.type === 'worker';
-      if (ours) await toChild(e.sessionId, 'Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      // Fail closed (security O9 Q4): a child of ours is let run only once it has
+      // answered its Fetch.enable. One that did not stays held at its start, loading
+      // nothing, until the page is left; it never runs unpaused.
+      if (ours && !(await toChild(e.sessionId, 'Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }))) return;
       if (e.waitingForDebugger) await toChild(e.sessionId, 'Runtime.runIfWaitingForDebugger', {});
       if (!ours) await cdp.send('Target.detachFromTarget', { sessionId: e.sessionId }).catch(() => {});
     })();
   });
   cdp.on('Target.receivedMessageFromTarget', (e: { sessionId: string; message: string }) => {
-    let m: { method?: string; params?: { requestId: string; resourceType: string; request: { url: string } } };
+    let m: { id?: number; error?: unknown; method?: string; params?: { requestId: string; resourceType: string; request: { url: string } } };
     try {
       m = JSON.parse(e.message);
     } catch {
+      return;
+    }
+    if (typeof m.id === 'number') {
+      answers.get(m.id)?.(m.error === undefined);
+      answers.delete(m.id);
       return;
     }
     if (m.method !== 'Fetch.requestPaused' || !m.params) return;
@@ -313,7 +358,14 @@ export async function guardRender(page: Page, askedUrl: string, mainHop?: (hop: 
     if (stop) noteBlock(render, kindOf(p.resourceType), p.request.url);
     void toChild(e.sessionId, stop ? 'Fetch.failRequest' : 'Fetch.continueRequest', stop ? { requestId: p.requestId, errorReason: 'BlockedByClient' } : { requestId: p.requestId });
   });
-  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: false }).catch(() => {});
+  // No child held at its start means a cross-site frame's own requests go unjudged: the
+  // render fails closed instead (guardRender throws, the render returns an error and
+  // sends nothing, since the page has not navigated yet).
+  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: false }).catch(async (err: unknown) => {
+    renders.delete(page);
+    await cdp.detach().catch(() => {});
+    throw new Error(`the stop guard could not hold this page's child targets: ${err instanceof Error ? err.message : String(err)}`);
+  });
   // Last, so nothing above can throw with the route left on.
   const unroute = routeContext(context);
   const installed = routes.get(context)?.installed;

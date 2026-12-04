@@ -263,10 +263,19 @@ export async function fetchUrl(
   // Every top-level hop of every render below is gated too (O8): a redirect onto a key
   // web_fetch has stopped for (exhausted, policy, cooldown) is failed before it is sent,
   // and that key's own result is returned. The asked key itself passed the gate above.
+  const askedPath = (() => {
+    try {
+      return new URL(opts.url).pathname.toLowerCase();
+    } catch {
+      return undefined;
+    }
+  })();
   const hops: HopStop = {
     judge: (hop) => {
+      // Only the asked URL's own path is taken as passed: another path under the same
+      // shape may be a finer policy (policyShape, a rule's path glob), so it is gated.
       const k = wallKeyOf(hop.href);
-      if (!k || (k.host === keyHost && k.shape === shape)) return undefined;
+      if (!k || (k.host === keyHost && hop.pathname.toLowerCase() === askedPath)) return undefined;
       const g = gateFor(hop.href, now(), rules, fp);
       return g.kind === 'open' ? undefined : redirectStoppedResult(opts, g);
     },
@@ -1420,21 +1429,18 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     if (!loaded) {
       result = withNote(result, `the page had not finished loading after ${FETCH_TIMEOUT_MS / 1000}s; this is what had rendered`);
     }
-    // A stop that changed the page (O9 D5) is said, in constant text. A page it left
-    // reading as a wall is no wall of the asked key (D4): its missing parts were ours.
+    // A stop that changed the page (O9 D5) is said, in constant text. A page that still
+    // reads as a wall stays a wall of the asked key (engineering-lead, O9 F4): were it
+    // not counted, nothing would ever end its reads (measured: 10 reads, 10 renders).
+    // A key wrongly blamed that way ends in the exhausted result and its bug report,
+    // which is the user's stated end of a loop.
     const stopped = stopGuard?.changed() ?? 0;
     if (stopped) {
-      const wasWall = walled.has(result);
+      const before = result;
       result = withNote(result, stoppedNote(stopped));
-      if (wasWall) {
-        result = {
-          ...result,
-          fetchStatus: 'blocked',
-          error:
-            'the page came back looking like a bot check, but requests it made to a host and kind of path web_fetch has ' +
-            'stopped for were not sent, so it is not counted as a wall of this URL. Read it later, or ask the user.',
-        };
-      }
+      if (walled.has(before)) walled.add(result);
+      const meta = wallMeta.get(before);
+      if (meta) wallMeta.set(result, meta);
     }
     keepJar = jarWorthKeeping(result.fetchStatus) && (classified === undefined || jarWorthKeeping(classified));
     if (opts.quality === 'research') result.appraisalRequested = true;
