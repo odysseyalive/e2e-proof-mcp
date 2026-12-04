@@ -437,6 +437,13 @@ test('canonical host (O8): a trailing dot, case and IPv6 brackets never make a s
   for (const [h, want] of [['H.Example.', 'h.example'], ['h.example..', 'h.example'], ['[::1]', '[::1]'], ['::1', '[::1]'], ['127.0.0.1', '127.0.0.1'], ['127.0.0.1.', '127.0.0.1']]) {
     assert.equal(canonicalHost(h), want, h);
   }
+  // An IPv4-mapped IPv6 literal is that IPv4 host (O8 R3/R4), however it is spelled.
+  for (const h of ['[::ffff:127.0.0.2]', '::ffff:7f00:2', '[::FFFF:7F00:0002]', '0:0:0:0:0:ffff:7f00:2', '[0000:0000:0000:0000:0000:ffff:127.0.0.2]']) {
+    assert.equal(canonicalHost(h), '127.0.0.2', h);
+  }
+  assert.equal(canonicalHost('[::1]'), '[::1]', 'a plain IPv6 literal stays IPv6');
+  assert.equal(canonicalHost('[2001:db8::ffff:7f00:2]'), '[2001:db8::ffff:7f00:2]', 'not mapped: a different host');
+  assert.deepEqual(WL.wallKeyOf('http://[::ffff:127.0.0.2]:8080/x'), { host: '127.0.0.2:8080', shape: '/x/' }, 'shares the IPv4 host\'s budget');
   assert.deepEqual(WL.wallKeyOf('https://H.Example./r/x'), { host: 'h.example', shape: '/r/' });
   assert.deepEqual(WL.wallKeyOf('https://h.example.:8443/a.json'), { host: 'h.example:8443', shape: '*.json' });
   assert.equal(WL.wallKeyOf('http://[::1]:8080/x').host, '[::1]:8080');

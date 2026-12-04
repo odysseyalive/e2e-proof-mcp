@@ -575,11 +575,11 @@ export async function verificationRead(
   url: string,
   refuse: (hostname: string) => boolean,
   refuseNames: readonly string[],
-): Promise<{ result: FetchResult; touched: boolean }> {
+): Promise<{ result: FetchResult; touched: boolean; otherChannel: boolean }> {
   const launch: RungLaunch = { rung: 'baseline', gpu: false, refuse, refuseNames };
   // Its own cache key: a plain read of the same URL elsewhere is never reused for it.
   const result = await fetchOnce({ url, linkScope: 'outbound' }, undefined, undefined, launch);
-  return { result, touched: launch.leftSite === true };
+  return { result, touched: launch.leftSite === true, otherChannel: launch.otherChannel === true };
 }
 
 /** Said on a result read from the human's own window (human-harvest, O5; the user's Q4 decision). Constant server text. */
@@ -1124,6 +1124,8 @@ interface RungLaunch {
   virtual?: boolean;
   /** Set by the render: a main-frame navigation off the walled site was refused (or, with `refuse`, toward a refused site). */
   leftSite?: boolean;
+  /** Set by a verification render that saw a worker, a WebSocket or a second page open (O8 R3): not counted. */
+  otherChannel?: boolean;
   /** wall_report's verification read: hosts no request of the page may reach (holdRequests, openRungContext). */
   refuse?: (hostname: string) => boolean;
   refuseNames?: readonly string[];
@@ -1233,6 +1235,14 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
       if (launch.refuse) {
         // wall_report's verification read: every request is judged on its own URL before it is sent.
         const refuse = launch.refuse;
+        // Script is off in this browser (openRungContext); should any of these open anyway, the read is not counted.
+        const channel = () => {
+          launch.otherChannel = true;
+        };
+        page.on('worker', channel);
+        page.on('websocket', channel);
+        page.on('popup', channel);
+        rung.context.on('page', (p) => p !== page && channel());
         await holdRequests(page, (hop, kind) => {
           if (!/^https?:$/.test(hop.protocol)) return false;
           // A sub-frame is never loaded: a verification read needs the page's own text, and a

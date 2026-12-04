@@ -970,16 +970,19 @@ export async function openRungContext(opts: {
     }
   }
   if (opts.profileDir) return openIdentityRung(opts.profileDir, opts.gpu, opts.host ?? '');
-  const names = (opts.refuseNames ?? []).filter((d) => /^[a-z0-9.-]+$/.test(d) && !/^[\d.]+$/.test(d));
-  const rules = names.flatMap((d) => [`MAP ${d} ~NOTFOUND`, `MAP *.${d} ~NOTFOUND`]).join(', ');
+  const names = (opts.refuseNames ?? []).filter((d) => /^[a-z0-9.-]+$/.test(d) && !/^[\d.]+$/.test(d)).map((d) => d.replace(/\.+$/, ''));
+  // Each name as typed and with its trailing dot: the resolver matches the spelling (O8 R3).
+  const rules = names.flatMap((d) => [`MAP ${d} ~NOTFOUND`, `MAP *.${d} ~NOTFOUND`, `MAP ${d}. ~NOTFOUND`, `MAP *.${d}. ~NOTFOUND`]).join(', ');
   const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: [...stealthArgs(opts.gpu), ...(rules ? [`--host-resolver-rules=${rules}`] : [])] });
   const handle = trackBrowser({ kind: 'wall-rung', close: () => browser.close() });
   try {
     const context = await browser.newContext({
       ...stealthContextOptions,
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
-      // A worker the page registers could answer requests no route or pause sees.
-      ...(opts.refuse ? { serviceWorkers: 'block' as const } : {}),
+      // The verification read runs no script at all (O8 R3): a dedicated, shared or service
+      // worker, a WebSocket and a popup are each a channel outside the page target's
+      // per-request pause, and a finding page's own text is server-rendered HTML.
+      ...(opts.refuse ? { serviceWorkers: 'block' as const, javaScriptEnabled: false } : {}),
     });
     let touched = false;
     const refuse = opts.refuse;

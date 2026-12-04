@@ -293,6 +293,11 @@ async function countingServer(address, handler = (req, res) => res.end('<html><h
     hits.push(req.url);
     handler(req, res);
   });
+  // A WebSocket handshake never reaches the request handler: it is counted here.
+  server.on('upgrade', (req, socket) => {
+    hits.push(`WS ${req.url}`);
+    socket.destroy();
+  });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, address, resolve));
   const { port } = server.address();
   assert.ok(Number.isInteger(port) && port > 0, 'a real port was bound');
@@ -330,6 +335,87 @@ test('O8 slice C: the verification read sends nothing to a refused host on a red
   const open = await verificationRead(`http://127.0.0.1:${start.port}/to-open`, refuse, ['refused.localhost']);
   assert.equal(open.touched, false);
   assert.deepEqual(dot.hits, ['/open'], 'the unrefused hop was sent once');
+});
+
+test('O8 R3: every other channel of a verification read sends 0 requests to a refused host: workers, a WebSocket, a popup, an IPv4-mapped hop, a trailing-dot name; a read that opens one is not counted', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { verificationRead } = await import('../dist/tools/web-fetch.js');
+  const { closeBrowser } = await import('../dist/browser.js');
+  const { default: http } = await import('node:http');
+  const ref = await countingServer('127.0.0.2', (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html', 'access-control-allow-origin': '*' });
+    res.end('<title>hit</title>hit');
+  });
+  const dns = await countingServer('127.0.0.1', (req, res) => {
+    res.writeHead(200, { 'access-control-allow-origin': '*' });
+    res.end('dns-hit');
+  });
+  const T = `127.0.0.2:${ref.port}`;
+  const D = `refused.localhost.:${dns.port}`;
+  const article = `<article><p>${'A finding page about headless refusals. '.repeat(20)}</p></article>`;
+  const page = (script) => `<html><head><title>Finding</title><script>${script}</script></head><body>${article}</body></html>`;
+  const js = (body) => [200, { 'content-type': 'text/javascript' }, body];
+  const routes = {
+    '/dw.js': js(`fetch('/redir-dw').catch(()=>{}); fetch('http://${T}/direct-dw').catch(()=>{});`),
+    '/shw.js': js(`onconnect=()=>{}; fetch('/redir-shw').catch(()=>{}); fetch('http://${T}/direct-shw').catch(()=>{});`),
+    '/shw-dns.js': js(`onconnect=()=>{}; fetch('http://${D}/shw-dns').catch(()=>{});`),
+    '/sw.js': js(`fetch('http://${T}/direct-sw').catch(()=>{});`),
+  };
+  const pages = {
+    '/workers': `new Worker('/dw.js'); try { new SharedWorker('/shw.js').port.start(); } catch (e) {}`,
+    '/ws': `try { new WebSocket('ws://${T}/ws-page'); } catch (e) {}`,
+    '/shw-dns': `try { new SharedWorker('/shw-dns.js').port.start(); } catch (e) {}`,
+    '/popup': `window.open('/redir-popup');`,
+    // Every channel at once (security's combined case).
+    '/all': `new Worker('/dw.js'); try { new SharedWorker('/shw.js').port.start(); new SharedWorker('/shw-dns.js').port.start(); } catch (e) {}
+      try { new WebSocket('ws://${T}/ws-all'); } catch (e) {} navigator.serviceWorker?.register('/sw.js').catch(()=>{});
+      window.open('/redir-popup-all'); fetch('http://${T}/direct-page').catch(()=>{}); fetch('/redir-page').catch(()=>{});
+      const i = document.createElement('iframe'); i.src = 'http://${T}/frame'; document.body?.append(i);`,
+  };
+  const start = await countingServer('127.0.0.1', (req, res) => {
+    const p = req.url;
+    if (p.startsWith('/redir-')) {
+      res.writeHead(302, { location: `http://${T}/via-${p.slice(7)}` });
+      return res.end();
+    }
+    if (p === '/to-mapped') {
+      res.writeHead(302, { location: `http://[::ffff:127.0.0.2]:${ref.port}/via-mapped-main` });
+      return res.end();
+    }
+    if (routes[p]) {
+      const [code, headers, body] = routes[p];
+      res.writeHead(code, headers);
+      return res.end(body);
+    }
+    if (pages[p] !== undefined) {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(page(pages[p]));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(async () => {
+    await Promise.all([ref.close(), dns.close(), start.close()]);
+    await closeBrowser();
+  });
+  const refused = new Set(['127.0.0.2', 'refused.localhost']);
+  const refuse = (h) => refused.has(h);
+  for (const p of ['/workers', '/ws', '/shw-dns', '/popup', '/to-mapped', '/all']) {
+    const r = await verificationRead(`http://127.0.0.1:${start.port}${p}`, refuse, ['refused.localhost']);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (p === '/to-mapped') assert.equal(r.touched, true, 'an IPv4-mapped spelling of a refused host is that host');
+  }
+  assert.deepEqual(ref.hits, [], 'the refused IP literal received 0 requests on any channel');
+  assert.deepEqual(dns.hits, [], 'the refused trailing-dot name received 0 requests');
+
+  // A read whose page opened another channel anyway is not counted, with a constant reason.
+  freshWalls();
+  const host = seedExhausted();
+  const got = await wallReport(
+    { host, findings: [{ url: 'https://docs.example.org/a', finding: 'x' }] },
+    { fetch: async (url) => ({ result: { url, fetchStatus: 'ok', citation: { title: 't' }, text: 'b' }, touched: false, otherChannel: true }), now: T0 + 5000 },
+  );
+  assert.equal(got.ok, false);
+  assert.deepEqual(got.rejected, [{ index: 0, why: 'opened-another-channel' }]);
 });
 
 // ── wall_rules (slice B) ───────────────────────────────────────────────────────

@@ -74,7 +74,9 @@ export type FindingRejection =
   | 'its-host-is-walled'
   | 'not-read-ok'
   /** The read went (or redirected) toward the walled site or a host web_fetch stopped for: it does not count. */
-  | 'reached-walled-site';
+  | 'reached-walled-site'
+  /** The page opened a worker, a WebSocket or another page (channels the per-request pause does not see): it does not count. */
+  | 'opened-another-channel';
 
 export interface ReportSeams {
   /**
@@ -82,7 +84,7 @@ export interface ReportSeams {
    * render in a short-lived browser whose every page request, each redirect hop
    * included, is judged before it is sent; one to a refused host is failed unsent.
    */
-  fetch?: (url: string, refuse: (hostname: string) => boolean, refuseNames: readonly string[]) => Promise<FetchResult | { result: FetchResult; touched: boolean }>;
+  fetch?: (url: string, refuse: (hostname: string) => boolean, refuseNames: readonly string[]) => Promise<FetchResult | { result: FetchResult; touched: boolean; otherChannel?: boolean }>;
   now?: number;
   /**
    * Lets a finding on a loopback address count. Only the tests set it, by calling
@@ -212,7 +214,11 @@ export async function wallReport(args: Record<string, unknown>, seams: ReportSea
       continue;
     }
     const got = await read_(u.href, refuse, refuseNames);
-    const { result: r, touched } = 'result' in got ? got : { result: got, touched: false };
+    const { result: r, touched, otherChannel } = 'result' in got ? got : { result: got, touched: false, otherChannel: false };
+    if (otherChannel) {
+      rejected.push({ index, why: 'opened-another-channel' });
+      continue;
+    }
     // Judged where the read ended too, not only where it began: a redirect onto the
     // walled site or a stopped key never counts.
     let endedOffLimits = touched;

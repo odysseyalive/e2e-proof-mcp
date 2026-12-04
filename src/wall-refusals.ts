@@ -53,7 +53,7 @@ export interface RefusalKey {
  * The one spelling of a host every wall hold is keyed and compared by (O8, the
  * security O6 re-review's "host held by spelling"): lowercase, every trailing dot
  * stripped (`h.example.` is the same site as `h.example`), an IPv6 literal always in
- * brackets, an IPv4 literal as it is (WHATWG URL parsing already turned `0x7f.1` and
+ * brackets unless it is IPv4-mapped (`::ffff:a.b.c.d` is that IPv4 host), an IPv4 literal as it is (WHATWG URL parsing already turned `0x7f.1` and
  * `2130706433` into `127.0.0.1`). Used for the learned store's key and so every budget,
  * a rule's host match, the clearance name, wall_report's walled-site check and the
  * verification read's refused set.
@@ -61,6 +61,15 @@ export interface RefusalKey {
 export function canonicalHost(host: string): string {
   const h = host.trim().toLowerCase().replace(/\.+$/, '');
   const bare = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+  // An IPv4-mapped IPv6 literal is the IPv4 host Chrome connects to (O8 R3): `::ffff:a.b.c.d`,
+  // which URL parsing writes as `::ffff:7f00:2`, and the zero-padded spellings of either.
+  const mapped = /^(?:0{0,4}:){0,4}(?:0{0,4})?:?:ffff:(?:(\d{1,3}(?:\.\d{1,3}){3})|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(bare);
+  if (mapped) {
+    if (mapped[1]) return mapped[1];
+    const hi = parseInt(mapped[2], 16);
+    const lo = parseInt(mapped[3], 16);
+    return [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
+  }
   return bare.includes(':') ? `[${bare}]` : bare;
 }
 
