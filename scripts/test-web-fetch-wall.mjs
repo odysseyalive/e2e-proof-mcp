@@ -1858,6 +1858,8 @@ async function stoppedKeySite(t) {
         `<p>frame</p><img src="${S}/s/oopif-img"><script>fetch("${S}/s/oopif-fetch").catch(()=>{})</script>`,
       );
     }
+    // O9 F6: a redirect to the same path in another case (a case-sensitive rule may stop it).
+    if (u === '/x6/y') return res.writeHead(302, { location: '/X6/y' }).end();
     // A page that looks like a wall and also loads a stopped key's script (O9 F4).
     if (u.startsWith('/w4/')) return res.writeHead(403, { 'content-type': 'text/html' }).end(ACCESS_DENIED_403.replace('</body>', `<script src="${S}/s/w4.js"></script></body>`));
     const page = pages[u.split('?')[0]];
@@ -1895,6 +1897,9 @@ try{window.open("${S}/s/popup")}catch(e){}try{window.open("/redir/popup")}catch(
     `<html><head><title>Forhire</title></head><body>${text}<img src="/r/private/exempt-img"><script>fetch("/r/private/exempt-fetch").catch(()=>{})</script></body></html>`;
   pages['/f1b'] =
     `<html><head><title>Memo</title></head><body>${text}<script>fetch("/r/public/first").then(()=>fetch("/r/private/memo-fetch")).catch(()=>{})</script></body></html>`;
+  // O9 F5: an open path first, then the same path in another case that a rule stops.
+  pages['/f5a'] = `<html><head><title>Case A</title></head><body>${text}<script>fetch("/casea/x").then(()=>fetch("/CaseA/x")).catch(()=>{})</script></body></html>`;
+  pages['/f5b'] = `<html><head><title>Case B</title></head><body>${text}<script>fetch("/CASEB/x").then(()=>fetch("/caseb/x")).catch(()=>{})</script></body></html>`;
   const sHost = `127.0.0.1:${sSrv.address().port}`;
   const set = WR.loadRuleSet();
   WL.setExhausted(sHost, '/s/', Date.now(), WL.fingerprintKey(set), 'fingerprint', 'attempts-spent');
@@ -2039,6 +2044,32 @@ test('O9 F1: the guard decides as finely as gateFor: a sibling asked key and an 
   assert.deepEqual(privateHits(), [], 'an open /r/ verdict did not open /r/private/');
   assert.match(b.note ?? '', STOPPED_NOTE);
   assert.deepEqual(site.snapshot(), before, 'nothing written');
+});
+
+test('O9 F5, F6: a verdict is never shared across letter case, and a redirect to another case of the asked path is gated (rule globs are case-sensitive)', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const site = await stoppedKeySite(t);
+  const { A, settle } = site;
+  fs.mkdirSync(site.walls, { recursive: true });
+  const paths = ['/CaseA/**', '/caseb/**', '/X6/**'].map((match) => ({ match, class: 'policy' }));
+  fs.writeFileSync(path.join(site.walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { paths } } }));
+  const hits = site.site.hits;
+  // F5, upper case stopped: an open /casea/x first does not answer for /CaseA/x.
+  const a = await fetchUrl({ url: `${A}/f5a` }, { trust: 'stdio' });
+  await settle();
+  assert.equal(a.fetchStatus, 'ok', a.error);
+  assert.ok(hits.includes('/casea/x'), 'the open lower-case path was sent');
+  assert.deepEqual(hits.filter((u) => u.startsWith('/CaseA/')), [], 'the stopped upper-case path got nothing');
+  // F5, lower case stopped: an open /CASEB/x first does not answer for /caseb/x.
+  const b = await fetchUrl({ url: `${A}/f5b` }, { trust: 'stdio' });
+  await settle();
+  assert.equal(b.fetchStatus, 'ok', b.error);
+  assert.ok(hits.includes('/CASEB/x'), 'the open upper-case path was sent');
+  assert.deepEqual(hits.filter((u) => u.startsWith('/caseb/')), [], 'the stopped lower-case path got nothing');
+  // F6: asked /x6/y (open) redirects to /X6/y, which a rule stops: the hop is not sent.
+  const r = await fetchUrl({ url: `${A}/x6/y` }, { trust: 'stdio' });
+  assert.ok(hits.includes('/x6/y'), 'the asked path was read');
+  assert.deepEqual(hits.filter((u) => u.startsWith('/X6/')), [], 'the redirect hop to the stopped case was not sent');
+  assert.equal(r.wallState, 'policy', 'the result is the stopped key\'s');
 });
 
 test('O9 F4: a page that looks like a wall and also loaded a stopped key still ends: repeated reads of the asked key stop sending', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {

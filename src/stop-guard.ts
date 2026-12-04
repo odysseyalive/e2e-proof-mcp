@@ -6,7 +6,7 @@
  * frames, scripts, fetch/XHR, workers, beacons), not only for the URL asked.
  *
  * Judged per request on its own full URL by the store's own gate (gateFor), a verdict
- * held per render under host, port and whole pathname (verdictId). Only `exhausted` and `policy` stop a
+ * held per render under host, port and exact pathname (verdictId). Only `exhausted` and `policy` stop a
  * sub-request; a `cooldown` key keeps O8's main-frame hop gate alone. The asked URL is
  * exempt only when it is itself stopped (a caller-named session read passes no gate by
  * design), and then only its own path. A blocked request writes nothing to the store and spends no budget:
@@ -91,16 +91,17 @@ function httpForm(u: URL): string | undefined {
 }
 
 /**
- * The id a verdict is held under: the host with its port, and the whole lowercased
- * pathname. At least as fine as anything gateFor reads (the key's shape, a learned
- * policy's two-segment policyShape, a rule's path glob over the whole pathname), so one
+ * The id a verdict is held under: the host with its port, and the whole pathname as
+ * sent, letter case kept. At least as fine as anything gateFor reads (the key's shape, a
+ * learned policy's two-segment policyShape, a rule's case-sensitive path glob over the
+ * whole pathname; security O9 F5: a lowercased id let `/casea/` answer for `/CaseA/`), so one
  * verdict never stands for a URL gateFor could decide differently (security O9 F1: a
  * `host|shape` memo let an open `/r/public/` answer for a policy `/r/private/`).
  */
 function verdictId(href: string): string | undefined {
   const key = wallKeyOf(href);
   if (!key) return undefined;
-  return `${key.host}|${new URL(href).pathname.toLowerCase()}`;
+  return `${key.host}|${new URL(href).pathname}`;
 }
 
 /**

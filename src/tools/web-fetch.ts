@@ -265,17 +265,18 @@ export async function fetchUrl(
   // and that key's own result is returned. The asked key itself passed the gate above.
   const askedPath = (() => {
     try {
-      return new URL(opts.url).pathname.toLowerCase();
+      return new URL(opts.url).pathname;
     } catch {
       return undefined;
     }
   })();
   const hops: HopStop = {
     judge: (hop) => {
-      // Only the asked URL's own path is taken as passed: another path under the same
-      // shape may be a finer policy (policyShape, a rule's path glob), so it is gated.
+      // Only the asked URL's own path, exactly as asked, is taken as passed: another path
+      // under the same shape may be a finer policy (policyShape, a rule's case-sensitive
+      // path glob), and so may the same path in another letter case (security O9 F6).
       const k = wallKeyOf(hop.href);
-      if (!k || (k.host === keyHost && hop.pathname.toLowerCase() === askedPath)) return undefined;
+      if (!k || (k.host === keyHost && hop.pathname === askedPath)) return undefined;
       const g = gateFor(hop.href, now(), rules, fp);
       return g.kind === 'open' ? undefined : redirectStoppedResult(opts, g);
     },
