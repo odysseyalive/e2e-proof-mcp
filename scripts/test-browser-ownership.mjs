@@ -423,7 +423,7 @@ test('chromeRootDir: a root carries the dir; a helper (one rewritten cmdline wit
 // changes these counts and fails here until it calls trackBrowser.
 test('drift: every launch site in src/ registers what it launches', () => {
   const EXPECTED = {
-    'src/browser.ts': 2, // launchStealthProfile (tracked by launch() and openSessionContext), the ephemeral read
+    'src/browser.ts': 3, // launchStealthProfile (tracked by launch() and openSessionContext), the ephemeral read, the wall rung
     'src/upstream.ts': 2, // persistent + bound browser_*, tracked in browserOwner's getContext
     'src/movie.ts': 1,
     'src/tools/session.ts': 2, // the driven capture and the attach Chrome spawn
@@ -777,6 +777,30 @@ test('idle: a session_attach binding survives an idle close; the relaunch carrie
     s.child.kill('SIGTERM');
     await s.exited;
   }
+});
+
+// A web_fetch wall rung (src/wall-ladder.ts): its own short-lived browser, registered as
+// `wall-rung`, never idle-closed (it lives for one render), and gone from the registry once
+// closed. Never the shared fetch profile: it has no user-data-dir of ours.
+test('wall rung: a separate browser registered as wall-rung, never idle-closed, unregistered on close', { skip: !BROWSER_TESTS, timeout: 90_000 }, async () => {
+  const { openRungContext } = await import('../dist/browser.js');
+  const before = lifetime.trackedBrowsers().filter((b) => b.kind === 'wall-rung').length;
+  const rung = await openRungContext({ gpu: false });
+  try {
+    const live = lifetime.trackedBrowsers().filter((b) => b.kind === 'wall-rung');
+    assert.equal(live.length, before + 1);
+    assert.equal(live.at(-1).idleClose, false);
+    const dir = live.at(-1).userDataDir;
+    // Playwright's own throwaway profile, never one of this server's profiles.
+    assert.ok(dir === undefined || /playwright_chromiumdev_profile-/.test(dir), `a throwaway profile: ${dir}`);
+    assert.ok(!dir?.includes('e2e-proof-mcp'), 'not the shared fetch profile');
+    const page = await rung.context.newPage();
+    assert.equal(await page.evaluate('navigator.webdriver'), false, 'the stealth launch strips the automation tell there too');
+  } finally {
+    await rung.close();
+  }
+  assert.equal(lifetime.trackedBrowsers().filter((b) => b.kind === 'wall-rung').length, before);
+  await rung.close(); // a second close never throws
 });
 
 test('reaper: a server starting up kills the browser of a registry entry whose owner is dead', { skip: E2E_SKIP, timeout: 90_000 }, async () => {

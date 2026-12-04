@@ -492,6 +492,17 @@ export function hostGpu(): boolean {
 }
 
 /**
+ * Whether this host has a usable GPU, by the same probe hostGpu uses, but without
+ * the global opt-in. For web_fetch's `gpu` wall rung only (DESIGN
+ * botwall-research-20261203 Q6, the user's choice 2026-12-03: "Per site, walls
+ * only"): the real GPU is tried per host, and only on a page that walled. Every
+ * other launch still follows hostGpu, so a host that never walls is unchanged.
+ */
+export function usableGpu(): boolean {
+  return detectUsableGpu(gpuProbe);
+}
+
+/**
  * Say ONCE, on stderr, that E2E_PROOF_MCP_GPU=1 was asked for and not given:
  * otherwise a user who opted in sees SwiftShader with no reason why. Args are read
  * at every launch and again on the sandbox-fallback retry, so it is said once per

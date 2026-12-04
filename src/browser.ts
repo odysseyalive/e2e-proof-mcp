@@ -924,6 +924,35 @@ async function seedFromSession(context: BrowserContext, dir: string, file: strin
   await context.addCookies(state.cookies ?? []);
 }
 
+/**
+ * A separate, short-lived stealth browser for ONE wall-rung render (src/wall-ladder.ts):
+ * launched as the ephemeral session read below is, registered as a `wall-rung`
+ * browser, and never the shared fetch profile, whose jar every fetch reads. `gpu`
+ * adds GPU_ARGS (the `gpu` rung); `storageState` is the host's saved wall clearance,
+ * so the only difference from the baseline render is the correction itself.
+ * Closed by the caller once the render is done; close() never throws.
+ */
+export async function openRungContext(opts: { gpu: boolean; storageState?: string }): Promise<SessionContext> {
+  const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: stealthArgs(opts.gpu) });
+  const handle = trackBrowser({ kind: 'wall-rung', close: () => browser.close() });
+  try {
+    const context = await browser.newContext({ ...stealthContextOptions, ...(opts.storageState ? { storageState: opts.storageState } : {}) });
+    await context.addInitScript(STEALTH_INIT);
+    return {
+      context,
+      close: async () => {
+        await context.close().catch(() => {});
+        await browser.close().catch(() => {});
+        handle.done();
+      },
+    };
+  } catch (err) {
+    await browser.close().catch(() => {});
+    handle.done();
+    throw err;
+  }
+}
+
 export interface SessionContext {
   context: BrowserContext;
   /** The read profile it runs on; undefined on the ephemeral fallback. */

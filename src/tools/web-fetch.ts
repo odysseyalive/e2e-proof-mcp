@@ -16,7 +16,8 @@ import fs from 'node:fs';
 import type { Page, Response } from 'playwright';
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-import { getStealthContext, openSessionContext, pace, useStealthContext, writeBackSessionJar } from '../browser.js';
+import { getStealthContext, openRungContext, openSessionContext, pace, useStealthContext, writeBackSessionJar } from '../browser.js';
+import { hostGpu, usableGpu } from '../stealth.js';
 import { dismissConsent } from '../consent.js';
 import { guardOutbound, sessionAllowsUrl, wrapUntrusted } from '../exfil.js';
 import { TtlCache, canonicalUrl } from '../cache.js';
@@ -31,9 +32,10 @@ import {
 import { looksLikeSignIn } from '../login-done.js';
 import { withRender } from '../render-lane.js';
 import { isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
-import { effectiveBudgets, effectiveRule, hostFileName, loadRuleSet, readHostState, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
+import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
 import {
   attemptsFreeAt,
+  autoRungBudget,
   failedPassNoWindow,
   fingerprintKey,
   gateFor,
@@ -44,10 +46,12 @@ import {
   recordWall,
   reserveRender,
   reserveWindow,
+  rungAvailable,
   searchQueryFor,
   setCooldown,
   setExhausted,
   setPolicy,
+  walkOrder,
   wallKeyOf,
   windowsSpent,
 } from '../wall-ladder.js';
@@ -207,7 +211,8 @@ export async function fetchUrl(
   const host = wall.slice(WALL_SESSION_PREFIX.length);
   const rules = loadRuleSet();
   const fp = fingerprintKey(rules);
-  const budgets = effectiveBudgets(rules, effectiveRule(rules, opts.url).minIntervalMs);
+  const rule = effectiveRule(rules, opts.url);
+  const budgets = effectiveBudgets(rules, rule.minIntervalMs);
   const dataPath = isDataPath(opts.url);
 
   // The gate: what is known already decides, and nothing is sent (DESIGN §6.2 step 1).
@@ -232,7 +237,26 @@ export async function fetchUrl(
   if (reserved && reserveRender(keyHost, shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') return spentRender();
 
   const saved = fs.existsSync(sessionFilePath(wall));
-  const first = await fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx);
+  const available = (id: RungId) =>
+    seams.rungAvailable?.(id) ??
+    rungAvailable(id, { usableGpu: usableGpu(), globalGpu: hostGpu(), hasHeaders: Boolean(rule.headers), gpuAllowed: rule.gpu !== false });
+  const order = walkOrder(ladderOf(rules), { winner: gate.winner, pin: rule.pin, failures: gate.failures, now: now(), available });
+  // One render on one rung. Baseline is today's render on the shared profile with the
+  // saved clearance; any other rung is a separate short-lived browser (openRungContext)
+  // carrying the same clearance, inside the same render-lane slot fetchOnce takes.
+  const renderRung = (id: RungId): Promise<FetchResult> =>
+    id === 'baseline'
+      ? fetchOnce(saved ? { ...opts, session: wall } : opts, undefined, ctx)
+      : fetchOnce(opts, undefined, ctx, {
+          rung: id,
+          gpu: id === 'gpu',
+          ...(id === 'host-headers' && rule.headers ? { headers: rule.headers } : {}),
+          ...(saved ? { storageState: sessionFilePath(wall) } : {}),
+        });
+  const sleep = seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref()));
+  const tick = seams.tick ?? Date.now;
+  const firstRung = order[0];
+  const first = await renderRung(firstRung);
   const meta = wallMeta.get(first);
   // A rate limit: rest the key for what the site asked (at least a minute, at most a
   // day) and open no window, since there is nothing for a human to solve.
@@ -243,16 +267,38 @@ export async function fetchUrl(
   // An unreachable read used no clearance: nothing answered to be shown one.
   if (!walled.has(first)) {
     if (reserved) releaseRender(keyHost, shape, reservedAt, now());
-    if (first.fetchStatus === 'ok' && !gate.corrupt) recordSuccess(keyHost, shape, now(), 'baseline', fp);
-    return saved && first.fetchStatus !== 'unreachable'
-      ? withNote(first, `read with the saved bot-wall clearance "${wall}"`)
-      : first;
+    if (first.fetchStatus === 'ok' && !gate.corrupt) recordSuccess(keyHost, shape, now(), firstRung, fp);
+    const read = saved && first.fetchStatus !== 'unreachable' ? withNote(first, `read with the saved bot-wall clearance "${wall}"`) : first;
+    return firstRung === 'baseline' ? read : withNote(read, rungNote(firstRung));
   }
   const cls: WallClass = meta?.cls && meta.cls !== 'rate-limit' ? meta.cls : 'unknown-wall';
   // A learned file that cannot be read: every budget counts as spent (fail closed),
   // so this fetch opens no window and records nothing.
   if (gate.corrupt) return { ...first, fetchStatus: 'blocked', error: `${first.error ?? 'a bot check was returned instead of page content.'} ${CORRUPT_STATE_ADVICE}` };
-  recordWall(keyHost, shape, now(), cls, 'baseline', !gate.known);
+  recordWall(keyHost, shape, now(), cls, firstRung, !gate.known);
+
+  // The automatic ladder (DESIGN §6.2): each further rung within this fetch's rung
+  // and wall-clock budgets and the key's day budget, at least minIntervalMs apart.
+  const started = tick();
+  const maxRungs = autoRungBudget(cls, budgets.autoRungsPerFetch);
+  for (const id of order.slice(1, 1 + maxRungs)) {
+    if (tick() - started >= budgets.autoMsPerFetch) break;
+    const at = now();
+    if (reserveRender(keyHost, shape, at, budgets.attemptsPerKeyPerDay) !== 'ok') break;
+    await sleep(budgets.minIntervalMs);
+    const r = await renderRung(id);
+    const m = wallMeta.get(r);
+    if (!walled.has(r) && m?.cls !== 'rate-limit') {
+      releaseRender(keyHost, shape, at, now());
+      if (r.fetchStatus === 'ok') recordSuccess(keyHost, shape, now(), id, fp);
+      return withNote(r, rungNote(id));
+    }
+    if (m?.cls === 'rate-limit') {
+      const until = now() + rateCooldownMs(m.retryAfter, now());
+      return cooldownResult(opts, setCooldown(keyHost, shape, now(), until, 'rate-limit'), 'rate-limit');
+    }
+    recordWall(keyHost, shape, now(), cls, id, false);
+  }
 
   if (!canShowWindow()) {
     // A challenge is solvable: the server is just the wrong place to solve it.
@@ -358,6 +404,11 @@ export async function fetchUrl(
   // A real browser got the page and this one was refused right after: every
   // correction this server has is spent for this host and kind of path.
   return exhaust(cls, 'solved-still-walled', meta?.vendor);
+}
+
+/** Said on a result a correction other than baseline read. Constant text: the rung id is an enumerated label. */
+function rungNote(id: RungId): string {
+  return `read on the "${id}" bot-wall correction (a separate short-lived browser), which this host is now remembered to need`;
 }
 
 /** The class last seen on a key, for a result built without a render. */
@@ -594,6 +645,12 @@ export interface WallSeams {
   notify?: (host: string, opts: { force?: boolean }) => void;
   /** Replaces Date.now() for the learned wall state (src/wall-ladder.ts). */
   now?: number;
+  /** Replaces the pause between two renders of a walled host (minIntervalMs). */
+  sleep?: (ms: number) => Promise<void>;
+  /** Replaces the clock the automatic ladder's wall-clock budget (autoMsPerFetch) is read from. */
+  tick?: () => number;
+  /** Overrides whether a rung can run here (the `gpu` rung without a GPU on the test host). */
+  rungAvailable?: (id: RungId) => boolean | undefined;
 }
 
 function wallHeartbeat(what: string, elapsedMs: number): string {
@@ -846,12 +903,22 @@ function withNote(r: FetchResult, note: string): FetchResult {
  * the window are fetchUrl's, between two of these calls) and taken again for the
  * retry. A cache hit renders nothing and takes no slot.
  */
-async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext): Promise<FetchResult> {
+/** How a wall rung renders: a separate short-lived browser (src/browser.ts openRungContext). */
+interface RungLaunch {
+  rung: RungId;
+  gpu: boolean;
+  /** A user rule's headers, for the main-frame navigation to the rule's host only. */
+  headers?: HeaderRule;
+  /** The host's saved wall clearance. */
+  storageState?: string;
+}
+
+async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch): Promise<FetchResult> {
   const url = canonicalUrl(opts.url);
-  const cached = cache.get(`${url}|links=${opts.links ? 1 : 0}|scope=${opts.linkScope ?? 'outbound'}|session=${opts.session ?? ''}`);
+  const cached = cache.get(`${url}|links=${opts.links ? 1 : 0}|scope=${opts.linkScope ?? 'outbound'}|session=${opts.session ?? ''}${launch ? `|rung=${launch.rung}` : ''}`);
   if (cached) return cached;
   // ctx: a cancelled fetch leaves the render queue, and a long wait heartbeats.
-  const { value, note } = await withRender('web_fetch', () => renderOnce(opts, wallAdvice), { signal: ctx?.signal, progress: ctx?.progress });
+  const { value, note } = await withRender('web_fetch', () => renderOnce(opts, wallAdvice, launch), { signal: ctx?.signal, progress: ctx?.progress });
   if (!note) return value;
   // A copy, so the cached result does not carry this call's wait; still walled if it was.
   const out = withNote(value, note);
@@ -865,10 +932,10 @@ async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolCont
  * One render + extract, no wall handling. `wallAdvice` replaces the default tail of
  * a session read's wall error (see sessionWallAdvice).
  */
-async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<FetchResult> {
+async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: RungLaunch): Promise<FetchResult> {
   const url = canonicalUrl(opts.url);
   const linkScope: LinkScope = opts.linkScope ?? 'outbound';
-  const cacheKey = `${url}|links=${opts.links ? 1 : 0}|scope=${linkScope}|session=${opts.session ?? ''}`;
+  const cacheKey = `${url}|links=${opts.links ? 1 : 0}|scope=${linkScope}|session=${opts.session ?? ''}${launch ? `|rung=${launch.rung}` : ''}`;
   const cached = cache.get(cacheKey);
   if (cached) return cached;
 
@@ -901,7 +968,14 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
   // the rewritten status: a sign-in page that also lists posts is still a sign-in.
   let classified: FetchStatus | undefined;
   try {
-    if (opts.session) {
+    if (launch) {
+      // A wall rung: its own short-lived browser, never the shared profile, closed
+      // with the page. Nothing is written back from it.
+      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState });
+      cleanup = () => rung.close();
+      page = await rung.context.newPage();
+      if (launch.headers) await routeRuleHeaders(page, url, launch.headers);
+    } else if (opts.session) {
       const file = sessionFilePath(opts.session);
       if (!fs.existsSync(file)) {
         return errorResult(url, 'blocked', `session "${opts.session}" not found — capture it with session_login first`, opts.links);
@@ -1195,6 +1269,31 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string): Promise<Fetc
   } finally {
     await cleanup?.();
   }
+}
+
+/**
+ * The `host-headers` rung: a user rule's `set` / `remove` applied to the main-frame
+ * navigation to the URL's own host, and to nothing else (no subresource, no other
+ * host a redirect reaches). The rule was validated (src/wall-rules.ts): no cookie,
+ * credential or framing header, no CR/LF.
+ */
+async function routeRuleHeaders(page: Page, url: string, rule: HeaderRule): Promise<void> {
+  const host = new URL(url).hostname;
+  await page.route('**/*', (route) => {
+    const req = route.request();
+    let sameHost = false;
+    try {
+      sameHost = new URL(req.url()).hostname === host;
+    } catch {
+      /* not a URL this rule covers */
+    }
+    if (!sameHost || !req.isNavigationRequest() || req.frame() !== page.mainFrame()) return route.continue();
+    const headers: Record<string, string> = {};
+    const drop = new Set((rule.remove ?? []).map((n) => n.toLowerCase()));
+    for (const [k, v] of Object.entries(req.headers())) if (!drop.has(k.toLowerCase())) headers[k] = v;
+    for (const [k, v] of Object.entries(rule.set ?? {})) headers[k.toLowerCase()] = v;
+    return route.continue({ headers });
+  });
 }
 
 /** A PDF's header may sit anywhere in its first kilobyte (PDF 1.7, 7.5.2 note). */

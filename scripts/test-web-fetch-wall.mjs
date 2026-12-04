@@ -46,7 +46,11 @@ const {
 } = await import('../dist/tools/web-fetch.js');
 const { closeBrowser } = await import('../dist/browser.js');
 const { startWallServer, MARKER } = await import('./fixtures/fake-wall-server.mjs');
-const { BROWSER_CHANNEL } = await import('../dist/stealth.js');
+const { BROWSER_CHANNEL, setGpuProbe } = await import('../dist/stealth.js');
+// These tests count requests exactly, so the wall ladder's `gpu` rung (which runs only
+// where a GPU is confirmed) must not depend on the machine: this file is a host with no
+// GPU. The rungs themselves are tested in scripts/test-wall-ladder.mjs.
+setGpuProbe({ platform: 'darwin' });
 const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, legacyRefusalAt, REFUSAL_TTL_MS } =
   await import('../dist/wall-refusals.js');
 const WR = await import('../dist/wall-rules.js');

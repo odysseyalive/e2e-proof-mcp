@@ -78,7 +78,12 @@ export type { ProcInfo } from './proctable.js';
 
 const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:lifetime]', ...args);
 
-export type BrowserKind = 'web_fetch' | 'read-profile' | 'browser_*' | 'movie' | 'capture' | 'solve' | 'other';
+/**
+ * `wall-rung`: a short-lived browser web_fetch launches for one correction on a
+ * walled page (src/wall-ladder.ts, DESIGN botwall-research-20261203 §6.1), closed
+ * when that one render is done. Never the shared fetch profile; never idle-closed.
+ */
+export type BrowserKind = 'web_fetch' | 'read-profile' | 'browser_*' | 'movie' | 'capture' | 'solve' | 'wall-rung' | 'other';
 
 /** One browser, as the registry file records it. */
 export interface BrowserEntry {

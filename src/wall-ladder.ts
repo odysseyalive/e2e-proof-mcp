@@ -27,6 +27,7 @@ import { BROWSER_CHANNEL, CHROME_MAJOR } from './stealth.js';
 import { legacyRefusalAt, REFUSAL_TTL_MS, refusalKey, type RefusalKey } from './wall-refusals.js';
 import {
   DAY_MS,
+  HUMAN_RUNGS,
   effectiveRule,
   emptyKeyState,
   learnedPath,
@@ -116,7 +117,7 @@ export type Gate =
   | { kind: 'exhausted'; exhausted: Exhausted }
   | { kind: 'cooldown'; until: number; cls?: WallClass; noWindow?: boolean }
   /** `known`: this key has walled before (it has state); `corrupt`: its file could not be read. */
-  | { kind: 'open'; known: boolean; corrupt: boolean; winner?: RungId };
+  | { kind: 'open'; known: boolean; corrupt: boolean; winner?: RungId; failures: Partial<Record<RungId, number>> };
 
 /**
  * What a fetch of this URL may do before it sends anything. Read from disk, never
@@ -125,7 +126,7 @@ export type Gate =
  */
 export function gateFor(url: string, now: number, set: RuleSet, fp: string): Gate {
   const key = wallKeyOf(url);
-  if (!key) return { kind: 'open', known: false, corrupt: false };
+  if (!key) return { kind: 'open', known: false, corrupt: false, failures: {} };
   const rule = effectiveRule(set, url);
   if (rule.class === 'policy') return { kind: 'policy', source: 'rule', advice: rule.advice };
   const userAuto = rule.class === 'auto' && rule.classFrom === 'user';
@@ -148,6 +149,7 @@ export function gateFor(url: string, now: number, set: RuleSet, fp: string): Gat
     kind: 'open',
     known: read.corrupt || Boolean(k),
     corrupt: read.corrupt,
+    failures: { ...(k?.failures ?? {}) },
     ...(w && w.fp === fp && now - w.at < 14 * DAY_MS ? { winner: w.rung } : {}),
   };
 }
@@ -362,4 +364,59 @@ const CLASS_PHRASE: Record<WallClass, string> = {
 export function searchQueryFor(host: string, cls: WallClass, vendor?: string): string {
   const who = vendor && WALL_VENDOR_LABELS.includes(vendor) ? `"${vendor}" ` : '';
   return `${who}${CLASS_PHRASE[cls]} ${host} headless Chrome Playwright refused after clearance`;
+}
+
+/**
+ * Rungs that are enumerated but cannot run in this build: `new-headless` (O2 (d),
+ * deferred until it is measured on a host without Chrome), `solve-profile` (O4),
+ * `headed-virtual` and `human-harvest` (O5). The walk skips them; a pin on one is
+ * read as baseline.
+ */
+export const UNAVAILABLE_RUNGS: readonly RungId[] = ['new-headless', 'solve-profile', 'headed-virtual', 'human-harvest'];
+
+export interface RungHost {
+  /** This host has a GPU headless Chrome can render WebGL on (stealth.ts usableGpu). */
+  usableGpu: boolean;
+  /** Every launch already has the GPU (E2E_PROOF_MCP_GPU=1, hostGpu): baseline is the gpu rung. */
+  globalGpu: boolean;
+  /** A user rule writes headers for this host and path. */
+  hasHeaders: boolean;
+  /** A rule's `gpu: false` turns the gpu rung off for this host or path. */
+  gpuAllowed: boolean;
+}
+
+/** Whether a rung can run here. `human-window` is the human phase's, so it is never an automatic rung. */
+export function rungAvailable(id: RungId, host: RungHost): boolean {
+  if (id === 'baseline') return true;
+  if (id === 'host-headers') return host.hasHeaders;
+  if (id === 'gpu') return host.gpuAllowed && host.usableGpu && !host.globalGpu;
+  return false;
+}
+
+/**
+ * The automatic renders one fetch may make, in order (DESIGN §6.2). The first is
+ * the probe: the learned winner when it is still good (same fingerprint key, under
+ * 14 days, available), else baseline; it always runs. The rest follow the ladder,
+ * skipping human rungs, rungs not available here and rungs that failed for this key
+ * in the last 24 h. `host-headers` goes right after baseline when a user rule writes
+ * headers. A user `pin` is the only render.
+ */
+export function walkOrder(
+  ladder: readonly RungId[],
+  o: { winner?: RungId; pin?: RungId; failures: Partial<Record<RungId, number>>; now: number; available: (id: RungId) => boolean },
+): RungId[] {
+  const auto = ladder.filter((r) => !HUMAN_RUNGS.includes(r) && r !== 'human-window');
+  if (o.available('host-headers') && !auto.includes('host-headers')) auto.splice(auto.indexOf('baseline') + 1, 0, 'host-headers');
+  if (o.pin) return [auto.includes(o.pin) || o.pin === 'host-headers' ? (o.available(o.pin) ? o.pin : 'baseline') : 'baseline'];
+  const first = o.winner && auto.includes(o.winner) && o.available(o.winner) ? o.winner : 'baseline';
+  const failedRecently = (r: RungId) => {
+    const at = o.failures[r];
+    return at !== undefined && o.now - at < DAY_MS;
+  };
+  return [first, ...auto.filter((r) => r !== first && o.available(r) && !failedRecently(r))];
+}
+
+/** Automatic rungs one fetch may try after its first render: half for an `unknown-wall` (DESIGN §5). */
+export function autoRungBudget(cls: WallClass, autoRungsPerFetch: number): number {
+  return cls === 'unknown-wall' ? Math.floor(autoRungsPerFetch / 2) : autoRungsPerFetch;
 }

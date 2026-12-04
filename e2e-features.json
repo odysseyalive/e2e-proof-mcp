@@ -122,6 +122,7 @@
         "src/extract.ts",
         "src/wall-refusals.ts",
         "src/wall-rules.ts",
+        "src/wall-ladder.ts",
         "templates/wall-rules/defaults.json",
         "src/render-lane.ts",
         "src/cache.ts"
@@ -168,6 +169,17 @@
             {
               "runner": "node",
               "file": "scripts/test-wall-rules.mjs"
+            }
+          ]
+        },
+        {
+          "id": "web-fetch.wall-ladder",
+          "title": "Bot-wall correction ladder: rungs, learning, budgets",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-wall-ladder.mjs"
             }
           ]
         },

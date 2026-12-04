@@ -1,0 +1,214 @@
+#!/usr/bin/env node
+// The bot-wall correction ladder (src/wall-ladder.ts, web_fetch's fetchUrl; DESIGN
+// botwall-research-20261203 §6): which rungs can run here, the order one fetch tries
+// them in, the budgets that bound it, and what is learned (promote, demote, the
+// fingerprint key). Unit tests need no browser; the walk runs real renders against a
+// local fake site with E2E_PROOF_MCP_TEST_BROWSER=1. No live network.
+import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+const BROWSER_TESTS = (process.env.E2E_PROOF_MCP_TEST_BROWSER ?? process.env.PLAYWRIGHT_MCP_TEST_BROWSER) === '1';
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-ladder-'));
+process.on('exit', () => fs.rmSync(work, { recursive: true, force: true }));
+process.env.E2E_PROOF_MCP_SESSIONS = work;
+process.env.E2E_PROOF_MCP_READ_PROFILES = path.join(work, 'read-profiles');
+process.env.PLAYWRIGHT_MCP_E2E_SLOT_DIR = path.join(work, 'e2e-slot');
+let n = 0;
+function freshWalls() {
+  const dir = path.join(work, `walls-${++n}`);
+  process.env.E2E_PROOF_MCP_WALLS = dir;
+  return dir;
+}
+freshWalls();
+
+const WL = await import('../dist/wall-ladder.js');
+const WR = await import('../dist/wall-rules.js');
+const DAY = 86_400_000;
+const LADDER = WR.ladderOf(WR.loadRuleSet());
+
+test('rungs: gpu only where a usable GPU is confirmed, not already global, not turned off; the deferred ids never run', () => {
+  const host = { usableGpu: true, globalGpu: false, hasHeaders: false, gpuAllowed: true };
+  assert.equal(WL.rungAvailable('baseline', host), true);
+  assert.equal(WL.rungAvailable('gpu', host), true);
+  assert.equal(WL.rungAvailable('gpu', { ...host, usableGpu: false }), false, 'no GPU: never');
+  assert.equal(WL.rungAvailable('gpu', { ...host, globalGpu: true }), false, 'E2E_PROOF_MCP_GPU=1 already renders baseline on it');
+  assert.equal(WL.rungAvailable('gpu', { ...host, gpuAllowed: false }), false, 'a rule said gpu:false');
+  for (const id of WL.UNAVAILABLE_RUNGS) assert.equal(WL.rungAvailable(id, host), false, id);
+  assert.deepEqual([...WL.UNAVAILABLE_RUNGS].sort(), ['headed-virtual', 'human-harvest', 'new-headless', 'solve-profile']);
+  assert.equal(WL.rungAvailable('host-headers', host), false, 'only when a user rule writes headers');
+  assert.equal(WL.rungAvailable('host-headers', { ...host, hasHeaders: true }), true);
+  assert.equal(WL.rungAvailable('human-window', host), false, 'the human phase, never an automatic rung');
+});
+
+test('walk order: baseline first, the winner first when good, failed rungs rest a day, a pin is the only render', () => {
+  const now = Date.now();
+  const all = (id) => id === 'baseline' || id === 'gpu' || id === 'host-headers';
+  const noHeaders = (id) => id === 'baseline' || id === 'gpu';
+  assert.deepEqual(WL.walkOrder(LADDER, { failures: {}, now, available: noHeaders }), ['baseline', 'gpu']);
+  assert.deepEqual(WL.walkOrder(LADDER, { failures: {}, now, available: (id) => id === 'baseline' }), ['baseline']);
+  assert.deepEqual(WL.walkOrder(LADDER, { winner: 'gpu', failures: {}, now, available: noHeaders }), ['gpu', 'baseline']);
+  assert.deepEqual(WL.walkOrder(LADDER, { winner: 'gpu', failures: {}, now, available: (id) => id === 'baseline' }), ['baseline'], 'a winner that cannot run here');
+  assert.deepEqual(WL.walkOrder(LADDER, { failures: { gpu: now - 1000 }, now, available: noHeaders }), ['baseline'], 'failed in the last day');
+  assert.deepEqual(WL.walkOrder(LADDER, { failures: { gpu: now - DAY }, now, available: noHeaders }), ['baseline', 'gpu'], 'a day on');
+  assert.deepEqual(WL.walkOrder(LADDER, { failures: {}, now, available: all }), ['baseline', 'host-headers', 'gpu']);
+  assert.deepEqual(WL.walkOrder(LADDER, { pin: 'gpu', failures: {}, now, available: noHeaders }), ['gpu']);
+  assert.deepEqual(WL.walkOrder(LADDER, { pin: 'solve-profile', failures: {}, now, available: noHeaders }), ['baseline'], 'a pin on a rung that cannot run');
+  assert.deepEqual(WL.walkOrder(LADDER, { pin: 'human-window', failures: {}, now, available: noHeaders }), ['baseline']);
+  for (const id of WL.walkOrder(LADDER, { failures: {}, now, available: () => true })) assert.ok(!['human-window', 'human-harvest'].includes(id));
+  assert.equal(WL.autoRungBudget('fingerprint', 3), 3);
+  assert.equal(WL.autoRungBudget('unknown-wall', 3), 1, 'half the automatic budget');
+});
+
+test('learning: a winner counts only under the fingerprint key it won under, and only for 14 days', () => {
+  freshWalls();
+  const set = WR.loadRuleSet();
+  const fp = WL.fingerprintKey(set);
+  const now = Date.now();
+  WR.updateHostState('learn.test', now, (s) => {
+    s.keys['/a/'] = { attempts: [now], failures: {}, winner: { rung: 'gpu', at: now, fp } };
+  });
+  assert.equal(WL.gateFor('https://learn.test/a/x', now, set, fp).winner, 'gpu');
+  assert.equal(WL.gateFor('https://learn.test/a/x', now, set, 'another-key').winner, undefined, 'a new fingerprint key');
+  assert.equal(WL.gateFor('https://learn.test/a/x', now + 14 * DAY, set, fp).winner, undefined, 'expired');
+  // Demote: a winner that walls twice in a row is cleared.
+  WL.recordWall('learn.test', '/a/', now, 'fingerprint', 'gpu', false);
+  assert.equal(WR.readHostState('learn.test', now).state.keys['/a/'].winner.rung, 'gpu', 'one miss keeps it');
+  WL.recordWall('learn.test', '/a/', now + 1, 'fingerprint', 'gpu', false);
+  assert.equal(WR.readHostState('learn.test', now).state.keys['/a/'].winner, undefined, 'two misses clear it');
+  // A changed rules file changes the key.
+  const dir = freshWalls();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'learn.test': { gpu: false } } }));
+  assert.notEqual(WL.fingerprintKey(WR.loadRuleSet()), fp);
+  assert.match(fp, /^[0-9a-f]{16}$/);
+});
+
+// The walk with real renders. The fake site walls any request a browser makes unless
+// a wall-rung browser is up (`serveRung`), or unless a header is sent (`needsHeader`):
+// so which rung read the page is plain from what reached the site.
+test('the ladder walk: promote, start at the winner, demote, budgets, host-headers, no rung browser left behind', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const { fetchUrl } = await import('../dist/tools/web-fetch.js');
+  const { closeBrowser } = await import('../dist/browser.js');
+  const lifetime = await import('../dist/lifetime.js');
+  const rungLive = () => lifetime.trackedBrowsers().some((b) => b.kind === 'wall-rung');
+  let serveRung = true;
+  const reqs = [];
+  const PAGE = `<html><head><title>Item</title></head><body><h1>Item</h1><p>${'Real item text. '.repeat(60)}</p></body></html>`;
+  const WALL = '<html><head><title>Example Store</title></head><body><h1>Access Denied</h1></body></html>';
+  const server = http.createServer((req, res) => {
+    if (req.url === '/favicon.ico') return res.writeHead(404).end();
+    const viaRung = rungLive();
+    reqs.push({ path: req.url, viaRung, header: req.headers['x-wall-test'] });
+    const ok = req.url.startsWith('/hdr/') ? req.headers['x-wall-test'] === '1' : serveRung && viaRung;
+    res.writeHead(ok ? 200 : 403, { 'content-type': 'text/html' }).end(ok ? PAGE : WALL);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  // No display: no window, so only the automatic ladder runs.
+  delete process.env.DISPLAY;
+  delete process.env.WAYLAND_DISPLAY;
+  t.after(async () => {
+    Object.assign(process.env, display);
+    for (const k of Object.keys(display)) if (display[k] === undefined) delete process.env[k];
+    server.close();
+    await closeBrowser();
+  });
+  const ctx = { trust: 'stdio' };
+  const slept = [];
+  const seams = (now, extra = {}) => ({ notify: () => {}, now, sleep: async (ms) => slept.push(ms), rungAvailable: (id) => (id === 'gpu' ? true : undefined), ...extra });
+  const host = new URL(base).host;
+  const since = (i) => reqs.slice(i).filter((r) => r.path !== '/favicon.ico');
+  const t0 = Date.now();
+
+  await t.test('promote: baseline walls, the gpu rung reads; the next fetch starts at gpu; no rung browser is left', async () => {
+    freshWalls();
+    const i = reqs.length;
+    const r = await fetchUrl({ url: `${base}/item/1` }, ctx, undefined, seams(t0));
+    assert.equal(r.fetchStatus, 'ok', r.error);
+    assert.match(r.note, /read on the "gpu" bot-wall correction/);
+    assert.deepEqual(since(i).map((x) => x.viaRung), [false, true], 'baseline, then the rung browser');
+    assert.equal(rungLive(), false, 'the rung browser is closed after the fetch');
+    assert.ok(slept.length >= 1 && slept.every((ms) => ms >= WR.effectiveBudgets(WR.loadRuleSet()).minIntervalMs), `paced: ${slept}`);
+    assert.equal(WR.readHostState(host, t0).state.keys['/item/'].winner.rung, 'gpu');
+    const j = reqs.length;
+    const again = await fetchUrl({ url: `${base}/item/2` }, ctx, undefined, seams(t0 + 1000));
+    assert.equal(again.fetchStatus, 'ok');
+    assert.deepEqual(since(j).map((x) => x.viaRung), [true], 'one render, on the winner');
+    assert.equal(WR.readHostState(host, t0 + 1000).state.keys['/item/'].attempts.length, 1, 'good reads spend no budget');
+  });
+
+  await t.test('a changed fingerprint key: the walk starts at baseline again', async () => {
+    fs.writeFileSync(path.join(process.env.E2E_PROOF_MCP_WALLS, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'other.test': { gpu: false } } }));
+    const i = reqs.length;
+    const r = await fetchUrl({ url: `${base}/item/3` }, ctx, undefined, seams(t0 + 2000));
+    assert.equal(r.fetchStatus, 'ok');
+    assert.deepEqual(since(i).map((x) => x.viaRung), [false, true]);
+  });
+
+  await t.test('demote: a winner walled twice in a row is cleared', async () => {
+    serveRung = false;
+    try {
+      const i = reqs.length;
+      const a = await fetchUrl({ url: `${base}/item/4` }, ctx, undefined, seams(t0 + 3000));
+      assert.equal(a.wallState, 'cooldown', 'no display: the first failed pass rests');
+      assert.deepEqual(since(i).map((x) => x.viaRung), [true], 'the winner only: baseline walled earlier today, so its failure mark rests it');
+      const cool = WR.effectiveBudgets(WR.loadRuleSet()).cooldownMs;
+      const b = await fetchUrl({ url: `${base}/item/5` }, ctx, undefined, seams(t0 + 4000 + cool));
+      assert.equal(b.wallState, 'exhausted');
+      const k = WR.readHostState(host, t0 + 4000 + cool).state.keys['/item/'];
+      assert.equal(k.winner, undefined, 'demoted after two misses');
+      assert.ok(k.failures.gpu, 'and the rung is marked failed');
+    } finally {
+      serveRung = true;
+    }
+  });
+
+  await t.test('budgets: autoRungsPerFetch 0 tries no rung; autoMsPerFetch spent tries no rung', async () => {
+    const dir = freshWalls();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, budgets: { autoRungsPerFetch: 0 } }));
+    let i = reqs.length;
+    const r = await fetchUrl({ url: `${base}/zero/1` }, ctx, undefined, seams(t0));
+    assert.notEqual(r.fetchStatus, 'ok');
+    assert.deepEqual(since(i).map((x) => x.viaRung), [false], 'baseline only');
+    freshWalls();
+    let clock = 0;
+    i = reqs.length;
+    const late = await fetchUrl({ url: `${base}/slow/1` }, ctx, undefined, seams(t0, { tick: () => (clock += 10 * 60_000) }));
+    assert.notEqual(late.fetchStatus, 'ok');
+    assert.deepEqual(since(i).map((x) => x.viaRung), [false], 'the wall-clock budget was spent before the first rung');
+  });
+
+  await t.test('a gpu:false rule and no GPU: the gpu rung never runs', async () => {
+    const dir = freshWalls();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { gpu: false } } }));
+    let i = reqs.length;
+    await fetchUrl({ url: `${base}/nogpu/1` }, ctx, undefined, { notify: () => {}, now: t0, sleep: async () => {} });
+    assert.deepEqual(since(i).map((x) => x.viaRung), [false]);
+    freshWalls();
+    i = reqs.length;
+    await fetchUrl({ url: `${base}/nogpu2/1` }, ctx, undefined, seams(t0, { rungAvailable: () => undefined, tick: undefined }));
+    const { usableGpu, hostGpu } = await import('../dist/stealth.js');
+    const ran = since(i).map((x) => x.viaRung);
+    assert.deepEqual(ran, usableGpu() && !hostGpu() ? [false, true] : [false], 'gpu only where the probe confirms a GPU');
+  });
+
+  await t.test('host-headers: a user rule\'s header reaches only the main-frame navigation on a rung of its own', async () => {
+    const dir = freshWalls();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { paths: [{ match: '/hdr/**', headers: { set: { 'X-Wall-Test': '1' } } }] } } }));
+    const i = reqs.length;
+    const r = await fetchUrl({ url: `${base}/hdr/1` }, ctx, undefined, seams(t0, { rungAvailable: (id) => (id === 'gpu' ? false : undefined) }));
+    assert.equal(r.fetchStatus, 'ok', r.error);
+    assert.match(r.note, /"host-headers"/);
+    assert.deepEqual(since(i).map((x) => [x.viaRung, x.header ?? null]), [[false, null], [true, '1']]);
+    assert.equal(rungLive(), false);
+  });
+});
