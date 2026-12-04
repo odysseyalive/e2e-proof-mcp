@@ -686,6 +686,17 @@
               "file": "scripts/test-stdio-only.mjs"
             }
           ]
+        },
+        {
+          "id": "core.browser-wall-stop",
+          "title": "browser_* navigation to a key web_fetch has stopped for is refused",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-upstream-browser.mjs"
+            }
+          ]
         }
       ]
     }

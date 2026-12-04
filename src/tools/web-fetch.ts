@@ -639,6 +639,20 @@ function policyResult(opts: FetchOptions, source: 'rule' | 'learned' | 'legacy',
 }
 
 /**
+ * What web_fetch returns for a URL whose key it has stopped for (exhausted or policy),
+ * or undefined: the same result fetchUrl's gate gives, from the same builders, so
+ * browser_* navigation (src/index.ts, O9) says it in the same words. Reads the store
+ * only: writes nothing and spends no budget. A `cooldown` is not a stop here.
+ */
+export function stoppedKeyResult(url: string): FetchResult | undefined {
+  const rules = loadRuleSet();
+  const gate = gateFor(url, Date.now(), rules, fingerprintKey(rules));
+  if (gate.kind === 'policy') return policyResult({ url }, gate.source, gate.advice);
+  if (gate.kind === 'exhausted') return exhaustedResult({ url }, gate.exhausted);
+  return undefined;
+}
+
+/**
  * A key whose corrections are all spent (DESIGN §7.3). Built only from what was
  * stored, so every fetch until `until` gets the same bytes, and nothing was sent.
  * Constant server text, with the stored date and enumerated labels only.

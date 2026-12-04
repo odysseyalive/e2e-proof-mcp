@@ -1890,6 +1890,11 @@ try{window.open("${S}/s/popup")}catch(e){}try{window.open("/redir/popup")}catch(
   const sHost = `127.0.0.1:${sSrv.address().port}`;
   const set = WR.loadRuleSet();
   WL.setExhausted(sHost, '/s/', Date.now(), WL.fingerprintKey(set), 'fingerprint', 'attempts-spent');
+  // A plain anonymous read: a saved 127.0.0.1 clearance an earlier test in this file left
+  // would make every read here a clearance read. Set aside, put back after.
+  const clearance = path.join(sessions, 'wall-127.0.0.1.json');
+  const aside = `${clearance}.o9-aside`;
+  if (fs.existsSync(clearance)) fs.renameSync(clearance, aside);
   const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
   // No window may open here: a stop is never a wall.
   delete process.env.DISPLAY;
@@ -1898,6 +1903,7 @@ try{window.open("${S}/s/popup")}catch(e){}try{window.open("/redir/popup")}catch(
     Object.assign(process.env, display);
     for (const k of Object.keys(display)) if (display[k] === undefined) delete process.env[k];
     for (const s of [aSrv, sSrv, oSrv]) s.close();
+    if (fs.existsSync(aside)) fs.renameSync(aside, clearance);
     await closeBrowser();
     freshWalls();
   });

@@ -574,3 +574,100 @@ test('browser_* navigation to a host with a saved clearance is rebound to it (O4
   assert.equal(U.boundAutomatically(), false);
   await client.close();
 });
+
+test('browser_* navigation to a key web_fetch has stopped for (O9): exhausted and policy refused before any request, in web_fetch\'s words; a cooldown, a sibling key and a session the user bound pass; the store is untouched', { skip: !BROWSER_TESTS && 'opt-in: needs a real chrome (PLAYWRIGHT_MCP_TEST_BROWSER=1)' }, async (t) => {
+  freshCache();
+  chromium.launchPersistentContext = realPersistent;
+  chromium.launch = realLaunch;
+  const cwd = process.cwd();
+  process.chdir(fixtures[fixtures.length - 1]);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-o9-nav-'));
+  const prev = { s: process.env.E2E_PROOF_MCP_SESSIONS, w: process.env.E2E_PROOF_MCP_WALLS };
+  process.env.E2E_PROOF_MCP_SESSIONS = path.join(work, 'sessions');
+  process.env.E2E_PROOF_MCP_WALLS = path.join(work, 'walls');
+  fs.mkdirSync(process.env.E2E_PROOF_MCP_SESSIONS, { mode: 0o700 });
+  fs.mkdirSync(process.env.E2E_PROOF_MCP_WALLS, { mode: 0o700 });
+  const { sessionFilePath } = await import('../dist/secrets.js');
+  const { createOutwardServer } = await import('../dist/index.js');
+  const { fetchUrl } = await import('../dist/tools/web-fetch.js');
+  const WL = await import('../dist/wall-ladder.js');
+  const WR = await import('../dist/wall-rules.js');
+  const U = await import('../dist/upstream.js');
+  // The stopped host, counted as raw TCP connections, so anything at all that reached it counts.
+  const hits = [];
+  let conns = 0;
+  const http = await import('node:http');
+  const srv = http.createServer((req, res) => {
+    hits.push(req.url);
+    res.writeHead(200, { 'content-type': 'text/html' }).end(`<title>Page</title><h1>Page ${req.url}</h1>`);
+  });
+  srv.on('connection', () => conns++);
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const host = `127.0.0.1:${srv.address().port}`;
+  const base = `http://${host}`;
+  const { closeBrowser } = await import('../dist/browser.js');
+  t.after(async () => {
+    await U.closeUpstream();
+    await closeBrowser();
+    await new Promise((r) => srv.close(r));
+    process.chdir(cwd);
+    for (const [k, v] of [['E2E_PROOF_MCP_SESSIONS', prev.s], ['E2E_PROOF_MCP_WALLS', prev.w]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(work, { recursive: true, force: true });
+  });
+  // The rules first: a rules edit changes the fingerprint, which re-opens an exhausted key.
+  fs.writeFileSync(WR.userRulesPath(), JSON.stringify({ schema: 1, hosts: { '127.0.0.1': { paths: [{ match: '/p/**', class: 'policy' }] } } }));
+  WL.setExhausted(host, '/s/', Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
+  WL.setCooldown(host, '/c/', Date.now(), Date.now() + 3_600_000, 'challenge');
+  const store = () => [WR.learnedPath(host), WR.userRulesPath()].map((f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null));
+  const before = store();
+  // web_fetch's own results for the same keys: no render, the gate answers.
+  const exhausted = await fetchUrl({ url: `${base}/s/a` }, { trust: 'stdio' });
+  const policy = await fetchUrl({ url: `${base}/p/a` }, { trust: 'stdio' });
+  assert.equal(exhausted.wallState, 'exhausted');
+  assert.equal(policy.wallState, 'policy');
+
+  await U.initUpstream();
+  const server = createOutwardServer(() => U.getUpstream(), (await U.getUpstream().listTools()).tools);
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  const client = new Client({ name: 'o9-test', version: '0' });
+  await client.connect(a);
+  const call = async (name, args) => {
+    const r = await client.callTool({ name, arguments: args });
+    return { isError: Boolean(r.isError), text: (r.content ?? []).map((c) => c.text ?? '').join('\n') };
+  };
+
+  let r = await call('browser_navigate', { url: `${base}/s/a` });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.includes(exhausted.error), 'the exhausted text is web_fetch\'s own');
+  assert.match(r.text, /"wallState":"exhausted"/);
+  r = await call('browser_navigate', { url: `${base}/p/a` });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.includes(policy.error), 'the policy text is web_fetch\'s own');
+  r = await call('browser_tabs', { action: 'new', url: `${base}/s/tab` });
+  assert.equal(r.isError, true, 'a new tab on a stopped key is refused too');
+  assert.ok(r.text.includes(exhausted.error));
+  assert.equal(conns, 0, 'no connection at all reached the stopped host');
+  assert.deepEqual(hits, []);
+
+  // A cooldown is not a stop for browser_* (it is web_fetch's rest, and ends by itself).
+  r = await call('browser_navigate', { url: `${base}/c/a` });
+  assert.equal(r.isError, false, r.text);
+  // Key precision: another path shape on the same host loads.
+  r = await call('browser_navigate', { url: `${base}/o/a` });
+  assert.equal(r.isError, false, r.text);
+  assert.ok(r.text.includes(`Page URL: ${base}/o/a`), r.text);
+  assert.deepEqual(hits.filter((u) => u !== '/favicon.ico'), ['/c/a', '/o/a']);
+
+  // A session the user bound by name passes: that login is what the exhausted text offers.
+  fs.writeFileSync(sessionFilePath('named'), JSON.stringify({ cookies: [], origins: [] }), { mode: 0o600 });
+  await U.bindSession('named');
+  r = await call('browser_navigate', { url: `${base}/s/a` });
+  assert.equal(r.isError, false, r.text);
+  assert.ok(hits.includes('/s/a'), 'the bound session read the stopped key');
+  assert.deepEqual(store(), before, 'the walls store is byte-identical: a refusal writes nothing');
+  await client.close();
+});

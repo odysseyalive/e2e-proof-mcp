@@ -55,7 +55,8 @@ import {
 } from './lifetime.js';
 import { browserQueue, leaseArg, LEASE_PROPERTY, queueLabel } from './queue.js';
 import { startTermLifetime, stopAllTerms } from './tools/term.js';
-import { queueTurn } from './tools/session.js';
+import { queueTurn, WALL_SESSION_PREFIX } from './tools/session.js';
+import { stoppedKeyResult } from './tools/web-fetch.js';
 import { argsRefusal, fileUrlPath } from './file-roots.js';
 import { isLoopbackUrl, loopbackWaitMs, withLoopbackWait } from './loopback-wait.js';
 import { formatSlotStatus, slotStatus, writeWrapperPointer } from './e2e-slot.js';
@@ -739,6 +740,30 @@ export function createOutwardServer(
         if (!guard.ok) {
           return {
             content: [{ type: 'text', text: `Error in ${name}: ${guard.reason}` }],
+            isError: true,
+          };
+        }
+        // The wall stop (O9, the user's "no endless loop"): a URL whose key web_fetch has
+        // stopped for (exhausted or policy, src/wall-ladder.ts gateFor) is not navigated
+        // to by browser_* either, with web_fetch's own result text. Before the queue, the
+        // render slot and the clearance rebind; it reads the store only. A session the
+        // user bound by name passes: that login is what the exhausted text offers. An
+        // unbound browser and an auto-bound `wall-` clearance are held to it. A cooldown
+        // is not refused here: it is web_fetch's own rest between its renders and ends by
+        // itself, while exhausted and policy are where it has called quits.
+        // Only the URL in the arguments is gated (browser_navigate, browser_tabs new):
+        // a redirect, a link click, back/forward, and a navigation by browser_evaluate or
+        // browser_run_code_unsafe are not. Nor are a browser_* page's sub-resources
+        // (engineering-lead, O9): browser_* is the developer's step-by-step test browser,
+        // whose page fidelity is the product, and its loop risk is the agent navigating
+        // again, which this stops.
+        const bound = boundSession();
+        const userBound = bound !== null && !boundAutomatically() && !bound.toLowerCase().startsWith(WALL_SESSION_PREFIX);
+        const stopped = userBound ? undefined : stoppedKeyResult(target);
+        if (stopped) {
+          const meta = { wallState: stopped.wallState, ...(stopped.retryAt ? { retryAt: stopped.retryAt } : {}), ...(stopped.searchQuery ? { searchQuery: stopped.searchQuery } : {}) };
+          return {
+            content: [{ type: 'text', text: `Error in ${name}: ${stopped.error}\n${JSON.stringify(meta)}` }],
             isError: true,
           };
         }
