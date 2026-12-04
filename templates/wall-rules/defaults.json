@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "budgets": {
+    "autoRungsPerFetch": 3,
+    "autoMsPerFetch": 60000,
+    "attemptsPerKeyPerDay": 12,
+    "windowsPerHostPerDay": 2,
+    "cooldownMs": 1800000,
+    "minIntervalMs": 2000
+  },
+  "ladder": ["baseline", "new-headless", "gpu", "solve-profile", "headed-virtual", "human-window", "human-harvest"],
+  "hosts": {}
+}

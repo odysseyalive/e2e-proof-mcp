@@ -121,6 +121,8 @@
         "src/tools/web-fetch.ts",
         "src/extract.ts",
         "src/wall-refusals.ts",
+        "src/wall-rules.ts",
+        "templates/wall-rules/defaults.json",
         "src/render-lane.ts",
         "src/cache.ts"
       ],
@@ -155,6 +157,17 @@
             {
               "runner": "node",
               "file": "scripts/test-web-fetch-wall.mjs"
+            }
+          ]
+        },
+        {
+          "id": "web-fetch.wall-rules",
+          "title": "Bot-wall rules store, budgets and learned state",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-wall-rules.mjs"
             }
           ]
         },
