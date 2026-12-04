@@ -43,6 +43,8 @@ import {
   normDir,
   playwrightRegistryDir,
   profileNameRe,
+  CLOSE_GRACE_MS,
+  killBrowsersOn,
   trackBrowser,
   type BrowserHandle,
 } from './lifetime.js';
@@ -135,6 +137,10 @@ let liveContext: BrowserContext | undefined;
 let liveHandle: BrowserHandle | undefined;
 /** A close in flight: the next launch waits for it, so the profile's lock is free again. */
 let closing: Promise<void> | undefined;
+/** The profile the current launch opened (or is opening): what a close that runs out of time kills on. */
+let launchDir: string | undefined;
+/** Bumped by every close: a launch that finishes after the close of its own generation is discarded. */
+let generation = 0;
 
 /**
  * Fetches using the shared context right now. Counted HERE, not from its pages:
@@ -183,8 +189,20 @@ export async function getStealthContext(): Promise<BrowserContext> {
 }
 
 async function launch(): Promise<BrowserContext> {
+  const gen = generation;
   await closing;
-  const { context, dir } = await launchOnPool(FETCH_POOL, openProfile);
+  const stale = () => gen !== generation;
+  const { context, dir } = await launchOnPool(FETCH_POOL, (d) => {
+    if (stale()) throw new Error('the stealth context was closed while it launched');
+    launchDir = d;
+    return openProfile(d);
+  });
+  if (stale()) {
+    // closeBrowser ran while this launch was in flight and has already let the next one go: this
+    // context belongs to nobody. Close it (bounded, the kill behind it) and fail this caller.
+    await closeWithin(Promise.resolve(context), dir);
+    throw new Error('the stealth context was closed while it launched');
+  }
   liveContext = context;
   // Idle close (src/lifetime.ts): the 2026-11-24 incident's web_fetch profile had
   // sat idle 11+ hours under a session that was still open. Closed after the idle
@@ -470,21 +488,52 @@ export function pace(base = 350, jitterSeed = 0.5): Promise<void> {
 export async function closeBrowser({ keepTemp = false, prune }: { keepTemp?: boolean; prune?: string } = {}): Promise<void> {
   const pending = ctxPromise;
   const handle = liveHandle;
+  const dir = launchDir;
   ctxPromise = undefined;
   liveContext = undefined;
   liveHandle = undefined;
+  launchDir = undefined;
+  generation += 1;
   const done = (async () => {
-    if (pending) await pending.then((ctx) => ctx.close()).catch(() => {});
+    // Bounded (O11): a launch or a close that never settles used to hold `closing`, and with it
+    // every later web_fetch's launch, forever.
+    if (pending && !(await closeWithin(pending, dir))) {
+      // Its Chrome may still be alive: never prune under it, and keep it registered so the
+      // shutdown kill still finds it. The next launch routes around its live lock (selectProfile).
+      log('the stealth browser did not close and could not be confirmed dead — its profile is left as it is');
+      return;
+    }
     handle?.done();
     // Inside `closing`, so the next launch waits for the prune as it waits for the close.
     if (prune) pruneFetchProfile(prune);
-  })();
+  })().catch(() => {});
   closing = done;
   await done;
   if (closing === done) closing = undefined;
   // An idle close keeps the temp fallback: the relaunch takes the first free
   // slot again, and this pid's temp dir is still ours either way.
   if (!keepTemp) dropTempProfile(FETCH_POOL);
+}
+
+/**
+ * Close a context that is launched or launching, for at most CLOSE_GRACE_MS. Past that, kill the
+ * Chrome this process launched on `dir` and wait for it to be gone. True when the browser is closed
+ * or confirmed dead (a launch that failed has nothing left to close); false when it may still be alive.
+ */
+async function closeWithin(context: Promise<BrowserContext>, dir: string | undefined): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const closed = await Promise.race([
+    context.then((ctx) => ctx.close()).then(
+      () => true,
+      () => true,
+    ),
+    new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), CLOSE_GRACE_MS))),
+  ]);
+  clearTimeout(timer);
+  if (closed) return true;
+  log(`the stealth browser did not close within ${CLOSE_GRACE_MS} ms — killing it`);
+  // No dir: the launch never reached Chrome; when it does, its stale generation discards it.
+  return dir === undefined || (await killBrowsersOn(dir));
 }
 
 /** Remove this process's temp fallback profile for `pool`, if one was ever made. */

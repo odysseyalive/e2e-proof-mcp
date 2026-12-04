@@ -338,6 +338,127 @@ test('a closed context is dropped, not handed out again', { skip: !BROWSER_TESTS
   await closeBrowser();
 });
 
+// ── a close that never settles is bounded (O11 item 2) ──────────────────────
+// closeBrowser awaited the pending launch and ctx.close() with no bound, and every later
+// launch awaits that close (`closing`): one that never settled held every web_fetch after it.
+// Now the close gets CLOSE_GRACE_MS; past it the Chrome this process launched on the profile is
+// killed and confirmed gone before the profile is let go.
+
+const { chromium } = await import('playwright');
+const { CLOSE_GRACE_MS, procTable } = await import('../dist/lifetime.js');
+/** The bound, the kill's own grace and its confirmation, with room for a loaded machine. A hang never returns. */
+const CLOSE_RETURNS_MS = 30_000;
+const within = (p, ms) => {
+  let timer;
+  return Promise.race([p.then(() => 'returned'), new Promise((r) => (timer = setTimeout(() => r('hung'), ms)))]).finally(() => clearTimeout(timer));
+};
+async function waitFor(cond, ms, what) {
+  const deadline = Date.now() + ms;
+  while (!cond()) {
+    assert.ok(Date.now() < deadline, what);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+/** Every process (root and helpers) running Chrome on `dir`, from the process table. */
+const chromeOn = (dir) =>
+  [...procTable().values()].filter((p) => (p.argv ?? [p.command ?? '']).join(' ').includes(`--user-data-dir=${dir}`)).map((p) => p.pid);
+/** Alive and not a zombie: a zombie holds no lock and no profile file. */
+function alive(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat[stat.lastIndexOf(')') + 2] !== 'Z';
+  } catch {
+    if (process.platform === 'linux') return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+const killAll = (pids) => {
+  for (const pid of pids)
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* gone */
+    }
+};
+
+test('a launch that never settles: closeBrowser returns within its bound and the next launch is not held behind it', async () => {
+  process.env.XDG_CACHE_HOME = tmp('hunglaunch');
+  const real = chromium.launchPersistentContext;
+  let calls = 0;
+  chromium.launchPersistentContext = () => {
+    calls += 1;
+    return new Promise(() => {});
+  };
+  try {
+    void getStealthContext().catch(() => {});
+    await waitFor(() => calls === 1, 10_000, 'the launch reached Chrome');
+    const t = Date.now();
+    assert.equal(await within(closeBrowser(), CLOSE_RETURNS_MS), 'returned', 'closeBrowser returned');
+    assert.ok(Date.now() - t >= CLOSE_GRACE_MS - 100, 'it gave the close its grace first');
+    void getStealthContext().catch(() => {});
+    await waitFor(() => calls === 2, 10_000, 'the next launch went ahead');
+  } finally {
+    chromium.launchPersistentContext = real;
+    await within(closeBrowser(), CLOSE_RETURNS_MS);
+  }
+});
+
+test('a context whose close never settles: closeBrowser returns, its Chrome is dead first, and the next fetch launches', { skip: !BROWSER_TESTS }, async () => {
+  const cache = tmp('hungclose');
+  process.env.XDG_CACHE_HOME = cache;
+  const dir = path.join(cache, 'e2e-proof-mcp', 'profile');
+  const ctx = await getStealthContext();
+  const pids = chromeOn(dir);
+  try {
+    assert.ok(pids.length > 0, 'its Chrome is up');
+    ctx.close = () => new Promise(() => {});
+    assert.equal(await within(closeBrowser(), CLOSE_RETURNS_MS), 'returned', 'closeBrowser returned');
+    assert.deepEqual(pids.filter(alive), [], 'every process of it was gone before closeBrowser returned');
+    const next = await getStealthContext();
+    assert.notEqual(next, ctx);
+    const page = await next.newPage();
+    await page.close();
+    await closeBrowser();
+  } finally {
+    killAll(pids);
+  }
+});
+
+test('a launch whose Chrome is up but which never settles: closeBrowser kills that Chrome, and the next launch takes the profile', { skip: !BROWSER_TESTS }, async () => {
+  const cache = tmp('hungup');
+  process.env.XDG_CACHE_HOME = cache;
+  const dir = path.join(cache, 'e2e-proof-mcp', 'profile');
+  const real = chromium.launchPersistentContext;
+  let started;
+  chromium.launchPersistentContext = async function (...args) {
+    started = await real.apply(this, args);
+    return new Promise(() => {});
+  };
+  let pids = [];
+  try {
+    void getStealthContext().catch(() => {});
+    await waitFor(() => started !== undefined, 60_000, 'its Chrome started');
+    chromium.launchPersistentContext = real;
+    pids = chromeOn(dir);
+    assert.ok(pids.length > 0, 'its Chrome is up');
+    assert.equal(await within(closeBrowser(), CLOSE_RETURNS_MS), 'returned', 'closeBrowser returned');
+    assert.deepEqual(pids.filter(alive), [], 'every process of it was gone before closeBrowser returned');
+    const next = await getStealthContext();
+    assert.ok(chromeOn(dir).length > 0, 'the next launch is on the same profile: its lock was free');
+    const page = await next.newPage();
+    await page.close();
+    await closeBrowser();
+  } finally {
+    chromium.launchPersistentContext = real;
+    killAll(pids);
+  }
+});
+
 // eBay/Akamai, 2026-11-23: a session earned in headed Chrome was replayed by a
 // context whose Accept-Language, header order, time zone and plugin list each
 // differed from that same browser's own. The disguise must change none of them.

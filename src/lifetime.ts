@@ -579,6 +579,36 @@ export async function killTree(pid: number, start?: number, graceMs = 2_000): Pr
       }
 }
 
+/**
+ * Kill every Chrome this process launched on `userDataDir` (each root's whole tree) and wait until none
+ * of those processes is alive, for at most `boundMs` after the kills. True only when that is confirmed:
+ * the caller may then release the profile (its lock, a prune). False when the process table cannot be
+ * read or a process outlived the bound. A Chrome is ours here as discover() reads it: a direct child of
+ * this process, a root (no --type), on that user-data-dir. Never throws.
+ */
+export async function killBrowsersOn(userDataDir: string, boundMs = CLOSE_GRACE_MS): Promise<boolean> {
+  try {
+    const first = await loadTable();
+    if (!first.ok) return false;
+    const roots = [...first.table.values()].filter((p) => {
+      const dir = p.ppid === process.pid ? chromeRootDir(p) : undefined;
+      return dir !== undefined && samePath(dir, userDataDir);
+    });
+    const tree = roots.flatMap((r) => treeOf(r.pid, first.table));
+    await Promise.all(roots.map((r) => killTree(r.pid, r.start)));
+    const deadline = Date.now() + boundMs;
+    for (;;) {
+      const { ok, table } = await loadTable();
+      if (ok && !tree.some((p) => sameProcess(table, p.pid, p.start))) return true;
+      if (Date.now() >= deadline) return false;
+      if (ok) for (const p of tree) if (sameProcess(table, p.pid, p.start)) signalTree(p.pid, 'SIGKILL', table);
+      await sleep(100);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /** SIGKILL every browser this server still has a pid for, and every Chrome child it launched. Sync. */
 function killEverythingNow(): void {
   if (PLATFORM === 'other') return;
