@@ -212,13 +212,13 @@ export async function fetchUrl(
   // no gate and writes no learned state: the learned state is the anonymous
   // read's, and a login is exactly what the exhausted and policy advice offer.
   if (opts.session && !opts.session.toLowerCase().startsWith(WALL_SESSION_PREFIX)) {
-    return fetchOnce(opts, sessionWallAdvice(opts.session, wall, trusted && canShowWindow()), ctx);
+    return guardedOnce(opts, sessionWallAdvice(opts.session, wall, trusted && canShowWindow()), ctx);
   }
   const key = wallKeyOf(opts.url);
   // Past here `opts.session` can only be a `wall-<host>` clearance. Read by name it
   // still passes the gate below (an exhausted or policy key sends nothing, whoever
   // asks: the user's "no endless loop"), then gets one plain read: no ladder, no window.
-  if (!wall || !key || (!trusted && !opts.session)) return fetchOnce(opts, undefined, ctx);
+  if (!wall || !key || (!trusted && !opts.session)) return guardedOnce(opts, undefined, ctx);
 
   const now = () => seams.now ?? Date.now();
   // The store key carries a non-default port (wallKeyOf); the window, its notice and
@@ -263,7 +263,7 @@ export async function fetchUrl(
   };
   // Every top-level hop of every render below is watched too (O8, O10): a render whose main
   // frame goes to a key web_fetch has stopped for (exhausted, policy, cooldown) is stopped at
-  // its first request there (1 request in practice; at most 3 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops), the landing is recorded for that key (recordLanding,
+  // its first request there (1 request in practice; at most 4 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops), the landing is recorded for that key (recordLanding,
   // no budget spent) and its own result is returned. Nothing is paused to do it (the user's
   // "check after, not before": a paused hop leaves in a non-native header order). The asked
   // key itself passed the gate above.
@@ -1190,7 +1190,7 @@ interface RungLaunch {
  * render (each redirect hop, a script or meta navigation), the first included; a result
  * means "stop the render here". The first stop is kept in `hit`. Watched, not paused
  * (watchHops): the request it judges has usually been sent, and the stop lands about one
- * round trip later: 1 request in practice; at most 3 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops
+ * round trip later: 1 request in practice; at most 4 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops
  * (measured, botwall-o10 OUTPUT-S1b: a key answering in 0-10 ms got 2-3 requests in some runs,
  * from 20 ms up always 1).
  */
@@ -1212,13 +1212,45 @@ export function redirectStoppedResult(opts: FetchOptions, g: Exclude<Gate, { kin
   const state = g.kind === 'exhausted' ? 'given up on (exhausted)' : g.kind === 'policy' ? 'a refusal policy for' : 'resting';
   const error =
     `The page redirected to a host and kind of path web_fetch has ${g.kind === 'cooldown' ? 'paused' : 'stopped'} for ` +
-    `(${state}${until !== undefined ? ` until ${new Date(until).toISOString()}` : ''}). The render stopped at the first request there: 1 request in practice; at most 3 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops. That ` +
+    `(${state}${until !== undefined ? ` until ${new Date(until).toISOString()}` : ''}). The render stopped at the first request there: 1 request in practice; at most 4 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops. That ` +
     'host is not named here because a page chose it; wall_rules({action: "list"}) shows it. ' +
     (g.kind === 'exhausted'
       ? 'Before you ask the user for a bug report you MUST run your own web search on that wall and read the top results ' +
         'with web_fetch, then call wall_report({host, findings}) with that host.'
       : 'Do not retry this URL before then.');
   return quietResult(opts, error, { wallState: g.kind, ...(until !== undefined ? { retryAt: new Date(until).toISOString() } : {}) });
+}
+
+/**
+ * A read outside fetchUrl's ladder (a caller-named session, a caller with no stdio trust, a
+ * URL with no key): no gate on the asked URL, by design (D1), but its main-frame hops are
+ * watched like every other render's (security O10 F1: a session read redirected onto an
+ * exhausted key came back `ok`, its cookie written into the session, and an in-key chain
+ * got 19 requests). A hop onto a key the stop guard stops (exhausted, policy) ends the read
+ * with that key's result; only the asked URL's exact path is exempt, as the guard's own
+ * allow entry. A resting key is not stopped here (the guard does not stop it either), and
+ * nothing is written to the store: this read keeps no learned state.
+ */
+function guardedOnce(opts: FetchOptions, wallAdvice: string | undefined, ctx?: ToolContext): Promise<FetchResult> {
+  let askedPath: string | undefined;
+  let askedHost: string | undefined;
+  try {
+    const u = new URL(canonicalUrl(opts.url));
+    askedPath = u.pathname;
+    askedHost = wallKeyOf(u.href)?.host;
+  } catch {
+    /* no URL: nothing exempt */
+  }
+  const hops: HopStop = {
+    judge: (hop) => {
+      const k = wallKeyOf(hop.href);
+      if (!k || (k.host === askedHost && hop.pathname === askedPath)) return undefined;
+      const set = loadRuleSet();
+      const g = gateFor(hop.href, Date.now(), set, fingerprintKey(set));
+      return g.kind === 'exhausted' || g.kind === 'policy' ? redirectStoppedResult(opts, g) : undefined;
+    },
+  };
+  return fetchOnce(opts, wallAdvice, ctx, undefined, hops).then((r) => hops.hit ?? r);
 }
 
 async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch, stop?: HopStop): Promise<FetchResult> {
@@ -1760,7 +1792,7 @@ async function holdRequests(page: Page, refuse: (hop: URL, kind: 'main' | 'frame
  * first stopped hop has usually been sent by then; the page is then stopped at once: script
  * off, every further request of it blocked (Network.setBlockedURLs, offline emulation),
  * loading stopped, and left for about:blank. The stop reaches Chrome about one round trip
- * after the hop: 1 request in practice; at most 3 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops. Measured (botwall-o10 OUTPUT-S1b, 20
+ * after the hop: 1 request in practice; at most 4 measured when the blocked server answers within ~10 ms (in-key redirect chain); never loops. Measured (botwall-o10 OUTPUT-S1b, 20
  * runs each): a key answering in 0 ms got its in-key redirect hop in 17-19 runs and, without
  * the stop guard's block list, the landed page's first sub-resources in 10-20%; at 2-10 ms
  * the in-key hop still in 6; from 20 ms up always 1. A hop that cannot be judged stops the render.

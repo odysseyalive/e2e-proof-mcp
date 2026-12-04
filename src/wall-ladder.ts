@@ -34,7 +34,9 @@ import {
   emptyKeyState,
   learnedDir,
   learnedPath,
+  addLanding,
   readHostState,
+  readLandings,
   rulesHash,
   takeAttempt,
   takeWindow,
@@ -193,7 +195,8 @@ export function reserveRender(host: string, shape: string, now: number, cap: num
  * A redirect of some render landed on a key already stopped (O10, the user's "check after,
  * not before"): recorded for wall_rules list (`landings`), and nothing else. The user's
  * decision: it spends no budget, and it never touches `attempts`, the `until`, the cooldown
- * or the class, so another site's pages can never extend or re-trigger a key's stop. Only a
+ * or the class, so another site's pages can never extend or re-trigger a key's stop. Kept in
+ * its own file (wall-rules.ts landingsPath), never the learned one an older server reads. Only a
  * key the learned store already holds gets the record (an exhausted, learned policy or
  * cooldown key; a policy from a wall rule or a legacy record has no learned key): no file
  * and no key is created.
@@ -201,18 +204,13 @@ export function reserveRender(host: string, shape: string, now: number, cap: num
 export function recordLanding(url: string, g: Gate, now: number): void {
   if (g.kind === 'open' || (g.kind === 'policy' && g.source !== 'learned')) return;
   const key = wallKeyOf(url);
-  if (!key || !fs.existsSync(learnedPath(key.host))) return;
+  if (!key) return;
+  const read = readHostState(key.host, now, WALL_VENDOR_LABELS);
+  if (read.corrupt) return;
+  // A learned policy may be held under the wider policy shape (gateFor reads it first).
   const ps = g.kind === 'policy' ? policyShape(url) : undefined;
-  updateHostState(
-    key.host,
-    now,
-    (s) => {
-      // A learned policy may be held under the wider policy shape (gateFor reads it first).
-      const k = s.keys[ps && s.keys[ps]?.policy ? ps : key.shape];
-      if (k) (k.landings ??= []).push(now);
-    },
-    WALL_VENDOR_LABELS,
-  );
+  const shape = ps && read.state.keys[ps]?.policy ? ps : key.shape;
+  if (Object.hasOwn(read.state.keys, shape)) addLanding(key.host, shape, now);
 }
 
 /**
@@ -695,7 +693,7 @@ export interface WallHostRow {
 }
 
 /** One key's state now: labels, counts and times only. */
-export function keyRow(shape: string, k: KeyState, now: number): WallKeyRow {
+export function keyRow(shape: string, k: KeyState, now: number, landings: number[] = []): WallKeyRow {
   const iso = (t: number) => new Date(t).toISOString();
   let state: KeyStateLabel = 'open';
   let until: number | undefined;
@@ -711,7 +709,7 @@ export function keyRow(shape: string, k: KeyState, now: number): WallKeyRow {
     ...(k.pin ? { pin: k.pin } : {}),
     failed: (Object.entries(k.failures) as [RungId, number][]).filter(([, at]) => now - at < DAY_MS).map(([r]) => r),
     renders24h: k.attempts.filter((t) => now - t < DAY_MS).length,
-    ...(k.landings?.some((t) => now - t < DAY_MS) ? { landings24h: k.landings.filter((t) => now - t < DAY_MS).length } : {}),
+    ...(landings.some((t) => now - t < DAY_MS) ? { landings24h: landings.filter((t) => now - t < DAY_MS).length } : {}),
   };
 }
 
@@ -727,12 +725,13 @@ export function wallHost(host: string, now: number): WallHostRow | undefined {
   const read = readHostState(host, now, WALL_VENDOR_LABELS);
   if (read.corrupt) return undefined;
   const s = read.state;
+  const landed = readLandings(host, now);
   return {
     host: hostOfFile(path.basename(learnedPath(host))),
     disabled: s.disabled !== undefined,
     windows24h: s.windows.filter((t) => now - t < DAY_MS).length,
     identity: s.identity !== undefined,
-    keys: Object.entries(s.keys).map(([shape, k]) => keyRow(shape, k, now)),
+    keys: Object.entries(s.keys).map(([shape, k]) => keyRow(shape, k, now, landed[shape])),
   };
 }
 
@@ -748,12 +747,14 @@ export function wallHosts(now: number): WallHostRow[] {
   for (const f of files.sort()) {
     const read = readStateFile(path.join(learnedDir(), f));
     if (!read) continue;
+    // A host kept only as a hash has no name to find its landings by: shown without them.
+    const landed = f.startsWith('_h-') ? {} : readLandings(hostOfFile(f), now);
     rows.push({
       host: hostOfFile(f),
       disabled: read.disabled !== undefined,
       windows24h: read.windows.filter((t) => now - t < DAY_MS).length,
       identity: read.identity !== undefined,
-      keys: Object.entries(read.keys).map(([shape, k]) => keyRow(shape, k, now)),
+      keys: Object.entries(read.keys).map(([shape, k]) => keyRow(shape, k, now, landed[shape])),
     });
   }
   return rows;

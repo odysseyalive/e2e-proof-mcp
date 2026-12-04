@@ -559,12 +559,6 @@ export interface KeyState {
    * as it keeps the rate limit itself.
    */
   rateStreak?: RateStreak;
-  /**
-   * When a redirect of some other page's render landed on this key while it was stopped
-   * (O10; src/wall-ladder.ts recordLanding): a record for wall_rules list only. It spends no
-   * budget, and nothing reads it to decide (rolling 24 h, as `attempts`).
-   */
-  landings?: number[];
 }
 
 export interface RateStreak {
@@ -613,7 +607,7 @@ function checkStamps(v: unknown, where: string): number[] {
 
 function checkKeyState(v: unknown, where: string, vendors: readonly string[]): KeyState {
   need(isObj(v), where);
-  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin', 'rateStreak', 'landings'], where);
+  onlyKeys(v, ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin', 'rateStreak'], where);
   const out: KeyState = { attempts: checkStamps(v.attempts, `${where}.attempts`), failures: {} };
   need(isObj(v.failures), `${where}.failures`);
   for (const [rung, at] of Object.entries(v.failures)) {
@@ -673,7 +667,6 @@ function checkKeyState(v: unknown, where: string, vendors: readonly string[]): K
     need(isObj(r) && Object.keys(r).length === 3 && isInt(r.count) && r.count >= 1 && r.count < 100 && isTime(r.lastAt) && isTime(r.lastUntil) && r.lastUntil >= r.lastAt, `${where}.rateStreak`);
     out.rateStreak = { count: r.count, lastAt: r.lastAt, lastUntil: r.lastUntil };
   }
-  if (v.landings !== undefined) out.landings = checkStamps(v.landings, `${where}.landings`);
   return out;
 }
 
@@ -784,10 +777,6 @@ export function pruneHostState(s: HostState, now: number): void {
   const live: [string, KeyState, number][] = [];
   for (const [shape, k] of Object.entries(s.keys)) {
     k.attempts = recent(k.attempts);
-    if (k.landings) {
-      k.landings = recent(k.landings);
-      if (!k.landings.length) delete k.landings;
-    }
     for (const [rung, at] of Object.entries(k.failures)) if (now - (at as number) >= DAY_MS) delete k.failures[rung as RungId];
     if (k.winner && now - k.winner.at >= 14 * DAY_MS) {
       delete k.winner;
@@ -1014,6 +1003,52 @@ export function takeWindowMarker(host: string, now: number, windowMs: number): W
     if (seen.text !== undefined) breakStale(file, seen.text);
   }
   return { taken: false };
+}
+
+/**
+ * Redirect landings (O10; src/wall-ladder.ts recordLanding): a record for wall_rules list
+ * only, kept OUT of the learned file on purpose. A server built before it (887680c) reads
+ * the learned file strictly, and an unknown field there made it read the whole file as
+ * corrupt and render the stopped key unreserved (measured, botwall-o10 OUTPUT-F1, F3). Old
+ * builds read only `learned/` and `rules.json`, so `landings/<host file>` is never theirs.
+ * `{ "<shape>": [stamps] }`, rolling 24 h, bounded like the learned file's stamps.
+ */
+export function landingsPath(host: string): string {
+  return path.join(wallsDir(), 'landings', hostFileName(host));
+}
+
+/** A host's landings, by shape, within the rolling day. Anything unreadable or malformed is none. */
+export function readLandings(host: string, now: number): Record<string, number[]> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(landingsPath(host), 'utf8'));
+  } catch {
+    return {};
+  }
+  const out: Record<string, number[]> = {};
+  if (!isObj(raw)) return out;
+  for (const [shape, v] of Object.entries(raw).slice(0, MAX_KEYS)) {
+    if (Array.isArray(v)) out[shape] = v.filter((t): t is number => isTime(t) && now - t < DAY_MS && t <= now + DAY_MS).slice(-MAX_STAMPS);
+  }
+  return out;
+}
+
+/** Add one landing for a host's shape. Best effort, never throws: a lost record changes no decision. */
+export function addLanding(host: string, shape: string, now: number): void {
+  const file = landingsPath(host);
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    ownerOnlyDir(wallsDir());
+    ownerOnlyDir(path.dirname(file));
+    const all = readLandings(host, now);
+    all[shape] = [...(all[shape] ?? []), now].slice(-MAX_STAMPS);
+    const kept = Object.fromEntries(Object.entries(all).filter(([, v]) => v.length).slice(-MAX_KEYS));
+    fs.writeFileSync(tmp, JSON.stringify(kept), { mode: 0o600, flag: 'wx' });
+    ownerOnlyFile(tmp);
+    fs.renameSync(tmp, file);
+  } catch {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 function writeHostState(host: string, state: HostState): boolean {

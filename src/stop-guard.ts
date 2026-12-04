@@ -19,22 +19,23 @@
  *
  * Accepted gaps, each measured (botwall-o10 OUTPUT-S1c.md; the user's REQUEST item 2: "Where
  * it can't cover a class, accept and document the gap rather than re-enabling Fetch"):
- *  - Each of these reached an exhausted key with 1 request per render, never a loop (the
- *    O9 test site, read of /all): a same-site frame's document and a popup's page, direct or
- *    through a redirect (navigations, which setBlockedURLs never blocks; the popup is closed
- *    as it opens, too late for its first request); a dedicated worker's requests, direct or
- *    through a redirect, and a service worker's install fetch (their targets answered
- *    Network.enable and setBlockedURLs and still sent them); a keepalive fetch a pagehide
- *    handler sends as the page is left (script off first does not stop it, nor did offline
- *    emulation). The main frame's own navigation is fetchUrl's hop watch's: the render stops
- *    at the first request there.
+ *  - Each of these reaches a stopped key as often as the page asks for it during that render,
+ *    and never beyond the render: no further render of a stopped key is ever made (the gate
+ *    and the hop watch end it). Measured once each on the O9 test page (a read of /all):
+ *    a same-site frame's document and a popup's page, direct or through a redirect
+ *    (navigations, which setBlockedURLs never blocks; the popup is closed as it opens, too
+ *    late for its first request); a dedicated worker's requests, direct or through a
+ *    redirect, and a service worker's install fetch (their targets answered Network.enable
+ *    and setBlockedURLs and still sent them); a keepalive fetch a pagehide handler sends as
+ *    the page is left (script off first does not stop it, nor did offline emulation). The
+ *    main frame's own navigation is fetchUrl's hop watch's: the render stops at the first
+ *    request there.
  *  - Patterns match the URL as Chrome sends it and cannot ignore letter case (this Chrome's
- *    urlPatterns rejects regexp groups). gateFor lowercases a path shape and drops empty
- *    segments, so `/S/x` and `//s/x` for a stopped `/s/` key are not blocked; nor is a
- *    percent-encoded `/%73/x`: gateFor decodes it (keyPath, O10 S3), so the main frame's
- *    hop watch stops a navigation there, but a pattern would need every encoded spelling
- *    of every character (2^n per segment, and no regexp groups). Each such sub-request is
- *    sent once, as the page asks for it, never in a loop.
+ *    urlPatterns rejects regexp groups). gateFor lowercases a key's first segment and drops
+ *    empty segments, and decodes unreserved `%xx` (keyPath), so the hop watch stops a main
+ *    frame's `/S/x`, `//s/x` and `/%73/x` for a stopped `/s/` key; only a rule glob keeps
+ *    case. A sub-request so spelled is not blocked: a pattern would need every spelling (2^n
+ *    per segment). It is sent as often as the page asks during that render, never beyond it.
  *  - A host kept only as a hash (an IPv6 literal, a name that is not a plain DNS name) has
  *    no pattern.
  *  - A page's WebSocket, a bare TCP preconnect, a shared worker's own requests (as before).

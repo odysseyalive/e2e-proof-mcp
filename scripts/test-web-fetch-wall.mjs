@@ -1943,6 +1943,14 @@ test('O10: recordLanding records a landing for wall_rules list only: no budget, 
   assert.equal(st.attempts.length, 0, 'no budget spent');
   assert.equal(st.cooldownUntil, until, 'the rest is not moved');
   assert.equal(st.lastClass, 'fingerprint', 'the class is not touched');
+  // Security O10 F3: never in the learned file. A server built before landings (887680c)
+  // reads that file strictly; an unknown field made it corrupt there, and that build then
+  // rendered the stopped key (measured, OUTPUT-F1). The learned key holds only the fields
+  // 887680c knows, and the landings live in their own file.
+  const OLD_KEY_FIELDS = ['attempts', 'failures', 'winner', 'winnerMisses', 'cooldownUntil', 'policy', 'exhausted', 'lastClass', 'failedPassAt', 'lastStatus', 'cfMitigated', 'pin', 'rateStreak'];
+  const learned = JSON.parse(fs.readFileSync(WR.learnedPath(k.host), 'utf8'));
+  for (const key of Object.values(learned.keys)) for (const f of Object.keys(key)) assert.ok(OLD_KEY_FIELDS.includes(f), `learned file field ${f} is one 887680c reads`);
+  assert.ok(fs.existsSync(WR.landingsPath(k.host)), 'the landings are in their own file');
   // Visible in wall_rules list (wallHosts rows).
   const row = WL.wallHosts(now + N).find((h) => h.host === k.host).keys.find((x) => x.shape === k.shape);
   assert.equal(row.landings24h, N);
@@ -1952,15 +1960,19 @@ test('O10: recordLanding records a landing for wall_rules list only: no budget, 
 
 /**
  * O10 bound (the user's decision): a redirect onto a stopped or resting key is stopped at
- * the first request there; 1 request in practice; at most 3 measured when the blocked
- * server answers within ~10 ms (in-key redirect chain); never loops. Measured over 20 runs
- * each (botwall-o10 OUTPUT-S1b): at 0 ms a page with sub-resources got 1-3 and an in-key
- * redirect 2 in most runs; at 2-10 ms an in-key redirect still 2 in 6 of 20; from 20 ms up
+ * the first request there; 1 request in practice; at most 4 measured when the blocked
+ * server answers within ~10 ms (in-key redirect chain); never loops. Measured (botwall-o10
+ * OUTPUT-S1b, OUTPUT-F1): at 0 ms a page with sub-resources got 1-3 and an in-key redirect
+ * 2 in most runs, once 4 (two hops and two sub-resources); a 0 ms endless chain, 50 runs on
+ * each key kind, at most 3; at 2-10 ms an in-key redirect still 2 in 6 of 20; from 20 ms up
  * always 1. Asserted here where it is deterministic: a key answering after 50 ms gets
  * exactly 1. One server, two host names: the asked page on 127.0.0.1, the key on localhost;
  * every request whose Host is localhost is counted (a favicon included), read after the
  * slow answer.
  */
+/** The most requests any 0 ms in-key redirect chain reached a stopped or resting key, over every measurement (OUTPUT-F1). */
+const BOUND_N = 4;
+
 async function boundSite(t) {
   freshWalls();
   const box = { hits: [] };
@@ -2015,14 +2027,17 @@ for (const kind of ['cooldown', 'exhausted']) {
   });
 }
 
-test('O10: an endless redirect chain inside a resting key answering at once: at most 3 requests, and the render stops (never loops)', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
-  const { k, read } = await boundSite(t);
-  WL.setCooldown(k.host, k.shape, Date.now(), Date.now() + 3_600_000, 'fingerprint');
-  const { r, hits } = await read('a-loop', 0);
-  assert.equal(r.wallState, 'cooldown', 'that key\'s own result');
-  assert.ok(hits.length >= 1 && hits.length <= 3, `at most 3 requests (got ${hits.length}: ${hits.join(' ')})`);
-  t.diagnostic(`requests to the key: ${hits.length}`);
-});
+for (const kind of ['cooldown', 'exhausted']) {
+  test(`O10: an endless redirect chain inside a${kind === 'exhausted' ? 'n exhausted' : ' resting'} key answering at once: at most BOUND_N requests, and the render stops (never loops)`, { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+    const { k, read } = await boundSite(t);
+    if (kind === 'exhausted') WL.setExhausted(k.host, k.shape, Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
+    else WL.setCooldown(k.host, k.shape, Date.now(), Date.now() + 3_600_000, 'fingerprint');
+    const { r, hits } = await read('a-loop', 0);
+    assert.equal(r.wallState, kind, 'that key\'s own result');
+    assert.ok(hits.length >= 1 && hits.length <= BOUND_N, `at most ${BOUND_N} requests (got ${hits.length}: ${hits.join(' ')})`);
+    t.diagnostic(`requests to the key: ${hits.length}`);
+  });
+}
 
 /**
  * O9 (the user's "no endless loop"): a key web_fetch has stopped for (exhausted, policy)
@@ -2146,7 +2161,8 @@ try{window.open("${S}/s/popup")}catch(e){}try{window.open("/redir/popup")}catch(
 
 /**
  * O10 S1c accepted gaps (measured; src/stop-guard.ts header): with no Fetch and no route,
- * these reach a stopped key, each at most once per render, never in a loop: a same-site
+ * these reach a stopped key as often as the page asks during that render, and never beyond
+ * the render (security O10 F2). This test page asks once for each, so once is asserted: a same-site
  * frame's document and a popup's page (navigations, which a block list never blocks), a
  * dedicated worker's requests and a service worker's install fetch (their targets' block
  * lists do not hold them), and a keepalive fetch sent as the page is left.
@@ -2524,6 +2540,56 @@ test('O10 S3: a percent-encoded path is requested exactly as asked', { skip: !BR
   const r = await fetchUrl({ url: `http://127.0.0.1:${srv.address().port}/r/%70rivate/x%2Fy/` }, { trust: 'stdio' });
   assert.equal(r.fetchStatus, 'ok', r.error);
   assert.ok(seen.includes('/r/%70rivate/x%2Fy'), `requested as asked (canonicalUrl drops only the trailing slash): ${seen.join(' ')}`);
+});
+
+/**
+ * Security O10 F1: a caller-named session read (and any read outside the ladder) has its
+ * main-frame hops watched too. A redirect onto a stopped key on another host ends the read
+ * with that key's result: the landed page is never returned, cached, or written into the
+ * session's jar; an endless redirect chain inside that key stops.
+ */
+test('O10 F1: a session read redirected onto a stopped key ends with that key\'s result, writes nothing to the session, caches nothing; an in-key chain stops', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  freshWalls();
+  const hitsB = [];
+  const B = http.createServer((req, res) => {
+    hitsB.push(req.url);
+    if (req.url.startsWith('/s/chain/')) return res.writeHead(302, { location: `/s/chain/${Number(req.url.split('/').pop()) + 1}` }).end();
+    res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'fromB=1; Path=/' });
+    res.end(`<html><head><title>B</title></head><body><h1>STOPPED KEY PAGE</h1><p>${'Words on the stopped key page. '.repeat(40)}</p></body></html>`);
+  });
+  await new Promise((r) => B.listen(0, '127.0.0.1', r));
+  const pB = B.address().port;
+  // The asked host is localhost, so B (127.0.0.1) is another host and another site.
+  const A = http.createServer((req, res) => {
+    const to = { '/go': `http://127.0.0.1:${pB}/s/x`, '/go-chain': `http://127.0.0.1:${pB}/s/chain/0` }[req.url.split('?')[0]];
+    res.writeHead(to ? 302 : 404, to ? { location: to } : {}).end();
+  });
+  await new Promise((r) => A.listen(0, '127.0.0.1', r));
+  const pA = A.address().port;
+  t.after(async () => {
+    A.close();
+    B.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  WL.setExhausted(`127.0.0.1:${pB}`, '/s/', Date.now(), WL.fingerprintKey(WR.loadRuleSet()), 'fingerprint', 'attempts-spent');
+  const sess = path.join(sessions, 'f1sess.json');
+  fs.writeFileSync(sess, JSON.stringify({ cookies: [{ name: 'own', value: '1', domain: 'localhost', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }), { mode: 0o600 });
+  const settle = () => new Promise((r) => setTimeout(r, 500));
+  for (const round of [1, 2]) {
+    hitsB.length = 0;
+    const r = await fetchUrl({ url: `http://localhost:${pA}/go`, session: 'f1sess' }, { trust: 'stdio' });
+    await settle();
+    assert.equal(r.wallState, 'exhausted', `round ${round}: that key's own result (${r.fetchStatus}: ${r.error})`);
+    assert.doesNotMatch(r.text ?? '', /STOPPED KEY PAGE/, 'the landed page is never returned');
+    assert.ok(hitsB.filter((u) => u.startsWith('/s/')).length <= 1, `round ${round}: the render stopped at the first request there (${hitsB.join(' ')})`);
+  }
+  assert.doesNotMatch(fs.readFileSync(sess, 'utf8'), /fromB/, 'nothing from the landed page is written into the session');
+  hitsB.length = 0;
+  const c = await fetchUrl({ url: `http://localhost:${pA}/go-chain`, session: 'f1sess' }, { trust: 'stdio' });
+  await settle();
+  assert.equal(c.wallState, 'exhausted', `the chain ends with that key's result (${c.fetchStatus}: ${c.error})`);
+  assert.ok(hitsB.length >= 1 && hitsB.length <= BOUND_N, `an endless chain inside the key stops (got ${hitsB.length}: ${hitsB.join(' ')})`);
 });
 
 test('O9: anyStopped is true whenever a policy wall rule exists (host-wide or a path), with no until, and false with none', async () => {
