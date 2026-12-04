@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 
 import { WALL_VENDOR_LABELS } from './extract.js';
 import { BROWSER_CHANNEL, CHROME_MAJOR } from './stealth.js';
-import { canonicalHost, legacyRefusalAt, REFUSAL_TTL_MS, refusalKey, type RefusalKey } from './wall-refusals.js';
+import { canonicalHost, keyPath, legacyRefusalAt, REFUSAL_TTL_MS, refusalKey, type RefusalKey } from './wall-refusals.js';
 import {
   DAY_MS,
   HUMAN_RUNGS,
@@ -124,7 +124,7 @@ export function policyShape(url: string): string | undefined {
   const key = refusalKey(url);
   if (!key) return undefined;
   if (key.shape.startsWith('*.') || key.shape === '/') return key.shape;
-  const segs = new URL(url).pathname.split('/').filter(Boolean);
+  const segs = keyPath(new URL(url).pathname).split('/').filter(Boolean);
   const second = segs[1]?.toLowerCase().slice(0, 64);
   return second && segs.length >= 2 ? `${key.shape}${second}/` : key.shape;
 }

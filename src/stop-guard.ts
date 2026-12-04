@@ -31,8 +31,10 @@
  *  - Patterns match the URL as Chrome sends it and cannot ignore letter case (this Chrome's
  *    urlPatterns rejects regexp groups). gateFor lowercases a path shape and drops empty
  *    segments, so `/S/x` and `//s/x` for a stopped `/s/` key are not blocked; nor is a
- *    percent-encoded `/%73/x` (S3 decodes for gateFor). Each such request is sent once, as
- *    the page asks for it, never in a loop.
+ *    percent-encoded `/%73/x`: gateFor decodes it (keyPath, O10 S3), so the main frame's
+ *    hop watch stops a navigation there, but a pattern would need every encoded spelling
+ *    of every character (2^n per segment, and no regexp groups). Each such sub-request is
+ *    sent once, as the page asks for it, never in a loop.
  *  - A host kept only as a hash (an IPv6 literal, a name that is not a plain DNS name) has
  *    no pattern.
  *  - A page's WebSocket, a bare TCP preconnect, a shared worker's own requests (as before).

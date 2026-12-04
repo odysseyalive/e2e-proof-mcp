@@ -1143,8 +1143,17 @@ function canShowWindow(): boolean {
   return process.platform !== 'linux' || Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
 }
 
+/**
+ * A copy of `r` with `note` added, carrying its wall marks (`walled`, `wallMeta`): a wall
+ * with a note is still a wall of its key (O10 S3: the "had not finished loading" note
+ * dropped them, so a wall that never finished loading was never counted).
+ */
 function withNote(r: FetchResult, note: string): FetchResult {
-  return { ...r, note: r.note ? `${r.note}; ${note}` : note };
+  const out = { ...r, note: r.note ? `${r.note}; ${note}` : note };
+  if (walled.has(r)) walled.add(out);
+  const meta = wallMeta.get(r);
+  if (meta) wallMeta.set(out, meta);
+  return out;
 }
 
 /**
@@ -1219,12 +1228,8 @@ async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolCont
   // ctx: a cancelled fetch leaves the render queue, and a long wait heartbeats.
   const { value, note } = await withRender('web_fetch', () => renderOnce(opts, wallAdvice, launch, stop), { signal: ctx?.signal, progress: ctx?.progress });
   if (!note) return value;
-  // A copy, so the cached result does not carry this call's wait; still walled if it was.
-  const out = withNote(value, note);
-  if (walled.has(value)) walled.add(out);
-  const meta = wallMeta.get(value);
-  if (meta) wallMeta.set(out, meta);
-  return out;
+  // A copy, so the cached result does not carry this call's wait; still walled if it was (withNote).
+  return withNote(value, note);
 }
 
 /**
@@ -1465,13 +1470,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     // A key wrongly blamed that way ends in the exhausted result and its bug report,
     // which is the user's stated end of a loop.
     const stopped = stopGuard?.changed() ?? 0;
-    if (stopped) {
-      const before = result;
-      result = withNote(result, stoppedNote(stopped));
-      if (walled.has(before)) walled.add(result);
-      const meta = wallMeta.get(before);
-      if (meta) wallMeta.set(result, meta);
-    }
+    if (stopped) result = withNote(result, stoppedNote(stopped));
     // A script or meta navigation onto a stopped key after the page committed: still never kept.
     if (hopWatch?.hit()) return stoppedHopResult(url, stop, opts);
     keepJar = jarWorthKeeping(result.fetchStatus) && (classified === undefined || jarWorthKeeping(classified));

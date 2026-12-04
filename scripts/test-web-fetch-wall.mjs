@@ -2395,7 +2395,7 @@ test('O10: stoppedPatterns covers every URL gateFor stops (property over a URL s
   const [upper, dbl, pct] = await matches(['http://stop.test:8080/S/x', 'http://stop.test:8080//s/x', 'http://stop.test:8080/%73/x']);
   assert.ok(stopped('http://stop.test:8080/S/x') && !upper, 'named miss: gateFor lowercases the shape, a pattern cannot');
   assert.ok(stopped('http://stop.test:8080//s/x') && !dbl, 'named miss: a doubled slash');
-  assert.equal(pct, false, 'named miss: a percent-encoded path is matched as sent');
+  assert.ok(stopped('http://stop.test:8080/%73/x') && !pct, 'named miss: gateFor decodes %73 (O10 S3), a pattern matches the URL as sent');
   // A named over-block: a /s/ key's pattern also covers /s/x.json, whose own key is *.json.
   const [over] = await matches(['http://stop.test:8080/s/x.json']);
   assert.ok(!stopped('http://stop.test:8080/s/x.json') && over, 'named over-block: /s/x.json');
@@ -2468,6 +2468,62 @@ test('O10 S2: web_fetch reads a human-verification challenge as a wall and recor
   const row = WL.wallHost(k.host, Date.now())?.keys.find((x) => x.shape === k.shape);
   assert.ok(row, 'the learned store holds the walled key');
   assert.equal(row.lastClass, 'challenge');
+});
+
+/**
+ * O10 S3 item 2: a wall page that never finishes loading is still a wall of the asked key.
+ * The "had not finished loading" note is added on a copy of the result, which dropped the
+ * walled and wallMeta marks, so such a page was never counted (the no-end loop O9 F4
+ * closed). There is no seam for the 20 s load bound, so this test waits it out.
+ */
+test('O10 S3: a wall page that holds DOMContentLoaded past the load bound is still counted as a wall of the asked key', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1', timeout: 90_000 }, async (t) => {
+  freshWalls();
+  const held = [];
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/slow.js') {
+      held.push(res);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Check</title></head><body><p>Please verify you are human to continue.</p><script src="/slow.js"></script></body></html>');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const U = `http://127.0.0.1:${srv.address().port}/held/page`;
+  const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+  delete process.env.DISPLAY;
+  delete process.env.WAYLAND_DISPLAY;
+  t.after(async () => {
+    for (const [k, v] of Object.entries(display)) if (v !== undefined) process.env[k] = v;
+    for (const r of held) r.destroy();
+    srv.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  const seams = { notify: () => {}, sleep: async () => {}, rungAvailable: (id) => id === 'baseline' };
+  const r = await fetchUrl({ url: U }, { trust: 'stdio' }, async () => assert.fail('no window'), seams);
+  assert.notEqual(r.fetchStatus, 'ok', `${r.fetchStatus}: ${r.error}`);
+  const k = WL.wallKeyOf(U);
+  const row = WL.wallHost(k.host, Date.now())?.keys.find((x) => x.shape === k.shape);
+  assert.ok(row, 'the learned store holds the asked key: the unfinished wall was counted');
+});
+
+/** O10 S3 addendum: decoding is for keys only; the URL requested is sent exactly as asked. */
+test('O10 S3: a percent-encoded path is requested exactly as asked', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  freshWalls();
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    seen.push(req.url);
+    res.writeHead(200, { 'content-type': 'text/html' }).end(`<html><head><title>Enc</title></head><body><p>${'Registry row with enough words to read as an article. '.repeat(12)}</p></body></html>`);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    srv.close();
+    await closeBrowser();
+    freshWalls();
+  });
+  const r = await fetchUrl({ url: `http://127.0.0.1:${srv.address().port}/r/%70rivate/x%2Fy/` }, { trust: 'stdio' });
+  assert.equal(r.fetchStatus, 'ok', r.error);
+  assert.ok(seen.includes('/r/%70rivate/x%2Fy'), `requested as asked (canonicalUrl drops only the trailing slash): ${seen.join(' ')}`);
 });
 
 test('O9: anyStopped is true whenever a policy wall rule exists (host-wide or a path), with no until, and false with none', async () => {

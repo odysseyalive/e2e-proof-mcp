@@ -471,3 +471,36 @@ test('canonical host (O8): a trailing dot, case and IPv6 brackets never make a s
   fs.writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'r.example': { paths: [{ match: '/p/**', class: 'policy', advice: 'login' }] } } }));
   assert.equal(WL.gateFor('https://r.example./p/x', T, WR.loadRuleSet(), fp).kind, 'policy');
 });
+
+/**
+ * O10 S3 (CWE-177; security O9 rows 39, 50-51): a key and a rule match are read from the
+ * path a server sees, so percent-encoded UNRESERVED characters are decoded first (RFC 3986
+ * §2.3, §6.2.2.2): `/r/%70rivate/x` is `/r/private/x`. A reserved one (`%2F`) is not, and
+ * letter case is kept (rule globs are case-sensitive, O9 F5/F6).
+ */
+test('O10 S3: gateFor reads a percent-encoded unreserved character as the server does; %2F stays encoded; keys written before still match', () => {
+  const walls = freshWalls();
+  const fp = WL.fingerprintKey(WR.loadRuleSet());
+  const now = Date.now();
+  // A learned policy at /r/private/.
+  WL.setPolicy('https://enc.test/r/private/x', now, fp);
+  assert.equal(WL.gateFor('https://enc.test/r/private/x', now, WR.loadRuleSet(), fp).kind, 'policy');
+  assert.equal(WL.gateFor('https://enc.test/r/%70rivate/encoded', now, WR.loadRuleSet(), fp).kind, 'policy', 'learned policy, encoded spelling');
+  assert.equal(WL.gateFor('https://enc.test/r/%70%72ivate/x', now, WR.loadRuleSet(), fp).kind, 'policy');
+  assert.equal(WL.gateFor('https://enc.test/%72/private/x', now, WR.loadRuleSet(), fp).kind, 'policy', 'the first segment too');
+  assert.equal(WL.gateFor('https://enc.test/r/public/x', now, WR.loadRuleSet(), fp).kind, 'open');
+  // A rule glob at /r/private/**.
+  fs.mkdirSync(walls, { recursive: true });
+  fs.writeFileSync(path.join(walls, 'rules.json'), JSON.stringify({ schema: 1, hosts: { 'rule.test': { paths: [{ match: '/r/private/**', class: 'policy' }] } } }));
+  const set = WR.loadRuleSet();
+  assert.equal(WL.gateFor('https://rule.test/r/%70rivate/x', now, set, fp).kind, 'policy', 'rule glob, encoded spelling');
+  assert.equal(WL.gateFor('https://rule.test/r/Private/x', now, set, fp).kind, 'open', 'letter case kept: the glob is case-sensitive');
+  // %2F is reserved: never decoded into a path separator.
+  assert.equal(WL.wallKeyOf('https://enc.test/a%2Fb/c').shape, '/a%2fb/');
+  assert.equal(WL.policyShape('https://enc.test/r%2Fprivate/x'), '/r%2fprivate/x/');
+  assert.equal(WRf.keyPath('/a%2fb/%7e%41%5a'), '/a%2Fb/~AZ', 'unreserved decoded, other hex uppercased, case kept');
+  // A key written before the change still matches its plain spelling.
+  WL.setExhausted('old.test', '/s/', now, fp, 'fingerprint', 'attempts-spent');
+  assert.equal(WL.gateFor('https://old.test/s/x', now, WR.loadRuleSet(), fp).kind, 'exhausted');
+  assert.equal(WL.gateFor('https://old.test/%73/x', now, WR.loadRuleSet(), fp).kind, 'exhausted');
+});

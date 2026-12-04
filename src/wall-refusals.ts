@@ -86,6 +86,21 @@ export function canonicalHost(host: string): string {
  * `/r/mcp/search.json` (`*.json`) never stops the window for `/r/forhire/new/`
  * (`/r/`), which reads with the clearance and may need it solved again.
  */
+/**
+ * A URL path as store keys and rule globs read it (O10 S3; CWE-177; RFC 3986 §6.2.2):
+ * percent-encoded UNRESERVED characters (ALPHA / DIGIT / "-" / "." / "_" / "~", §2.3) are
+ * decoded, as the server decodes them, so `/r/%70rivate/` is the key `/r/private/` is. Any
+ * other `%xx` stays encoded with its hex digits uppercased (§6.2.2.1): `%2F` is never a path
+ * separator. Letter case is kept (rule globs are case-sensitive, O9 F5/F6). Keys only: the
+ * URL a fetch requests is never changed (the exact request path decides what a site serves).
+ */
+export function keyPath(pathname: string): string {
+  return pathname.replace(/%([0-9a-fA-F]{2})/g, (_m, hex: string) => {
+    const c = String.fromCharCode(parseInt(hex, 16));
+    return /^[A-Za-z0-9._~-]$/.test(c) ? c : `%${hex.toUpperCase()}`;
+  });
+}
+
 export function refusalKey(url: string): RefusalKey | undefined {
   let u: URL;
   try {
@@ -96,7 +111,7 @@ export function refusalKey(url: string): RefusalKey | undefined {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
   const host = canonicalHost(u.hostname);
   if (!host) return undefined;
-  const segments = u.pathname.split('/').filter(Boolean);
+  const segments = keyPath(u.pathname).split('/').filter(Boolean);
   const ext = DATA_EXT.exec(segments.at(-1) ?? '')?.[1];
   if (ext) return { host, shape: `*.${ext.toLowerCase()}` };
   const first = segments[0]?.toLowerCase().slice(0, 64);

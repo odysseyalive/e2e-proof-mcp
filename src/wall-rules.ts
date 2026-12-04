@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { env } from './env.js';
 import { ownerOnlyDir, ownerOnlyFile } from './secrets.js';
 import { configBase, statePath } from './state-path.js';
-import { canonicalHost } from './wall-refusals.js';
+import { canonicalHost, keyPath } from './wall-refusals.js';
 
 const log = (...args: unknown[]) => console.error('[e2e-proof-mcp:walls]', ...args);
 
@@ -498,8 +498,9 @@ export function effectiveRule(set: RuleSet, url: string): EffectiveRule {
     return {};
   }
   const host = canonicalHost(u.hostname);
-  const shipped = layerRule(set.shipped, host, u.pathname);
-  const user = layerRule(set.user, host, u.pathname);
+  // Matched on the path as the server reads it (keyPath: unreserved %xx decoded), never the raw spelling.
+  const shipped = layerRule(set.shipped, host, keyPath(u.pathname));
+  const user = layerRule(set.user, host, keyPath(u.pathname));
   const out: EffectiveRule = { ...shipped, ...user };
   if (user.class) out.classFrom = 'user';
   else if (shipped.class) out.classFrom = 'shipped';
