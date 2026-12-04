@@ -1981,8 +1981,8 @@ test('O9: no request of a web_fetch render reaches a stopped key: every channel,
     assert.deepEqual(snapshot(), before, 'nothing written for either key');
   });
 
-  // A shared worker's own requests are NOT covered (O9 scope-out, measured): Playwright
-  // attaches no shared-worker target, and none is a child of the page's.
+  // A shared worker's own requests are NOT covered (O9 accepted gap, measured C2): it is no
+  // child of the page's target, and attaching it once created is after its first fetch.
   await t.test('another target\'s own requests: a redirect hop inside a cross-site frame is paused in that frame\'s target', async () => {
     const r = await fetchUrl({ url: `${A}/hops` }, { trust: 'stdio' });
     await settle();

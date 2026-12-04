@@ -26,13 +26,23 @@
  * so a pagehide/unload keepalive request is judged like any other.
  * A render is guarded only while the store holds some stopped key (anyStopped).
  *
- * Not covered (named in botwall-o9 OUTPUT-B.md / OUTPUT-C1.md): a WebSocket handshake
- * (CDP Fetch does not pause it and Network.setBlockedURLs did not stop it; Playwright's
- * routeWebSocket would replace the page's WebSocket with a script mock a page can see), a
- * shared worker's own requests (Playwright attaches no shared worker and it is no child
- * of the page's target), a redirect hop of a service worker's request (only its first hop
- * is routed), and a bare TCP preconnect Chrome opens to a navigation's origin (no path,
- * no request bytes: no key can judge it).
+ * Accepted gaps, each measured (botwall-o9 OUTPUT-B.md, OUTPUT-C1.md, OUTPUT-C2.md):
+ *  - A page's WebSocket to a stopped key is not blocked. CDP Fetch does not pause the
+ *    handshake and Network.setBlockedURLs did not stop it; Playwright's routeWebSocket
+ *    would put a script mock of WebSocket in the page, which a page can see (a stealth cost).
+ *  - A bare TCP preconnect Chrome opens to an origin is not blocked: it has no path and
+ *    sends no request bytes, so no key can be matched to it.
+ *  - A shared worker's own requests are not blocked. It is no child of the page's target,
+ *    so setAutoAttach does not hold it; the page session can see it created and attach then,
+ *    but by then its first fetch has been sent (measured, C2). Only a browser-level
+ *    auto-attach could hold it at start, and web_fetch's shared context is a persistent
+ *    one, which Playwright gives no browser-level session.
+ *  - A redirect hop of a service worker's request (only its first hop is routed).
+ *  - The context route costs headers: while any key is stopped, Playwright turns the HTTP
+ *    cache off for the routed context, so every plain web_fetch render on it sends
+ *    `Pragma: no-cache` and `Cache-Control: no-cache` (bounded by the stop's `until`).
+ *    The route stays because without it, measured with the CDP layers alone (C2), a popup's
+ *    navigation and a service worker's install fetch reached the stopped key.
  */
 import type { BrowserContext, Page, Route } from 'playwright';
 import { gateFor, fingerprintKey, wallHosts, wallKeyOf } from './wall-ladder.js';
