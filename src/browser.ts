@@ -932,8 +932,8 @@ async function seedFromSession(context: BrowserContext, dir: string, file: strin
  * so the only difference from the baseline render is the correction itself.
  * Closed by the caller once the render is done; close() never throws.
  */
-export async function openRungContext(opts: { gpu: boolean; storageState?: string; profileDir?: string; site?: string }): Promise<SessionContext> {
-  if (opts.profileDir) return openIdentityRung(opts.profileDir, opts.gpu, opts.site ?? '');
+export async function openRungContext(opts: { gpu: boolean; storageState?: string; profileDir?: string }): Promise<SessionContext> {
+  if (opts.profileDir) return openIdentityRung(opts.profileDir, opts.gpu);
   const browser = await chromium.launch({ headless: true, ...STEALTH_LAUNCH, args: stealthArgs(opts.gpu) });
   const handle = trackBrowser({ kind: 'wall-rung', close: () => browser.close() });
   try {
@@ -969,13 +969,17 @@ export function identityRungOpen(dir: string): boolean {
  * stealth launch (real Chrome when present, new headless), plus GPU_ARGS for `gpu`.
  * A `wall-rung` browser, closed with its one render; nothing is written back.
  *
- * Scoped to the host before the page opens: cookies of any other site the human
- * reached in the window are dropped from the profile, as the window's own save
- * keeps only the walled site's (session.ts sessionAttach). The caller has checked
- * that no Chrome holds the dir; a second launch here would fail on Chrome's lock.
+ * The profile is READ, never edited: its cookies stay exactly as the human's solve
+ * left them, other sites' included. Whatever the site sets during the render (a
+ * refreshed clearance) is put back to that snapshot before the browser closes (a bot vendor's own cookies on its challenge
+ * domain may be part of the clearance, and DESIGN §8.4 lets a clearance change
+ * only when a human solves). What leaves it is scoped: this one render of the
+ * host's URL, and the window's own save keeps only the walled site's cookies
+ * (session.ts sessionAttach). The caller has checked that no Chrome holds the
+ * dir; a second launch here would fail on Chrome's lock. It never makes a profile.
  */
-async function openIdentityRung(dir: string, gpu: boolean, site: string): Promise<SessionContext> {
-  if (!site) throw new Error('solve-profile: no site to scope the identity profile to');
+async function openIdentityRung(dir: string, gpu: boolean): Promise<SessionContext> {
+  if (!fs.existsSync(dir)) throw new Error('solve-profile: no identity profile to read');
   if (identityRungs.has(dir)) throw new Error('solve-profile: the identity profile is in use');
   identityRungs.add(dir);
   let context: BrowserContext | undefined;
@@ -990,20 +994,19 @@ async function openIdentityRung(dir: string, gpu: boolean, site: string): Promis
     });
     const ctx = context;
     const handle = (tracker = trackBrowser({ kind: 'wall-rung', userDataDir: dir, close: () => ctx.close() }));
-    const all = await ctx.cookies();
-    const own = all.filter((c) => {
-      const d = c.domain.replace(/^\./, '').toLowerCase();
-      return d === site || d.endsWith(`.${site}`);
-    });
-    if (own.length !== all.length) {
-      await ctx.clearCookies();
-      if (own.length) await ctx.addCookies(own);
-    }
+    const human = await ctx.cookies();
     await ctx.addInitScript(STEALTH_INIT);
     return {
       context: ctx,
       profile: dir,
       close: async () => {
+        // Back to what the human's solve left, before Chrome writes its cookie store on the way out.
+        try {
+          await ctx.clearCookies();
+          if (human.length) await ctx.addCookies(human);
+        } catch (err) {
+          log(`solve-profile: could not put the identity profile's cookies back (${err instanceof Error ? err.message : String(err)})`);
+        }
         await ctx.close().catch(() => {});
         handle.done();
         identityRungs.delete(dir);

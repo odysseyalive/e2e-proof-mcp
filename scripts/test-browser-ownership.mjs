@@ -865,13 +865,15 @@ test('--browsers prints the machine\'s browsers without a client, and reaps noth
   }
 });
 
-test('solve-profile rung (O4): an identity profile is never opened unscoped, and nothing is held after a refusal', async () => {
+test('solve-profile rung (O4): it only reads a profile a human solve made, never makes one, and holds nothing after a refusal', async () => {
   const { openRungContext, identityRungOpen } = await import('../dist/browser.js');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-identity-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-identity-'));
+  const dir = path.join(root, 'wall-absent.example');
   try {
-    await assert.rejects(openRungContext({ gpu: false, profileDir: dir }), /no site to scope/);
+    await assert.rejects(openRungContext({ gpu: false, profileDir: dir }), /no identity profile to read/);
+    assert.equal(fs.existsSync(dir), false, 'no profile was created');
     assert.equal(identityRungOpen(dir), false, 'a refused launch holds nothing');
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

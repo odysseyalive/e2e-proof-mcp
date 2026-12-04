@@ -1435,12 +1435,13 @@ test('web_fetch identity (O4): the window solves in the identity profile once a 
   // Write-back is unchanged (§8.4): the human's clearance file is byte for byte what it was,
   // though the site set cf_clearance=refreshed on the read.
   assert.equal(fs.readFileSync(sessionFilePath(wall), 'utf8'), savedText, 'the saved clearance was never rewritten');
-  // The read was scoped to the host: another site's cookie is gone from the identity profile.
+  // The rung READ the identity profile and edited nothing (§8.4): every cookie the human's solve
+  // left is still there with its value, another site's included (a vendor's challenge-domain
+  // cookie may be part of the clearance).
   const after = await chromium.launchPersistentContext(dir, { headless: true, channel: BROWSER_CHANNEL });
-  const names = (await after.cookies()).map((c) => c.name).sort();
+  const jar = (await after.cookies()).map((c) => `${c.domain}|${c.name}=${c.value}`).sort();
   await after.close();
-  assert.ok(!names.includes('elsewhere'), `only the host's cookies stay (${names})`);
-  assert.ok(names.includes('pm'), 'the identity itself is kept');
+  assert.deepEqual(jar, ['127.0.0.1|cf_clearance=human', '127.0.0.1|pm=profile', 'other.example|elsewhere=x'], 'the profile\'s cookie set is unchanged');
 
   // (3) Held: a Chrome is running on the identity profile (an open solve window), so
   // solve-profile is unavailable and the fetch waits on the human as before.

@@ -279,7 +279,7 @@ export async function fetchUrl(
         return Promise.resolve(held);
       }
       const gpu = rule.gpu !== false && usableGpu() && !hostGpu();
-      return fetchOnce(opts, undefined, ctx, { rung: id, gpu, profileDir: dir, site: host.split('.').slice(-2).join('.') });
+      return fetchOnce(opts, undefined, ctx, { rung: id, gpu, profileDir: dir });
     }
     return fetchOnce(opts, undefined, ctx, {
           rung: id,
@@ -990,9 +990,8 @@ interface RungLaunch {
   headers?: HeaderRule;
   /** The host's saved wall clearance. */
   storageState?: string;
-  /** solve-profile (O4): render IN this identity profile, scoped to `site`, instead of a fresh browser. */
+  /** solve-profile (O4): render IN this identity profile, read only, instead of a fresh browser. */
   profileDir?: string;
-  site?: string;
 }
 
 async function fetchOnce(opts: FetchOptions, wallAdvice?: string, ctx?: ToolContext, launch?: RungLaunch): Promise<FetchResult> {
@@ -1053,7 +1052,7 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     if (launch) {
       // A wall rung: its own short-lived browser, never the shared profile, closed
       // with the page. Nothing is written back from it.
-      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState, profileDir: launch.profileDir, site: launch.site });
+      const rung = await openRungContext({ gpu: launch.gpu, storageState: launch.storageState, profileDir: launch.profileDir });
       cleanup = () => rung.close();
       page = await rung.context.newPage();
       if (launch.headers) await routeRuleHeaders(page, url, launch.headers);
