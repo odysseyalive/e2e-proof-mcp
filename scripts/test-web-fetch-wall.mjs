@@ -46,7 +46,7 @@ const {
   WALL_WINDOW_MS,
   WALL_NOTIFY_EVERY_MS,
 } = await import('../dist/tools/web-fetch.js');
-const { closeBrowser, openSessionContext, writeBackSessionJar } = await import('../dist/browser.js');
+const { claimReadProfile, closeBrowser, isOccupied, openSessionContext, writeBackSessionJar } = await import('../dist/browser.js');
 const { startWallServer, MARKER, ACCESS_DENIED_403 } = await import('./fixtures/fake-wall-server.mjs');
 const { BROWSER_CHANNEL, setGpuProbe } = await import('../dist/stealth.js');
 // These tests count requests exactly, so the wall ladder's `gpu` rung (which runs only
@@ -1175,8 +1175,12 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
-  // Q5's second origin: another port, so another origin. No page of `base` loads anything from it.
-  const otherServer = http.createServer((req, res) => res.setHeader('content-type', 'text/html').end('<html><body><p>Other</p></body></html>'));
+  // Q5's second origin: another port, so another origin. No page of `base` loads anything from
+  // it, except B1's credentialed fetch of /clear, which empties its storage (Clear-Site-Data).
+  const otherServer = http.createServer((req, res) => {
+    if (req.url.startsWith('/clear')) res.setHeader('clear-site-data', '"storage"');
+    res.setHeader('content-type', 'text/html').end('<html><body><p>Other</p></body></html>');
+  });
   await new Promise((r) => otherServer.listen(0, '127.0.0.1', r));
   const other = `http://127.0.0.1:${otherServer.address().port}`;
   t.after(async () => {
@@ -1448,6 +1452,69 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
     assert.deepEqual(savedOrigins(file), [base], 'the origin emptied in the popup is not put back in the file');
   });
 
+  // B1 (engineering-security i1, 2026-12-05): a response carrying `Clear-Site-Data: "storage"`
+  // empties its origin's localStorage even when it answers a credentialed subresource, and no
+  // frame of that origin commits, so no visited-origin record sees it. A cold, migrating or
+  // ephemeral read restores every file origin and needs no merge: such an origin is dropped
+  // from the file, as before Q5. A warm read keeps the file's copy (the accepted residual).
+  const clearOther = (page) => page.evaluate((u) => fetch(u, { mode: 'no-cors', credentials: 'include' }).then(() => {}), `${other}/clear`);
+  /** What `other` holds in the profile, by a read that writes nothing back (the profile must be stamped). */
+  const otherInProfile = (name, file) => read(name, file, async (page) => {
+    await page.goto(`${other}/`);
+    return page.evaluate(() => localStorage.getItem('keep'));
+  }, false);
+
+  await t.test('Q5 B1 cold: an origin a Clear-Site-Data subresource emptied on a cold read is dropped from the file', async () => {
+    const name = 'b1cold';
+    const { file } = jarFor(name, twoOrigins());
+    await read(name, file, clearOther, true);
+    assert.deepEqual(savedOrigins(file), [base], 'the emptied origin is dropped from the file, as before Q5');
+    assert.equal(await otherInProfile(name, file), null, 'the response really emptied the other origin');
+  });
+
+  await t.test('Q5 B1 migration: an origin a Clear-Site-Data subresource emptied on a read under an old stamp is dropped from the file', async () => {
+    const name = 'b1migrate';
+    const { file } = jarFor(name, twoOrigins());
+    await read(name, file, setKey('first'), true);
+    const old = createHash('sha256').update('written-back,default-reset\0').update(fs.readFileSync(file, 'utf8')).digest('hex');
+    fs.writeFileSync(stamp(name), old, { mode: 0o600 });
+    await read(name, file, clearOther, true);
+    assert.deepEqual(savedOrigins(file), [base], 'the emptied origin is dropped from the file, as before Q5');
+    assert.equal(await otherInProfile(name, file), null, 'the response really emptied the other origin');
+  });
+
+  await t.test('Q5 B1 ephemeral: an origin a Clear-Site-Data subresource emptied on the ephemeral fallback is dropped from the file', async () => {
+    const { file } = jarFor('b1ephemeral', twoOrigins());
+    // '..' can name no read profile (readProfileDir), so this read takes the ephemeral fallback.
+    const s = await openSessionContext('..', file);
+    let inContext;
+    try {
+      assert.equal(s.profile, undefined, 'the read is on the ephemeral fallback');
+      const page = await s.context.newPage();
+      await page.goto(`${base}/`);
+      await clearOther(page);
+      await writeBackSessionJar(s.context, file, s.profile);
+      // Looked at only after the write-back, so this visit cannot change what was written.
+      const look = await s.context.newPage();
+      await look.goto(`${other}/`);
+      inContext = await look.evaluate(() => localStorage.getItem('keep'));
+    } finally {
+      await s.close();
+    }
+    assert.deepEqual(savedOrigins(file), [base], 'the emptied origin is dropped from the file, as before Q5');
+    assert.equal(inContext, null, 'the response really emptied the other origin');
+  });
+
+  await t.test('Q5 B1 warm (accepted residual): the file keeps its copy of an origin a Clear-Site-Data subresource emptied', async () => {
+    const name = 'b1warm';
+    const { file } = jarFor(name, twoOrigins());
+    await read(name, file, setKey('first'), true);
+    assert.ok(fs.existsSync(stamp(name)), 'the first ok read left the profile trusted, so the next read is warm');
+    await read(name, file, clearOther, true);
+    assert.deepEqual(savedLocalStorage(file, other), { keep: 'b' }, 'the warm write-back keeps the file\'s copy (accepted: a value the session already held)');
+    assert.equal(await otherInProfile(name, file), null, 'the response really emptied the other origin in the profile');
+  });
+
   // R1 (engineering-security i1, 2026-12-05): Chrome records the read's URLs outside
   // `Default` too (segmentation_platform/ukm_db at the profile's top level keeps each one,
   // query string included), so a reset of `Default` alone kept a sign-in callback's code.
@@ -1485,6 +1552,30 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
       const old = createHash('sha256').update('written-back,default-reset\0').update(jar).digest('hex');
       fs.writeFileSync(stamp('r1migrate'), old, { mode: 0o600 });
     }));
+});
+
+// engineering-security i1 F1 (2026-12-05): the untrusted reset empties the whole profile dir
+// (R1), but a Chrome that took the profile between isOccupied and the reset holds it by its
+// singleton files (Windows: `lockfile`); removing them would let a second Chrome open the same
+// profile. Driven on the function itself: no browser is needed, and a real live hold would
+// make openSessionContext read ephemeral before the reset runs.
+test('session read profile (F1): an untrusted claim empties the profile but leaves a live Chrome\'s hold on it', { skip: process.platform === 'win32' && 'symlinks' }, () => {
+  const dir = fs.mkdtempSync(path.join(sessions, 'f1-'));
+  const live = `${os.hostname()}-${process.pid}`; // this process: alive, on this host
+  for (const d of ['Default', 'segmentation_platform']) fs.mkdirSync(path.join(dir, d));
+  fs.writeFileSync(path.join(dir, 'Default', 'History'), 'url');
+  fs.writeFileSync(path.join(dir, 'segmentation_platform', 'ukm_db'), 'url');
+  fs.writeFileSync(path.join(dir, 'Local State'), '{}');
+  fs.symlinkSync(live, path.join(dir, 'SingletonLock'));
+  fs.symlinkSync(path.join(dir, 'socket'), path.join(dir, 'SingletonSocket'));
+  fs.symlinkSync('12345', path.join(dir, 'SingletonCookie'));
+  fs.writeFileSync(path.join(dir, 'lockfile'), '');
+  fs.writeFileSync(path.join(dir, '.pwmcp-session-seed'), 'a stamp for some other file');
+  assert.equal(isOccupied(dir), true, 'the profile is held before the claim');
+  assert.equal(claimReadProfile(dir, '{}'), false, 'a stamp for another file is untrusted');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['SingletonCookie', 'SingletonLock', 'SingletonSocket', 'lockfile'], 'every store is gone, the hold is not');
+  assert.equal(fs.readlinkSync(path.join(dir, 'SingletonLock')), live, 'the live SingletonLock is the one Chrome made');
+  assert.equal(isOccupied(dir), true, 'the profile is still held after the claim, so no second Chrome opens it');
 });
 
 // Fixture (iv), policy-json: the site refuses every client on its .json paths, the

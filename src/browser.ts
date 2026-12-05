@@ -344,6 +344,8 @@ async function openProfile(dir: string): Promise<BrowserContext> {
 
 /** Chrome's profile-ownership markers. SingletonLock is a symlink to `host-pid`. */
 const SINGLETON_FILES = ['SingletonLock', 'SingletonSocket', 'SingletonCookie'];
+/** Every file by which a running Chrome holds its profile: the singletons, and Windows' `lockfile` (lockfileState). */
+const CHROME_HOLD_FILES = [...SINGLETON_FILES, 'lockfile'];
 
 /**
  * True when the profile's SingletonLock names a process that is gone (or another
@@ -984,10 +986,14 @@ const stampOf = (text: string) => createHash('sha256').update('written-back,prof
  * are not launched with that recording switched off instead: `--disable-features`
  * would replace Playwright's own list, which includes page-visible features
  * (ThirdPartyStoragePartitioning, HttpsUpgrades). The stamp goes first, so a read
- * killed mid-delete leaves the profile untrusted. Throws when the profile cannot be
- * made safe to read; the caller then reads ephemeral.
+ * killed mid-delete leaves the profile untrusted. Chrome's own hold on the profile
+ * (SINGLETON_FILES, and `lockfile` on Windows) stays: clearStaleSingletons already
+ * took any a dead Chrome left, so one still here is a live Chrome's, and removing it
+ * would let a second Chrome open the same profile (engineering-security i1 F1). They
+ * hold no page data. Throws when the profile cannot be made safe to read; the caller
+ * then reads ephemeral. Exported for tests.
  */
-function claimReadProfile(dir: string, text: string): boolean {
+export function claimReadProfile(dir: string, text: string): boolean {
   const stamp = path.join(dir, SEED_STAMP);
   let seen = '';
   try {
@@ -997,7 +1003,12 @@ function claimReadProfile(dir: string, text: string): boolean {
   }
   fs.rmSync(stamp, { force: true });
   const trusted = seen === stampOf(text);
-  if (!trusted) for (const entry of fs.readdirSync(dir)) fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+  if (!trusted) {
+    for (const entry of fs.readdirSync(dir)) {
+      if (CHROME_HOLD_FILES.includes(entry)) continue;
+      fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+    }
+  }
   return trusted;
 }
 
@@ -1323,15 +1334,26 @@ export interface SessionContext {
 }
 
 /**
- * The origins a session read's documents ran on, per context (Q5). storageState()
+ * The origins a warm session read's documents ran on, per context (Q5). storageState()
  * leaves out an origin the read visited and emptied exactly as it leaves out one the
  * read never visited, so writeBackSessionJar cannot tell from it alone which of the
- * file's origins to keep. Only a document of an origin can change that origin's
- * localStorage, so this records the origin of every frame of every page, each popup
- * and subframe included, from before the read's first navigation to the write-back.
- * A popup can reach the 'page' event after its first document committed, so a page's
- * frames are recorded as they are when it is seen as well as on each navigation. An
- * origin recorded that the read never changed only loses what every read lost before.
+ * file's origins to keep. This records the origin of every frame of every page, each
+ * popup and subframe included, from before the read's first navigation to the
+ * write-back. A popup can reach the 'page' event after its first document committed,
+ * so a page's frames are recorded as they are when it is seen as well as on each
+ * navigation. An origin recorded that the read never changed only loses what every
+ * read lost before.
+ *
+ * Not every change to an origin's storage comes from one of its documents: a
+ * response carrying `Clear-Site-Data: "storage"` empties its origin's localStorage
+ * even when it answers a subresource (a credentialed fetch, an <img>) and no frame of
+ * that origin ever commits (engineering-security i1 B1, on Chrome 2026-12-05). This
+ * record misses that origin, and a warm read's write-back keeps the file's copy of
+ * it: an accepted residual, a value the human's session already held, never a page's
+ * new one. So only a warm persistent read is tracked: a cold one (setStorageState) and
+ * the ephemeral fallback (storageState at newContext) restore every origin of the
+ * file, so storageState() already reports each that still holds storage, and an
+ * origin cleared there is dropped as before Q5.
  */
 const visitedOrigins = new WeakMap<BrowserContext, Set<string>>();
 
@@ -1380,7 +1402,7 @@ export async function openSessionContext(name: string, file: string): Promise<Se
       const text = fs.readFileSync(file, 'utf8');
       const trusted = claimReadProfile(dir, text);
       context = await launchStealthProfile(dir);
-      trackVisitedOrigins(context);
+      if (trusted) trackVisitedOrigins(context);
       // Registered for ownership, status and shutdown. Call-scoped, so never
       // idle-closed: it closes when its one read is done.
       const ctx = context;
@@ -1406,7 +1428,6 @@ export async function openSessionContext(name: string, file: string): Promise<Se
   const handle = trackBrowser({ kind: 'read-profile', session: name, close: () => browser.close() });
   try {
     const context = await browser.newContext({ ...stealthContextOptions, storageState: file });
-    trackVisitedOrigins(context);
     await context.addInitScript(STEALTH_INIT);
     return {
       context,
@@ -1438,8 +1459,10 @@ export async function openSessionContext(name: string, file: string): Promise<Se
  * browser visited, and a warm read (seedFromSession: cookies only) visits just what
  * its pages do, so without this every other origin of the file was lost. Taken from
  * the file, never the profile, and only for an origin trackVisitedOrigins did not
- * record: an origin the read visited and emptied stays out. A context that was not
- * tracked keeps nothing extra.
+ * record: an origin the read visited and emptied stays out. Only a warm read is
+ * tracked; any other context keeps nothing extra. One accepted residual, warm reads
+ * only: an origin a `Clear-Site-Data: "storage"` subresource response emptied is not
+ * recorded, so the file keeps its copy of it (trackVisitedOrigins).
  *
  * Throws on a failed write; callers treat the write-back as best-effort.
  */
