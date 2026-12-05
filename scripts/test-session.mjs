@@ -9,6 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -2443,8 +2444,8 @@ function plantSingletonDir(parent, suffix) {
 }
 
 /** A profile whose SingletonLock names `pid` on this host and whose SingletonSocket links into `dir`. */
-function plantLockedProfile(dir, pid) {
-  const profile = fs.mkdtempSync(path.join(TMP, 'lk-'));
+function plantLockedProfile(dir, pid, prefix = 'lk-') {
+  const profile = fs.mkdtempSync(path.join(TMP, prefix));
   fs.symlinkSync(`${os.hostname()}-${pid}`, path.join(profile, 'SingletonLock'));
   fs.symlinkSync(path.join(dir, 'SingletonSocket'), path.join(profile, 'SingletonSocket'));
   return profile;
@@ -2521,5 +2522,217 @@ test('attachSingletonDir: only a lock held inside the spawned tree; removed only
     assert.equal(await removeAttachSingletonDir(rec, 5_000), true, 'removed once it is gone');
     assert.equal(fs.existsSync(dir), false);
   });
+  fs.rmdirSync(priv);
+});
+
+// ── i1: the orphan reaper and a shutdown mid-capture leave no singleton dir either ─
+// Two more ways a capture's Chrome is killed rather than closed: reapOrphans (the next
+// capture kills a Chrome whose server died) and the tracker's close (this server shuts
+// down mid-capture, and the capture's `finally` is abandoned at process.exit).
+
+/** Chrome's own names for its singleton dir (lifetime.ts SINGLETON_DIR_RE). */
+const SINGLETON_NAME = /^\.?(?:com\.google\.Chrome|org\.chromium\.Chromium)\.[A-Za-z0-9]{6}$/;
+const singletonDirsIn = (dir) => fs.readdirSync(dir).filter((n) => SINGLETON_NAME.test(n)).sort();
+/** Above pid_max: never a live process. */
+const DEAD_PID = 2147483644;
+
+/** A free localhost port for a fixture Chrome's DevTools (the fixture refuses port 0). */
+async function freeLocalPort() {
+  const srv = net.createServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  await new Promise((r) => srv.close(r));
+  return port;
+}
+
+/** Resolves true once `cond()` holds, false after `ms`. */
+async function until(cond, ms) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() >= end) return false;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return true;
+}
+
+const lockedAndLinked = (profile) => () => {
+  try {
+    fs.readlinkSync(path.join(profile, 'SingletonLock'));
+    fs.readlinkSync(path.join(profile, 'SingletonSocket'));
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * A real Chromium left running on `profile` by a server that is gone: the headless fixture spawned
+ * detached, as sessionAttach spawns it, so the lock names the launcher's CHILD. Its singleton dir lands
+ * in `tmpdir`. Returns once Chromium holds the profile.
+ */
+async function orphanChrome(profile, tmpdir) {
+  const port = await freeLocalPort();
+  const env = { ...process.env, TMPDIR: tmpdir, TEMP: tmpdir, TMP: tmpdir };
+  delete env.PWMCP_HEADLESS_PRESS_ON;
+  const child = spawn(HEADLESS_CHROME, [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, '--new-window', 'about:blank'], {
+    stdio: 'ignore',
+    detached: true,
+    env,
+  });
+  const exited = new Promise((r) => child.once('exit', () => r(true)));
+  assert.ok(await until(lockedAndLinked(profile), 20_000), `the orphan Chrome never took ${profile}`);
+  return { child, exited };
+}
+
+const killGroupOf = (child) => {
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    /* gone */
+  }
+};
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test('the orphan reaper removes each killed orphan Chrome\'s singleton dir (temp and dedicated), and nothing else', { skip: skipNoShebang }, async (t) => {
+  const { loginProfilesDir } = await import('../dist/tools/session.js');
+  const priv = fs.mkdtempSync(path.join(TMP, 'ro-'));
+  // A registry of our own: only the records planted here can be reaped, by this test's capture.
+  const savedSessions = process.env.E2E_PROOF_MCP_SESSIONS;
+  process.env.E2E_PROOF_MCP_SESSIONS = fs.mkdtempSync(path.join(TMP, 'ro-sessions-'));
+  t.after(() => {
+    process.env.E2E_PROOF_MCP_SESSIONS = savedSessions;
+  });
+  const reg = path.join(process.env.E2E_PROOF_MCP_SESSIONS, '.attach-chromes.json');
+
+  // Two real orphans whose server is dead: a temp profile's and a dedicated profile's.
+  const tempProfile = fs.mkdtempSync(path.join(TMP, 'pwmcp-attach-'));
+  const dedicatedProfile = path.join(loginProfilesDir(), 'reap-orphan-singleton');
+  fs.mkdirSync(dedicatedProfile, { recursive: true });
+  const tempOrphan = await orphanChrome(tempProfile, priv);
+  t.after(() => killGroupOf(tempOrphan.child));
+  const dedicatedOrphan = await orphanChrome(dedicatedProfile, priv);
+  t.after(() => killGroupOf(dedicatedOrphan.child));
+  const realDirs = singletonDirsIn(priv);
+  assert.equal(realDirs.length, 2, `each orphan Chrome made its singleton dir in the private TMPDIR: ${realDirs}`);
+
+  // (c) a look-alike nobody's lock points at.
+  const decoy = plantSingletonDir(priv, 'Decoy2');
+  // (a) a record whose server is alive: it closes its own Chrome.
+  const owner = liveStandIn();
+  const ownedChrome = liveStandIn();
+  t.after(() => {
+    owner.kill('SIGKILL');
+    ownedChrome.kill('SIGKILL');
+  });
+  const ownedDir = plantSingletonDir(priv, 'Owned1');
+  const ownedProfile = plantLockedProfile(ownedDir, ownedChrome.pid, 'pwmcp-attach-');
+  // (b) a dead server's record whose pid now runs something else (no profile on its command line).
+  const reused = liveStandIn();
+  t.after(() => reused.kill('SIGKILL'));
+  const reusedDir = plantSingletonDir(priv, 'Reuse1');
+  const reusedProfile = plantLockedProfile(reusedDir, reused.pid, 'pwmcp-attach-');
+
+  const startedAt = new Date().toISOString();
+  fs.writeFileSync(
+    reg,
+    JSON.stringify([
+      { pid: tempOrphan.child.pid, profile: tempProfile, startedAt, owner: DEAD_PID },
+      { pid: dedicatedOrphan.child.pid, profile: dedicatedProfile, startedAt, owner: DEAD_PID, keep: true },
+      { pid: ownedChrome.pid, profile: ownedProfile, startedAt, owner: owner.pid },
+      { pid: reused.pid, profile: reusedProfile, startedAt, owner: DEAD_PID },
+    ]),
+  );
+
+  // Any capture reaps first.
+  await withTmpdir(priv, () => launchReport(sessionLoginTool, { name: 'reap-singleton-trigger', loginUrl: FAKE_LOGIN_URL, attach: true }));
+  const bounded = (p) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), 10_000))]);
+  assert.equal(await bounded(tempOrphan.exited), true, 'the temp orphan was killed');
+  assert.equal(await bounded(dedicatedOrphan.exited), true, 'the dedicated orphan was killed');
+
+  const planted = [decoy, ownedDir, reusedDir].map((d) => path.basename(d)).sort();
+  assert.deepEqual(singletonDirsIn(priv), planted, 'no killed orphan\'s singleton dir is left, and every other dir is');
+  for (const dir of [decoy, ownedDir, reusedDir]) assert.deepEqual(fs.readdirSync(dir).sort(), ['SingletonCookie', 'SingletonSocket'], `${dir} untouched`);
+  assert.equal(alive(ownedChrome.pid), true, '(a) a live server\'s Chrome is not killed');
+  assert.equal(alive(reused.pid), true, '(b) a reused pid is not killed');
+  assert.equal(fs.readlinkSync(path.join(ownedProfile, 'SingletonLock')), `${os.hostname()}-${ownedChrome.pid}`);
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(reg, 'utf8')).map((r) => r.pid),
+    [ownedChrome.pid],
+    '(a) only the live server\'s record is kept',
+  );
+  assert.ok(fs.existsSync(dedicatedProfile), 'the dedicated profile is kept');
+  assert.equal(fs.existsSync(tempProfile), false, 'the temp profile is reaped');
+
+  for (const dir of [decoy, ownedDir, reusedDir]) unplant(dir);
+  fs.rmSync(ownedProfile, { recursive: true, force: true });
+  fs.rmSync(reusedProfile, { recursive: true, force: true });
+  fs.rmdirSync(priv);
+});
+
+test('a server shutting down mid-capture removes its capture Chrome\'s singleton dir (temp and dedicated), and nothing else', { skip: skipNoShebang }, async (t) => {
+  const priv = fs.mkdtempSync(path.join(TMP, 'sd-'));
+  const sessions = fs.mkdtempSync(path.join(TMP, 'sd-sessions-'));
+  const decoy = plantSingletonDir(priv, 'Decoy3');
+  const holder = liveStandIn();
+  t.after(() => holder.kill('SIGKILL'));
+  const held = plantSingletonDir(priv, 'Held02');
+  const heldProfile = plantLockedProfile(held, holder.pid);
+
+  // A server of its own, shut down the way src/index.ts does it: closeAllBrowsers, then exit.
+  // Two captures wait on a press that never comes (the fixture presses nothing without
+  // PWMCP_HEADLESS_PRESS_ON), so each is mid-capture when the shutdown lands.
+  const sessionJs = new URL('../dist/tools/session.js', import.meta.url).href;
+  const lifetimeJs = new URL('../dist/lifetime.js', import.meta.url).href;
+  const script = `
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { sessionAttach } = await import(${JSON.stringify(sessionJs)});
+    const { closeAllBrowsers, trackedBrowsers } = await import(${JSON.stringify(lifetimeJs)});
+    const loginUrl = ${JSON.stringify(`${base}/login`)};
+    const common = { loginUrl, attach: true, trust: 'stdio', timeoutMs: 60_000 };
+    void sessionAttach({ ...common, name: 'shutdown-temp', profile: 'temp' });
+    void sessionAttach({ ...common, name: 'shutdown-dedicated' });
+    const held = (dir) => { try { fs.readlinkSync(path.join(dir, 'SingletonLock')); fs.readlinkSync(path.join(dir, 'SingletonSocket')); return true; } catch { return false; } };
+    const end = Date.now() + 30_000;
+    for (;;) {
+      const caps = trackedBrowsers().filter((b) => b.kind === 'capture');
+      if (caps.length === 2 && caps.every((b) => held(b.userDataDir))) break;
+      if (Date.now() >= end) { console.error('captures never took their profiles'); process.exit(3); }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await closeAllBrowsers();
+    process.exit(0);
+  `;
+  const env = { ...process.env, TMPDIR: priv, TEMP: priv, TMP: priv, E2E_PROOF_MCP_SESSIONS: sessions, E2E_PROOF_MCP_CHROME_PATH: HEADLESS_CHROME };
+  delete env.PWMCP_HEADLESS_PRESS_ON;
+  const server = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+  t.after(() => server.kill('SIGKILL'));
+  let stderr = '';
+  server.stderr.on('data', (d) => (stderr += d));
+  const code = await Promise.race([
+    new Promise((r) => server.once('exit', (c) => r(c))),
+    new Promise((r) => setTimeout(() => r('timeout'), 60_000)),
+  ]);
+  assert.equal(code, 0, `the stand-in server shut down cleanly: ${stderr}`);
+
+  assert.deepEqual(singletonDirsIn(priv), [path.basename(decoy), path.basename(held)].sort(), 'no capture Chrome\'s singleton dir is left, and every other dir is');
+  for (const dir of [decoy, held]) assert.deepEqual(fs.readdirSync(dir).sort(), ['SingletonCookie', 'SingletonSocket'], `${dir} untouched`);
+  assert.equal(alive(holder.pid), true);
+  assert.equal(fs.readlinkSync(path.join(heldProfile, 'SingletonLock')), `${os.hostname()}-${holder.pid}`);
+
+  // The temp profile the abandoned `finally` would have removed is the next capture's to reap
+  // (its record names a dead server); this test made it, so it removes it by name.
+  for (const name of fs.readdirSync(priv)) if (name.startsWith('pwmcp-attach-')) fs.rmSync(path.join(priv, name), { recursive: true, force: true });
+  unplant(decoy);
+  unplant(held);
+  fs.rmSync(heldProfile, { recursive: true, force: true });
+  fs.rmSync(sessions, { recursive: true, force: true });
   fs.rmdirSync(priv);
 });

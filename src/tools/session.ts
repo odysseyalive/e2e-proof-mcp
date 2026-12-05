@@ -50,6 +50,7 @@ import { bindSession } from '../upstream.js';
 import { cookieSentTo, identitySite, openSessionContext, writeBackSessionJar, type SessionContext } from '../browser.js';
 import { browserQueue, leaseArg, LEASE_PROPERTY, queueLabel, type RunOptions } from '../queue.js';
 import {
+  CLOSE_GRACE_MS,
   idleMs,
   killTree,
   removeSingletonDir,
@@ -1546,14 +1547,22 @@ function killGroup(pid: number): void {
     }
   }
 }
+/** How long the reap waits for a killed orphan's tree to be gone before its singleton dir is left. */
+const REAP_SINGLETON_MS = 2_000;
 /**
  * Reap any TEMP-profile Chrome an interrupted prior run left behind, and the Chrome of a
  * dedicated login profile (whose dir is kept). Safe: never touches a real profile.
+ * The registry is read and rewritten with no await between, so a capture starting
+ * alongside cannot lose its record. Resolves once each killed Chrome's singleton dir
+ * is removed, or after REAP_SINGLETON_MS.
  */
-function reapOrphans(): void {
+async function reapOrphans(): Promise<void> {
+  if (!readRegistry().length) return;
+  // Read before the kills, so a lock is matched against the tree that held it.
+  const snap = PLATFORM === 'win32' || PLATFORM === 'other' ? undefined : await snapshot();
   const recs = readRegistry();
-  if (!recs.length) return;
   const kept: AttachRec[] = [];
+  const singletons: AttachSingleton[] = [];
   for (const r of recs) {
     // only temp spawns and our own dedicated login profiles are auto-reaped
     const dedicated = r.keep === true && loginProfileRoots().some((root) => path.dirname(path.resolve(r.profile)) === path.resolve(root));
@@ -1563,7 +1572,12 @@ function reapOrphans(): void {
       continue;
     }
     // A dedicated path is a prefix of a longer name's ("ebay" of "ebay2"): match the whole argument.
-    if (cmdlineMatches(r.pid, dedicated ? `--user-data-dir=${r.profile}\0` : r.profile)) killGroup(r.pid);
+    if (cmdlineMatches(r.pid, dedicated ? `--user-data-dir=${r.profile}\0` : r.profile)) {
+      // The match that licenses the kill makes the tree ours; the kill leaves its singleton dir.
+      const singleton = snap?.ok ? singletonOfTree(r.profile, r.pid, snap.table) : undefined;
+      if (singleton) singletons.push(singleton);
+      killGroup(r.pid);
+    }
     if (dedicated) continue; // kept for the next login: only its Chrome was an orphan
     try {
       fs.rmSync(r.profile, { recursive: true, force: true });
@@ -1572,6 +1586,7 @@ function reapOrphans(): void {
     }
   }
   writeRegistry(kept);
+  await Promise.all(singletons.map((s) => removeAttachSingletonDir(s, REAP_SINGLETON_MS)));
 }
 /** Signal 0 checks existence only. EPERM means it exists under another user. */
 function processAlive(pid: number): boolean {
@@ -1741,7 +1756,7 @@ async function harvestWindow(cdp: Browser | undefined, targetUrl: string): Promi
 }
 
 export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
-  reapOrphans(); // clean up anything a previous interrupted run left running
+  await reapOrphans(); // clean up anything a previous interrupted run left running
   const out = sessionWritePath(opts.name);
   const prof = resolveAttachProfile(
     opts.profile,
@@ -1821,6 +1836,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     // has no time limit. A real profile driven in place is listed, never reaped.
     if (child.pid) {
       const pid = child.pid;
+      const reapable = prof.cleanup || prof.dedicated === true;
       tracker = trackBrowser({
         kind: opts.challenge ? 'solve' : 'capture',
         pid,
@@ -1828,10 +1844,18 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
         session: opts.name,
         // SIGTERM first (killTree): a dedicated profile writes its cookie store on
         // the way out, the same reason the `finally` below closes it gracefully.
-        close: () => killTree(pid),
+        // Runs at server shutdown, where the `finally` is abandoned at process.exit: so
+        // this close reads the singleton dir before its kill (only a profile we may reap)
+        // and removes it once the tree is gone, within what is left of the shutdown grace.
+        close: async () => {
+          const ends = Date.now() + CLOSE_GRACE_MS - 250;
+          const singleton = reapable ? await attachSingletonDir(prof.dir, pid) : undefined;
+          await killTree(pid);
+          if (singleton) await removeAttachSingletonDir(singleton, Math.max(0, ends - Date.now()));
+        },
         // A real profile driven in place (no cleanup, not ours): another server's
         // reaper must never kill the user's own Chrome, even if this server dies.
-        reapable: prof.cleanup || prof.dedicated === true,
+        reapable,
       });
     }
     log(
@@ -1981,7 +2005,11 @@ export interface AttachSingleton {
 export async function attachSingletonDir(userDataDir: string, rootPid: number): Promise<AttachSingleton | undefined> {
   if (PLATFORM === 'win32' || PLATFORM === 'other') return undefined;
   const { ok, table } = await snapshot();
-  if (!ok) return undefined;
+  return ok ? singletonOfTree(userDataDir, rootPid, table) : undefined;
+}
+
+/** attachSingletonDir against a table already read (reapOrphans reads one for all its records). */
+function singletonOfTree(userDataDir: string, rootPid: number, table: Map<number, ProcInfo>): AttachSingleton | undefined {
   const tree = treeOf(rootPid, table);
   const dir = singletonDirOf(userDataDir, tree.map((p) => p.pid));
   return dir ? { dir, tree } : undefined;
