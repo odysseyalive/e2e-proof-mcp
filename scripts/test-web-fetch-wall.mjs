@@ -11,6 +11,7 @@
 import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -45,7 +46,7 @@ const {
   WALL_WINDOW_MS,
   WALL_NOTIFY_EVERY_MS,
 } = await import('../dist/tools/web-fetch.js');
-const { closeBrowser } = await import('../dist/browser.js');
+const { closeBrowser, openSessionContext, writeBackSessionJar } = await import('../dist/browser.js');
 const { startWallServer, MARKER, ACCESS_DENIED_403 } = await import('./fixtures/fake-wall-server.mjs');
 const { BROWSER_CHANNEL, setGpuProbe } = await import('../dist/stealth.js');
 // These tests count requests exactly, so the wall ladder's `gpu` rung (which runs only
@@ -1155,6 +1156,188 @@ test('session read profile: localStorage a read that kept no jar wrote never rea
     assert.equal(keys.token, undefined, 'the probe\'s localStorage never reaches the file');
     assert.equal(keys.seen, '1');
     assert.equal(trustedAfterNoJar, false, 'a probe that kept no jar leaves the profile untrusted');
+  });
+});
+
+// engineering-security, i1 X1 and X2 (2026-12-05). X1: the reset above dropped only Local
+// Storage, so IndexedDB, Cache Storage, a service worker, OPFS or a storage bucket that a
+// no-jar read wrote for an origin the file does not name lived on, and the next ok read's page
+// could copy it into localStorage, which the write-back saves. Proven here by that promotion,
+// one store at a time, each on a fresh name whose file names no origin (a named origin is
+// restored by setStorageState, which would hide the leak). X2: every case above starts on a
+// profile no read has trusted yet, so none of them needs the stamp taken away at the start of a
+// read; the warm case does. Driven at the openSessionContext level: a repeated ok URL through
+// fetchUrl is served from the result cache and opens no browser.
+test('session read profile: nothing a read that kept no jar stored reaches the session file, from any store or a warm profile; ok reads carry every store over', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/sw.js')) return void res.setHeader('content-type', 'text/javascript').end("self.addEventListener('install', () => self.skipWaiting());");
+    res.setHeader('content-type', 'text/html').end('<html><head><title>Shop</title></head><body><p>Shop</p></body></html>');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.close();
+    await closeBrowser();
+  });
+  const stamp = (name) => path.join(process.env.E2E_PROOF_MCP_READ_PROFILES, name, '.pwmcp-session-seed');
+  const jarFor = (name) => {
+    const file = path.join(sessions, `${name}.json`);
+    const jar = JSON.stringify({
+      cookies: [{ name: 'sid', value: 'human', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
+      origins: [],
+    });
+    fs.writeFileSync(file, jar, { mode: 0o600 });
+    return { file, jar };
+  };
+  const STORES = ['indexedDB', 'cacheStorage', 'serviceWorker', 'opfs', 'storageBucket'];
+  // In the page: with a value, store it in one store and wait until the store says it is
+  // kept; without one, read back what that store holds ('' for nothing).
+  const inPage = async ([store, value]) => {
+    const idb = (factory, name) =>
+      new Promise((resolve, reject) => {
+        const open = factory.open(name, 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('s');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('s', value === undefined ? 'readonly' : 'readwrite');
+          const req = value === undefined ? tx.objectStore('s').get('k') : tx.objectStore('s').put(value, 'k');
+          tx.oncomplete = () => {
+            db.close();
+            resolve(value === undefined ? (req.result ?? '') : '');
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+      });
+    if (store === 'indexedDB') return idb(indexedDB, 'db');
+    if (store === 'cacheStorage') {
+      if (value === undefined) return (await (await caches.match('/marker'))?.text()) ?? '';
+      return void (await (await caches.open('c')).put('/marker', new Response(value)));
+    }
+    if (store === 'serviceWorker') {
+      if (value === undefined)
+        return (await navigator.serviceWorker.getRegistrations()).map((r) => new URL((r.active ?? r.waiting ?? r.installing).scriptURL).search.slice(3)).join('');
+      await navigator.serviceWorker.register(`/sw.js?m=${value}`);
+      return void (await navigator.serviceWorker.ready);
+    }
+    if (store === 'opfs') {
+      const root = await navigator.storage.getDirectory();
+      if (value === undefined) return root.getFileHandle('marker').then((h) => h.getFile()).then((f) => f.text(), () => '');
+      const w = await (await root.getFileHandle('marker', { create: true })).createWritable();
+      await w.write(value);
+      return void (await w.close());
+    }
+    if (store === 'storageBucket') {
+      if (value === undefined && !(await navigator.storageBuckets.keys()).includes('bucket')) return '';
+      return idb((await navigator.storageBuckets.open('bucket')).indexedDB, 'db');
+    }
+    throw new Error(`no store ${store}`);
+  };
+  /** One read of `name`: `act` runs on a page of the fixture origin; the jar is written back only when `writeBack`. */
+  const read = async (name, file, act, writeBack) => {
+    const s = await openSessionContext(name, file);
+    try {
+      assert.ok(s.profile, 'read in its persistent read profile');
+      const page = await s.context.newPage();
+      await page.goto(`${base}/`);
+      const out = await act(page);
+      if (writeBack) await writeBackSessionJar(s.context, file, s.profile);
+      return out;
+    } finally {
+      await s.close();
+    }
+  };
+  const savedLocalStorage = (file) => {
+    const o = JSON.parse(fs.readFileSync(file, 'utf8')).origins.find((x) => x.origin === base);
+    return Object.fromEntries((o?.localStorage ?? []).map((i) => [i.name, i.value]));
+  };
+
+  for (const store of STORES) {
+    await t.test(`X1: ${store} a no-jar read stored is gone for the next ok read, so its page cannot copy it into the file`, async () => {
+      const name = `x1${store}`;
+      const { file, jar } = jarFor(name);
+      const marker = `${store}-from-skipped-chain`;
+      // The no-jar read: it stores the marker, and the store gives it back, so it was really written.
+      const stored = await read(name, file, async (page) => {
+        await page.evaluate(inPage, [store, marker]);
+        return page.evaluate(inPage, [store]);
+      }, false);
+      assert.equal(stored, marker, `the no-jar read stored the marker in ${store}`);
+      assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the no-jar read left the file as it was');
+      // The ok read: its page copies whatever that store holds into localStorage, then the jar is written back.
+      const found = await read(name, file, async (page) => {
+        const f = await page.evaluate(inPage, [store]);
+        await page.evaluate((v) => {
+          localStorage.setItem('promoted', v);
+          localStorage.setItem('seen', '1');
+        }, f);
+        return f;
+      }, true);
+      const text = fs.readFileSync(file, 'utf8');
+      assert.equal(savedLocalStorage(file).seen, '1', 'the ok read wrote its jar back');
+      assert.ok(!text.includes(marker), `the marker the no-jar read stored in ${store} never reaches the file`);
+      assert.equal(found, '', `the ok read's page finds nothing in ${store}`);
+    });
+  }
+
+  // A stamp a server built from e6de5b8 wrote vouched only that Local Storage held nothing
+  // untrusted, so under this build it must read cold: what else that server left (here
+  // IndexedDB) is dropped too.
+  await t.test('X1 migration: a stamp an e6de5b8 server wrote leaves the profile untrusted', async () => {
+    const name = 'x1migrate';
+    const { file, jar } = jarFor(name);
+    const marker = 'indexedDB-under-an-old-stamp';
+    const stored = await read(name, file, async (page) => {
+      await page.evaluate(inPage, ['indexedDB', marker]);
+      return page.evaluate(inPage, ['indexedDB']);
+    }, false);
+    assert.equal(stored, marker, 'the no-jar read stored the marker in indexedDB');
+    // e6de5b8's stampOf, over the file as it is now.
+    const e6de5b8Stamp = createHash('sha256').update('written-back\0').update(jar).digest('hex');
+    fs.writeFileSync(stamp(name), e6de5b8Stamp, { mode: 0o600 });
+    const found = await read(name, file, async (page) => {
+      const f = await page.evaluate(inPage, ['indexedDB']);
+      await page.evaluate((v) => {
+        localStorage.setItem('promoted', v);
+        localStorage.setItem('seen', '1');
+      }, f);
+      return f;
+    }, true);
+    assert.equal(savedLocalStorage(file).seen, '1', 'the ok read wrote its jar back');
+    assert.ok(!fs.readFileSync(file, 'utf8').includes(marker), 'what the old server left in indexedDB never reaches the file');
+    assert.equal(found, '', 'the ok read\'s page finds nothing in indexedDB');
+  });
+
+  await t.test('consecutive ok reads carry every store over', async () => {
+    const name = 'x1carry';
+    const { file } = jarFor(name);
+    await read(name, file, async (page) => {
+      for (const store of STORES) await page.evaluate(inPage, [store, `${store}-kept`]);
+    }, true);
+    assert.ok(fs.existsSync(stamp(name)), 'the ok read left the profile trusted');
+    const back = await read(name, file, async (page) => {
+      const got = {};
+      for (const store of STORES) got[store] = await page.evaluate(inPage, [store]);
+      return got;
+    }, true);
+    assert.deepEqual(back, Object.fromEntries(STORES.map((s) => [s, `${s}-kept`])));
+  });
+
+  await t.test('X2: a warm profile (the last read wrote back) still drops what a no-jar read stored', async () => {
+    const name = 'x2warm';
+    const { file } = jarFor(name);
+    const setKey = (key) => (page) => page.evaluate((k) => localStorage.setItem(k, '1'), key);
+    await read(name, file, setKey('first'), true);
+    assert.ok(fs.existsSync(stamp(name)), 'the ok read left the profile trusted');
+    const afterOk = fs.readFileSync(file, 'utf8');
+    await read(name, file, (page) => page.evaluate(() => localStorage.setItem('token', 'from-skipped-chain')), false);
+    assert.equal(fs.readFileSync(file, 'utf8'), afterOk, 'the no-jar read left the file as it was');
+    const trustedAfterNoJar = fs.existsSync(stamp(name));
+    await read(name, file, setKey('third'), true);
+    const keys = savedLocalStorage(file);
+    assert.equal(keys.token, undefined, 'the no-jar read\'s localStorage never reaches the file');
+    assert.equal(keys.third, '1', 'the ok read\'s own localStorage is written back');
+    assert.equal(trustedAfterNoJar, false, 'a read that kept no jar leaves the profile untrusted');
   });
 });
 

@@ -953,21 +953,31 @@ async function lockReadProfile(key: string): Promise<() => void> {
  * takes it away before the browser opens on the profile (claimReadProfile).
  */
 const SEED_STAMP = '.pwmcp-session-seed';
-// Salted, so a stamp an older server wrote at seed time, before any write-back, matches
-// no file: each profile it left reads cold once.
-const stampOf = (text: string) => createHash('sha256').update('written-back\0').update(text).digest('hex');
+// Salted, so a stamp an older server wrote matches no file and each profile it left reads
+// cold once: one written at seed time, before any write-back, and one from a server that
+// dropped only Local Storage from an untrusted profile ('written-back', e6de5b8), whose
+// stamp vouches for nothing else in `Default`.
+const stampOf = (text: string) => createHash('sha256').update('written-back,default-reset\0').update(text).digest('hex');
 
 /**
  * Whether the profile can be read warm: it still holds what the file `text` says,
  * because the read before this one wrote its jar back. Decided before the browser
  * opens on the profile, and the stamp is taken away here for the length of this
  * read. So a read that ends any other way (a sign-in step, a wall, a throw, a kill
- * mid-read) leaves the profile untrusted, and the next read drops the localStorage
- * it wrote: it never reaches the file through a later write-back (engineering-security
- * i1 row 9). Dropped from disk, while no browser holds the profile, because
- * setStorageState clears only the origins its own browser has visited, and a fresh
- * launch has visited none. Throws when the profile cannot be made safe to read;
- * the caller then reads ephemeral.
+ * mid-read) leaves the profile untrusted, and the next read drops everything that
+ * read stored: none of it reaches the file through a later write-back, directly or
+ * through a page that copies it (engineering-security i1 row 9, X1).
+ *
+ * Dropped from disk, while no browser holds the profile, because setStorageState
+ * clears only the origins its own browser has visited, and a fresh launch has
+ * visited none. All of `Default` goes, not a list of its stores: every store a page
+ * can write lives there (Local Storage, Session Storage, IndexedDB, Service Worker
+ * with its CacheStorage, WebStorage for storage buckets, File System for OPFS,
+ * Cookies, Cache; observed on the bundled Chromium, 2026-12-05), and a list would
+ * miss the next one Chromium adds. Chrome makes a new `Default` at launch, as on a
+ * profile's first read; the dir itself and its browser-wide files stay. The stamp
+ * goes first, so a read killed mid-delete leaves the profile untrusted. Throws when
+ * the profile cannot be made safe to read; the caller then reads ephemeral.
  */
 function claimReadProfile(dir: string, text: string): boolean {
   const stamp = path.join(dir, SEED_STAMP);
@@ -979,7 +989,7 @@ function claimReadProfile(dir: string, text: string): boolean {
   }
   fs.rmSync(stamp, { force: true });
   const trusted = seen === stampOf(text);
-  if (!trusted) fs.rmSync(path.join(dir, 'Default', 'Local Storage'), { recursive: true, force: true });
+  if (!trusted) fs.rmSync(path.join(dir, 'Default'), { recursive: true, force: true });
   return trusted;
 }
 
@@ -991,9 +1001,9 @@ function claimReadProfile(dir: string, text: string): boolean {
  * What carries over between reads is the rest: cache, localStorage, IndexedDB.
  *
  * Only when the profile is not `trusted` (claimReadProfile: a new capture, the first
- * read, or a last read that kept no jar) is the file's whole storageState applied,
- * localStorage with it. setStorageState clears the cache too, so doing that on every
- * read would throw the carried-over state away.
+ * read, or a last read that kept no jar; its stores are already gone from disk) is
+ * the file's whole storageState applied, localStorage with it. setStorageState clears
+ * the cache too, so doing that on every read would throw the carried-over state away.
  */
 async function seedFromSession(context: BrowserContext, text: string, trusted: boolean): Promise<void> {
   const state = JSON.parse(text) as Parameters<BrowserContext['setStorageState']>[0] & object;
