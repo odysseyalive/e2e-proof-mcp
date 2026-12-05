@@ -33,6 +33,7 @@ import {
   type LoginResult,
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
+import { watchSignInHops } from '../sign-in-hops.js';
 import { withRender } from '../render-lane.js';
 import { anyStopped, guardRender, stoppedNote, type StopGuard } from '../stop-guard.js';
 import { findXvfb } from '../xvfb.js';
@@ -1861,29 +1862,6 @@ async function watchHops(page: Page, stop: HopStop): Promise<{ hit: () => boolea
   });
   await cdp.send('Network.enable');
   return { hit: () => hit };
-}
-
-/**
- * Whether a session read's main frame was sent through a sign-in step (looksLikeSignIn) on
- * its way, while the asked URL is none: every main-frame document request, each redirect
- * hop of a chain included, as Chrome reports it (Network.requestWillBeSent, as watchHops).
- * A 302 through /login never commits, so where the page committed and where it was read
- * both miss it (engineering-security i1 F2). Watch only: no Fetch, no route, nothing paused
- * or reordered (watchHops says why). Only the yes or no is kept, never a URL: a sign-in
- * hop carries codes and tokens.
- */
-async function watchSignInHops(page: Page, url: string): Promise<{ seen: () => boolean }> {
-  const cdp = await page.context().newCDPSession(page);
-  const tree = (await cdp.send('Page.getFrameTree')) as { frameTree: { frame: { id: string } } };
-  const mainFrame = tree.frameTree.frame.id;
-  const askedSignIn = looksLikeSignIn(url);
-  let seen = false;
-  cdp.on('Network.requestWillBeSent', (e: { type?: string; frameId?: string; request: { url: string } }) => {
-    if (seen || askedSignIn || e.type !== 'Document' || e.frameId !== mainFrame) return;
-    if (looksLikeSignIn(e.request.url)) seen = true;
-  });
-  await cdp.send('Network.enable');
-  return { seen: () => seen };
 }
 
 /** A login wall's error: server text only, no URL. */

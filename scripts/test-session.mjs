@@ -186,6 +186,23 @@ function startApp() {
       });
       return;
     }
+    // A silent re-login (i1 F2): a saved session the site sends through its SSO sign-in
+    // step, which sets a cookie and 302s straight back, so the probe lands on the page.
+    if (req.url === '/hopapp') {
+      if (!authed || !/(?:^|;\s*)hop=1(?:;|$)/.test(cookie)) {
+        res.writeHead(302, { Location: '/signin/sso?next=%2Fhopapp' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'roll=2; Path=/; Max-Age=3600' });
+      res.end('<!DOCTYPE html><html><head><title>Account</title></head><body><h1>Welcome demo</h1></body></html>');
+      return;
+    }
+    if (req.url === '/signin/sso?next=%2Fhopapp') {
+      res.writeHead(302, { 'Set-Cookie': 'hop=1; Path=/', Location: '/hopapp' });
+      res.end();
+      return;
+    }
     if (req.url?.startsWith('/app')) {
       if (!authed) {
         res.writeHead(302, { Location: '/login' });
@@ -873,6 +890,21 @@ test('session_status: a bot wall is unreachable + walled, never fresh, and the j
   const s = await sessionStatus({ name: 'walled', probeUrl: `${base}/walled` });
   assert.equal(s.state, 'unreachable');
   assert.equal(s.walled, true);
+  assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the captured jar is left exactly as it was');
+});
+
+// engineering-security i1 F2, the session_status half: the probe judged sign-in by the URL
+// it landed on, so a chain through the site's sign-in step that came back to the page was
+// 'fresh' and rolled its jar forward. Where it was sent on the way counts now.
+test('session_status: a probe sent through a sign-in step and back is stale, and the jar is not rewritten', async () => {
+  const file = path.join(process.env.E2E_PROOF_MCP_SESSIONS, 'hopstatus.json');
+  const jar = JSON.stringify({
+    cookies: [{ name: 'sid', value: 'ok', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
+    origins: [],
+  });
+  fs.writeFileSync(file, jar, { mode: 0o600 });
+  const s = await sessionStatus({ name: 'hopstatus', probeUrl: `${base}/hopapp` });
+  assert.equal(s.state, 'stale');
   assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the captured jar is left exactly as it was');
 });
 

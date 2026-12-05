@@ -44,6 +44,7 @@ import {
 } from '../secrets.js';
 import { registrableDomain, storageStateDomains, wrapUntrusted } from '../exfil.js';
 import { startDoneButton, type DoneButton } from '../login-done.js';
+import { watchSignInHops } from '../sign-in-hops.js';
 import { classifyHealth, extractReadable, isBotManagerCookie, jarWorthKeeping, wallLanding } from '../extract.js';
 import { bindSession } from '../upstream.js';
 import { cookieSentTo, identitySite, openSessionContext, writeBackSessionJar, type SessionContext } from '../browser.js';
@@ -2325,6 +2326,18 @@ async function statusVerdict(opts: StatusOptions): Promise<StatusResult> {
     session = await openSessionContext(opts.name, file);
     const context = session.context;
     const page = await context.newPage();
+    // Where the probe's main frame was sent on the way (src/sign-in-hops.ts): a chain through a
+    // sign-in step means the saved session needed a login, even when it came back to the page
+    // (engineering-security i1 F2). A `wall-` clearance has no login and is not watched, as in
+    // web_fetch. A probe that cannot watch says nothing about the session and saves nothing.
+    let signInHops: { seen: () => boolean } | undefined;
+    if (!opts.name.toLowerCase().startsWith(WALL_SESSION_PREFIX)) {
+      try {
+        signInHops = await watchSignInHops(page, probeUrl);
+      } catch {
+        return { name: opts.name, state: 'unreachable', checkedAt };
+      }
+    }
     let resp;
     try {
       resp = await page.goto(probeUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
@@ -2335,7 +2348,7 @@ async function statusVerdict(opts: StatusOptions): Promise<StatusResult> {
     }
 
     const url = page.url();
-    let stale = /\/(login|signin|sign-in|auth)(\b|\/|\?)/i.test(url);
+    let stale = /\/(login|signin|sign-in|auth)(\b|\/|\?)/i.test(url) || signInHops?.seen() === true;
     if (!stale && opts.loginIndicator) {
       if (url.includes(opts.loginIndicator)) stale = true;
       else stale = (await page.$(opts.loginIndicator).catch(() => null)) !== null;
@@ -2349,7 +2362,8 @@ async function statusVerdict(opts: StatusOptions): Promise<StatusResult> {
       const health = classifyHealth(html, resp?.status() ?? 0, extractReadable(html, url).text, url);
       if (!jarWorthKeeping(health)) return { name: opts.name, state: 'unreachable', walled: true, checkedAt };
     }
-    if (!stale) {
+    // Seen up to the write itself, not only up to the verdict.
+    if (!stale && !signInHops?.seen()) {
       // Rolling session write-back: a fresh probe just made an authed request,
       // and the site answered with refreshed cookies. Persisting them turns a
       // periodic status check into a KEEPALIVE — the session's expiry rolls
