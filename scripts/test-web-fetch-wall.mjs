@@ -1175,16 +1175,21 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
+  // Q5's second origin: another port, so another origin. No page of `base` loads anything from it.
+  const otherServer = http.createServer((req, res) => res.setHeader('content-type', 'text/html').end('<html><body><p>Other</p></body></html>'));
+  await new Promise((r) => otherServer.listen(0, '127.0.0.1', r));
+  const other = `http://127.0.0.1:${otherServer.address().port}`;
   t.after(async () => {
     server.close();
+    otherServer.close();
     await closeBrowser();
   });
   const stamp = (name) => path.join(process.env.E2E_PROOF_MCP_READ_PROFILES, name, '.pwmcp-session-seed');
-  const jarFor = (name) => {
+  const jarFor = (name, origins = []) => {
     const file = path.join(sessions, `${name}.json`);
     const jar = JSON.stringify({
       cookies: [{ name: 'sid', value: 'human', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
-      origins: [],
+      origins,
     });
     fs.writeFileSync(file, jar, { mode: 0o600 });
     return { file, jar };
@@ -1247,8 +1252,8 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
       await s.close();
     }
   };
-  const savedLocalStorage = (file) => {
-    const o = JSON.parse(fs.readFileSync(file, 'utf8')).origins.find((x) => x.origin === base);
+  const savedLocalStorage = (file, origin = base) => {
+    const o = JSON.parse(fs.readFileSync(file, 'utf8')).origins.find((x) => x.origin === origin);
     return Object.fromEntries((o?.localStorage ?? []).map((i) => [i.name, i.value]));
   };
 
@@ -1338,6 +1343,63 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
     assert.equal(keys.token, undefined, 'the no-jar read\'s localStorage never reaches the file');
     assert.equal(keys.third, '1', 'the ok read\'s own localStorage is written back');
     assert.equal(trustedAfterNoJar, false, 'a read that kept no jar leaves the profile untrusted');
+  });
+
+  // Q5 (engineering-security i1, 2026-12-05): storageState() saves only the origins this
+  // browser visited, and only those with localStorage left (playwright-core coreBundle.js
+  // storageState: `_origins`, `hasStorage`). A cold read visits every origin the file names
+  // (setStorageState restores each), so the write-back keeps them all. A warm read reseeds
+  // cookies only and visits just what its page does, so the write-back drops every other
+  // origin the file carried. A merge keyed on storageState() alone cannot fix that: an origin
+  // the read visited and emptied is missing from it too, exactly like one it never visited.
+  const twoOrigins = () => [
+    { origin: base, localStorage: [{ name: 'keep', value: 'a' }] },
+    { origin: other, localStorage: [{ name: 'keep', value: 'b' }] },
+  ];
+  const setKey = (key) => (page) => page.evaluate((k) => localStorage.setItem(k, '1'), key);
+  const savedOrigins = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).origins.map((o) => o.origin);
+
+  await t.test('Q5 cold: a read that visits one origin keeps the localStorage the file holds for another', async () => {
+    const name = 'q5cold';
+    const { file } = jarFor(name, twoOrigins());
+    await read(name, file, setKey('seen'), true);
+    assert.deepEqual(savedLocalStorage(file), { keep: 'a', seen: '1' }, 'the visited origin is written back with what the read added');
+    assert.deepEqual(savedLocalStorage(file, other), { keep: 'b' }, 'the origin the read never visited keeps its localStorage');
+  });
+
+  await t.test('Q5 warm: a read that visits one origin, on a profile the last read wrote back, and the file\'s other origin', async (t2) => {
+    const name = 'q5warm';
+    const { file } = jarFor(name, twoOrigins());
+    await read(name, file, setKey('first'), true);
+    assert.ok(fs.existsSync(stamp(name)), 'the first ok read left the profile trusted, so the next read is warm');
+    assert.deepEqual(savedLocalStorage(file, other), { keep: 'b' }, 'the first (cold) read kept the unvisited origin');
+    await read(name, file, setKey('second'), true);
+    assert.deepEqual(savedLocalStorage(file), { keep: 'a', first: '1', second: '1' }, 'the warm read wrote its own origin back');
+    const afterWarm = savedLocalStorage(file, other);
+    // What the file lost is still in the profile, so the loss is the file's alone until the
+    // profile is next reset (a read that keeps no jar, or one that falls back to ephemeral).
+    const inProfile = await read(name, file, async (page) => {
+      await page.goto(`${other}/`);
+      return page.evaluate(() => localStorage.getItem('keep'));
+    }, false);
+    assert.equal(inProfile, 'b', 'the warm profile still holds the unvisited origin\'s localStorage');
+    await t2.test('the warm write-back keeps the unvisited origin in the file', {
+      todo: 'Q5 confirmed, fix deferred: writeBackSessionJar replaces origins with storageState(), which a warm read never filled for an origin it did not visit',
+    }, () => {
+      assert.deepEqual(afterWarm, { keep: 'b' }, 'the origin the warm read never visited keeps its localStorage');
+    });
+  });
+
+  await t.test('Q5 emptied: an origin a read visited and emptied is not in storageState() at all, cold or warm', async () => {
+    const clear = (page) => page.evaluate(() => localStorage.clear());
+    const cold = jarFor('q5emptycold', twoOrigins()).file;
+    await read('q5emptycold', cold, clear, true);
+    assert.deepEqual(savedOrigins(cold), [other], 'cold: the emptied origin is gone from the file and the other one kept');
+    const warm = jarFor('q5emptywarm', twoOrigins()).file;
+    await read('q5emptywarm', warm, setKey('first'), true);
+    assert.ok(fs.existsSync(stamp('q5emptywarm')), 'the first ok read left the profile trusted, so the next read is warm');
+    await read('q5emptywarm', warm, clear, true);
+    assert.equal(savedOrigins(warm).includes(base), false, 'warm: the emptied origin is gone from the file, not saved as an empty entry');
   });
 });
 
