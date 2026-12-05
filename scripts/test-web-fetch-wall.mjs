@@ -57,7 +57,7 @@ const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, legacyRefusalAt, R
 const WR = await import('../dist/wall-rules.js');
 const WL = await import('../dist/wall-ladder.js');
 const { classifyWall } = await import('../dist/extract.js');
-const { parseReadOut, READ_OUT_EXPR } = await import('../dist/tools/session.js');
+const { parseReadOut, READ_OUT_EXPR, sessionStatus } = await import('../dist/tools/session.js');
 
 // Every test that reaches the learned wall store gets a walls dir of its own: all the
 // fixtures share the host 127.0.0.1, and the window budget is per host per day.
@@ -1071,6 +1071,90 @@ test('web_fetch: a session read whose chain passes through a sign-in step is a l
     const after = fs.readFileSync(file, 'utf8');
     assert.notEqual(after, jar, 'a clearance read that came back as content writes its jar back, as today');
     assert.ok(JSON.parse(after).cookies.some((c) => c.name === 'roll' && c.value === '2'));
+  });
+});
+
+// engineering-security, i1 row 9 (2026-12-04): a session read through a sign-in step keeps no
+// jar, and every read reseeds cookies from the file, but the read profile kept that read's
+// localStorage. The next 'ok' read then wrote it to the file one read late (its storageState()
+// reads the profile), and session_status reads in the same profile. Only a read that wrote its
+// jar back leaves the profile trusted; any other end starts the next read from the file's origins.
+test('session read profile: localStorage a read that kept no jar wrote never reaches the session file', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const page = (title, script) =>
+    `<html><head><title>${title}</title><script>${script}</script></head><body><article><p>${'Welcome to the shop front page. '.repeat(80)}</p></article></body></html>`;
+  const server = http.createServer((req, res) => {
+    const sso = /(^|;\s*)sso=1/.test(req.headers.cookie ?? '');
+    // The no-jar read: a silent re-login (302 through /login and back) whose page stores a token.
+    if (req.url === '/mine') {
+      if (!sso) return void res.writeHead(302, { location: '/login?next=%2Fmine' }).end();
+      return void res.setHeader('content-type', 'text/html').end(page('Mine', "localStorage.setItem('token', 'from-skipped-chain')"));
+    }
+    if (req.url.startsWith('/login?next=')) return void res.writeHead(302, { location: '/mine', 'set-cookie': 'sso=1; Path=/' }).end();
+    // The next read: an ordinary page of the same origin, read as content, storing a key of its own.
+    if (req.url === '/plain')
+      return void res.setHeader('set-cookie', 'roll=2; Path=/').setHeader('content-type', 'text/html').end(page('Plain', "localStorage.setItem('seen', '1')"));
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.close();
+    await closeBrowser();
+  });
+  const stamp = (name) => path.join(process.env.E2E_PROOF_MCP_READ_PROFILES, name, '.pwmcp-session-seed');
+  const jarFor = (name, origins) => {
+    const file = path.join(sessions, `${name}.json`);
+    const jar = JSON.stringify({
+      cookies: [{ name: 'sid', value: 'human', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
+      origins,
+    });
+    fs.writeFileSync(file, jar, { mode: 0o600 });
+    return { file, jar };
+  };
+  // The 'ok' read after the no-jar one: it writes its jar back, and the file's localStorage is returned.
+  const okRead = async (name, file, jar) => {
+    const r = await fetchUrl({ url: `${base}/plain`, session: name }, { trust: 'stdio' });
+    assert.equal(r.fetchStatus, 'ok', `${r.fetchStatus}: ${r.error}`);
+    const after = fs.readFileSync(file, 'utf8');
+    assert.notEqual(after, jar, 'the ok read wrote its jar back');
+    const saved = JSON.parse(after);
+    assert.ok(saved.cookies.some((c) => c.name === 'roll' && c.value === '2'), 'with the cookie the ok read was handed');
+    assert.ok(fs.existsSync(stamp(name)), 'read in its own persistent read profile, which the write-back left trusted');
+    const o = saved.origins.find((x) => x.origin === base);
+    return Object.fromEntries((o?.localStorage ?? []).map((i) => [i.name, i.value]));
+  };
+
+  for (const [label, origins] of [
+    ['a file with no origins', () => []],
+    ['a file whose origin has localStorage of its own', () => [{ origin: base, localStorage: [{ name: 'keep', value: 'human' }] }]],
+  ]) {
+    await t.test(`web_fetch then web_fetch, ${label}`, async () => {
+      const name = `lscarry${origins().length}`;
+      const { file, jar } = jarFor(name, origins());
+      const r = await fetchUrl({ url: `${base}/mine`, session: name }, { trust: 'stdio' });
+      assert.equal(r.fetchStatus, 'login-wall', `${r.fetchStatus} at ${r.url}`);
+      assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the no-jar read left the file as it was');
+      // What a kill mid-read relies on: no read but a written-back one leaves the profile trusted.
+      const trustedAfterNoJar = fs.existsSync(stamp(name));
+      const keys = await okRead(name, file, jar);
+      assert.equal(keys.token, undefined, 'the skipped chain\'s localStorage never reaches the file');
+      assert.equal(keys.seen, '1', 'the ok read\'s own localStorage is written back');
+      assert.equal(keys.keep, origins().length ? 'human' : undefined, 'the file\'s own localStorage is kept');
+      assert.equal(trustedAfterNoJar, false, 'a read that kept no jar leaves the profile untrusted');
+    });
+  }
+
+  await t.test('session_status then web_fetch: the probe through a sign-in step is stale, and its localStorage never reaches the file', async () => {
+    const name = 'lscarrystatus';
+    const { file, jar } = jarFor(name, []);
+    const s = await sessionStatus({ name, probeUrl: `${base}/mine` });
+    assert.equal(s.state, 'stale');
+    assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the stale probe left the file as it was');
+    const trustedAfterNoJar = fs.existsSync(stamp(name));
+    const keys = await okRead(name, file, jar);
+    assert.equal(keys.token, undefined, 'the probe\'s localStorage never reaches the file');
+    assert.equal(keys.seen, '1');
+    assert.equal(trustedAfterNoJar, false, 'a probe that kept no jar leaves the profile untrusted');
   });
 });
 

@@ -947,9 +947,41 @@ async function lockReadProfile(key: string): Promise<() => void> {
   };
 }
 
-/** Which saved jar a read profile was last seeded from or wrote back. Inside the profile, so it goes with it. */
+/**
+ * The saved jar a read profile last wrote back, so it holds what the file says. Inside
+ * the profile, so it goes with it. Only writeBackSessionJar writes it, and every read
+ * takes it away before the browser opens on the profile (claimReadProfile).
+ */
 const SEED_STAMP = '.pwmcp-session-seed';
-const stampOf = (text: string) => createHash('sha256').update(text).digest('hex');
+// Salted, so a stamp an older server wrote at seed time, before any write-back, matches
+// no file: each profile it left reads cold once.
+const stampOf = (text: string) => createHash('sha256').update('written-back\0').update(text).digest('hex');
+
+/**
+ * Whether the profile can be read warm: it still holds what the file `text` says,
+ * because the read before this one wrote its jar back. Decided before the browser
+ * opens on the profile, and the stamp is taken away here for the length of this
+ * read. So a read that ends any other way (a sign-in step, a wall, a throw, a kill
+ * mid-read) leaves the profile untrusted, and the next read drops the localStorage
+ * it wrote: it never reaches the file through a later write-back (engineering-security
+ * i1 row 9). Dropped from disk, while no browser holds the profile, because
+ * setStorageState clears only the origins its own browser has visited, and a fresh
+ * launch has visited none. Throws when the profile cannot be made safe to read;
+ * the caller then reads ephemeral.
+ */
+function claimReadProfile(dir: string, text: string): boolean {
+  const stamp = path.join(dir, SEED_STAMP);
+  let seen = '';
+  try {
+    seen = fs.readFileSync(stamp, 'utf8').trim();
+  } catch {
+    /* never seeded, or the last read did not write back */
+  }
+  fs.rmSync(stamp, { force: true });
+  const trusted = seen === stampOf(text);
+  if (!trusted) fs.rmSync(path.join(dir, 'Default', 'Local Storage'), { recursive: true, force: true });
+  return trusted;
+}
 
 /**
  * Put the saved session into the profile. The FILE is the identity, never the
@@ -958,23 +990,15 @@ const stampOf = (text: string) => createHash('sha256').update(text).digest('hex'
  * out of the file (keepSavedBotCookies) does not live on in the profile either.
  * What carries over between reads is the rest: cache, localStorage, IndexedDB.
  *
- * Only when the file is one this profile has not seen (a new capture, or the first
- * read) is its whole storageState applied, localStorage with it. setStorageState
- * clears every origin's storage first, so doing that on every read would throw the
- * carried-over state away.
+ * Only when the profile is not `trusted` (claimReadProfile: a new capture, the first
+ * read, or a last read that kept no jar) is the file's whole storageState applied,
+ * localStorage with it. setStorageState clears the cache too, so doing that on every
+ * read would throw the carried-over state away.
  */
-async function seedFromSession(context: BrowserContext, dir: string, file: string): Promise<void> {
-  const text = fs.readFileSync(file, 'utf8');
+async function seedFromSession(context: BrowserContext, text: string, trusted: boolean): Promise<void> {
   const state = JSON.parse(text) as Parameters<BrowserContext['setStorageState']>[0] & object;
-  let seen = '';
-  try {
-    seen = fs.readFileSync(path.join(dir, SEED_STAMP), 'utf8').trim();
-  } catch {
-    /* never seeded */
-  }
-  if (seen !== stampOf(text)) {
+  if (!trusted) {
     await context.setStorageState(state);
-    fs.writeFileSync(path.join(dir, SEED_STAMP), stampOf(text), { mode: 0o600 });
     return;
   }
   await context.clearCookies();
@@ -1303,12 +1327,14 @@ export async function openSessionContext(name: string, file: string): Promise<Se
     try {
       clearStaleSingletons(dir);
       if (isOccupied(dir)) throw new Error('another process is reading with it');
+      const text = fs.readFileSync(file, 'utf8');
+      const trusted = claimReadProfile(dir, text);
       context = await launchStealthProfile(dir);
       // Registered for ownership, status and shutdown. Call-scoped, so never
       // idle-closed: it closes when its one read is done.
       const ctx = context;
       const handle = (tracker = trackBrowser({ kind: 'read-profile', userDataDir: dir, session: name, close: () => ctx.close() }));
-      await seedFromSession(context, dir, file);
+      await seedFromSession(context, text, trusted);
       return {
         context: ctx,
         profile: dir,
@@ -1383,5 +1409,6 @@ export async function writeBackSessionJar(context: BrowserContext, file: string,
   fs.writeFileSync(out, text, { mode: 0o600 }); // the mode only applies to a file this creates
   reassertOwnerOnly(out); // never throws; a failure is a stderr warning, not silence
   // This profile now holds what the file says, so the next read reseeds cookies only.
+  // The only place the stamp is written: no other end of a read leaves the profile trusted.
   if (profile) fs.writeFileSync(path.join(profile, SEED_STAMP), stampOf(text), { mode: 0o600 });
 }
