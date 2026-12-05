@@ -600,6 +600,9 @@ const WALLED = [
   // Imperva's block page, gs1uk.org 2026-11-25: served in place on the page asked
   // for, so only its title tells a solve window that the wall is still up.
   ['https://docs.example.com/guide', 'Pardon Our Interruption'],
+  // eBay's splashui challenge, ebay.de 2026-12-04: its own path, under a title in no wall
+  // list and text in German. WALL_PATH caught /splashui/captcha only.
+  ['https://www.ebay.de/splashui/challenge?ap=1&appName=orch', 'eBay'],
 ];
 
 test('DRIFT GUARD: wallUp() is the ONLY definition of a wall — no second inline check exists', () => {
@@ -702,6 +705,10 @@ test('challenge read-out: a failed or spoofed read is a wall, read again; never 
   // content() failed (the solve is reloading the page).
   assert.equal(readOutVerdict(403, undefined, url), 'wall');
   assert.equal(readOutVerdict(200, undefined, url), 'wall');
+  // A clean 200 page still on eBay's challenge path is no clearance, whatever it says (ebay.de, 2026-12-04).
+  const splash = 'https://www.ebay.de/splashui/challenge?ap=1&appName=orch';
+  assert.equal(readOutVerdict(200, page, splash), 'wall');
+  assert.equal(challengeCleared(splash, 'https://www.ebay.de/itm/336205838302', 'eBay'), false);
 });
 
 // engineering-security O2 re-review (carried into O3): the status and the HTML were two reads, so a

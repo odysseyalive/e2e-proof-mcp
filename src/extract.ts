@@ -71,9 +71,13 @@ export interface Citation {
  * (Reddit's, 2026-12-04, read `ok` at 134 characters). Prose only, never the widget
  * markup: an ordinary page loads an invisible reCAPTCHA (Reddit's own posts page) or
  * a contact form's checkbox, and the substantial-body guard in classifyHealth still applies.
+ *
+ * "Ihr Browser wird geprüft" is eBay's challenge page in German (ebay.de, 2026-12-04). It
+ * covers that page served in place on the URL asked for; where it lands on its own path,
+ * wallLanding decides in every language. Other locales are not listed here.
  */
 const BLOCK_TELL =
-  /unusual traffic|are you a robot|not a robot|bot verification|captcha|verify(ing)? (that )?you are (a )?human|checking your browser|access denied|your support id is|pardon our interruption|think you were a bot|prove (that )?you(?:'|’| a)re (a )?human|prove your humanity|not for bots|(let us know|confirm|verify) (that )?you(?:'|’| a)re a real person|complete the challenge below/i;
+  /unusual traffic|are you a robot|not a robot|bot verification|captcha|verify(ing)? (that )?you are (a )?human|checking your browser|access denied|your support id is|pardon our interruption|think you were a bot|prove (that )?you(?:'|’| a)re (a )?human|prove your humanity|not for bots|(let us know|confirm|verify) (that )?you(?:'|’| a)re a real person|complete the challenge below|ihr browser wird geprüft/i;
 /**
  * Who served the wall, when the markup says so. Only signatures seen on a real
  * fetch are listed; an unrecognised wall is still 'blocked', just unnamed. A
@@ -109,6 +113,26 @@ const WALL_VENDORS: [RegExp, string, anyLength?: true][] = [
   // quotes it at length still passes the size guard.
   [/incapsula incident id/i, 'Imperva (Incapsula)'],
 ];
+
+/**
+ * A landing on a bot wall's own challenge page, by its path: eBay's /splashui/challenge
+ * (a script check) and /splashui/captcha (hCaptcha). The path is the same in every
+ * language the page is served in, and its text is not: ebay.de, 2026-12-04, came back
+ * 'ok' with "Ihr Browser wird geprüft..." as the body. Anchored at the start of the
+ * path, so an article whose slug names the page, or a query carrying it as a return
+ * URL, is no landing.
+ */
+const WALL_LANDING = /^\/splashui\/(?:challenge|captcha)(?:\/|$)/i;
+
+/** Whether a URL is a bot wall's own challenge page (WALL_LANDING). No URL, or one that does not parse, is not. */
+export function wallLanding(url?: string): boolean {
+  if (!url) return false;
+  try {
+    return WALL_LANDING.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The text a person would see: the title and the body, with scripts, styles,
@@ -195,12 +219,15 @@ export function classifyWall(o: {
   headers: Record<string, string>;
   html: string;
   fetchStatus: FetchStatus;
+  /** The URL the page was read at: a challenge landing (wallLanding) is a challenge in any language. */
+  url?: string;
 }): WallClassLabel | undefined {
   const walledPage = o.fetchStatus === 'blocked';
   if (o.status === 429) return 'rate-limit';
   if (o.status >= 400 && (o.headers['retry-after'] ?? '').trim()) return 'rate-limit';
   if (o.status === 503 && !walledPage) return 'rate-limit';
   if (!walledPage) return undefined;
+  if (wallLanding(o.url)) return 'challenge';
   const head = o.html.slice(0, 60_000);
   if (/^\s*challenge\s*$/i.test(o.headers['cf-mitigated'] ?? '') || INTERACTIVE_WIDGET.test(head)) return 'challenge';
   if (BLOCK_TELL.test(visibleText(o.html).slice(0, 60_000)) || wallVendor(o.html)) return 'fingerprint';
@@ -253,11 +280,13 @@ const CONSENT_TELL = new RegExp(
 /**
  * Classify page health from the rendered HTML + HTTP status. Callers branch on
  * status, not content-type. `bodyText` (readable text, if already extracted)
- * sharpens soft-404 / paywall / truncation calls.
+ * sharpens soft-404 / paywall / truncation calls. `url`, the URL the page was read at,
+ * names a challenge landing (wallLanding) whatever the page says or how long it is.
  */
-export function classifyHealth(html: string, httpStatus = 200, bodyText?: string): FetchStatus {
+export function classifyHealth(html: string, httpStatus = 200, bodyText?: string, url?: string): FetchStatus {
   if (httpStatus === 404) return '404';
   if (httpStatus === 403 || httpStatus === 429) return 'blocked';
+  if (wallLanding(url)) return 'blocked';
 
   const body = bodyText ?? '';
   const short = body.length > 0 && body.length < 600;

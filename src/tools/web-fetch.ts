@@ -1488,9 +1488,12 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
       // this costs one click per domain, ever.
       await dismissConsent(page);
       const html = await page.content();
+      // Where that HTML was read, not where the navigation committed: a script hop onto a
+      // challenge path (wallLanding) lands after the commit, and the landing is the wall.
+      const readAt = canonicalUrl(page.url());
       // The page is in hand: from here on everything is pure code over a string.
       stage = 'extracting';
-      ({ result, classified } = pageResult(html, status, headers, url, finalUrl, opts, wallAdvice));
+      ({ result, classified } = pageResult(html, status, headers, url, readAt, opts, wallAdvice));
     }
 
     if (!loaded) {
@@ -1579,7 +1582,7 @@ function pageResult(
   let result: FetchResult;
   let classified: FetchStatus;
   let readable = extractReadable(html, finalUrl);
-  let fetchStatus = classifyHealth(html, status, readable.text);
+  let fetchStatus = classifyHealth(html, status, readable.text, finalUrl);
   // Sent somewhere that reads as a sign-in step: the page needs a login, or the
   // session's has lapsed. Checked before the wall test, since a login page that
   // carries a captcha widget is still a login page and must never open the
@@ -1665,7 +1668,7 @@ function pageResult(
           'Not a bot wall; retry later, or treat the source as unavailable';
   }
   // A 5xx that is no wall was renamed 'blocked' just above: classified as what it was.
-  const cls = classifyWall({ status, headers, html, fetchStatus: serverError ? 'ok' : classified });
+  const cls = classifyWall({ status, headers, html, fetchStatus: serverError ? 'ok' : classified, url: finalUrl });
   if (cls) {
     const vendor = wallVendor(html);
     wallMeta.set(result, {

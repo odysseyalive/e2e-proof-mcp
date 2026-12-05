@@ -185,6 +185,65 @@ test('fetchStatus: a long article about bots, on a site Imperva protects, stays 
   assert.equal(classifyHealth(titled, 200, text), 'ok');
 });
 
+// ebay.de, 2026-12-04 (run i1-web-fetch-ebay-de-20261204): an item URL read with the saved
+// clearance came back 'ok' with eBay's /splashui/challenge page as the text, in German, which no
+// English wall phrase matches. The fixture is reconstructed from the report; see its comment.
+const SPLASH_DE = 'https://www.ebay.de/splashui/challenge?ap=1&appName=orch&ru=https%3A%2F%2Fwww.ebay.de%2Fitm%2F336205838302';
+const SPLASH_EN =
+  '<html><head><title>eBay</title></head><body><p>Checking your browser before you access eBay.</p></body></html>';
+
+test('fetchStatus: a landing on eBay\'s splashui challenge is a wall in any language, however long, and a challenge', () => {
+  const h = html('ebay-splashui-de.html');
+  const { text } = extractReadable(h, SPLASH_DE);
+  assert.equal(classifyHealth(h, 200, text, SPLASH_DE), 'blocked');
+  // The landing decides, not the wording or the amount of text: a page in a language no
+  // phrase covers, and one long enough to pass the size guard, are both walls there.
+  const unknownTongue = '<html><head><title>eBay</title></head><body><p>Twoja przeglądarka jest sprawdzana</p></body></html>';
+  assert.equal(classifyHealth(unknownTongue, 200, 'Twoja przeglądarka jest sprawdzana', SPLASH_DE), 'blocked');
+  assert.equal(classifyHealth(h, 200, 'Text. '.repeat(400), SPLASH_DE), 'blocked');
+  assert.equal(classifyHealth(h, 200, text, 'https://www.ebay.de/splashui/captcha?ap=1&appName=orch'), 'blocked');
+  // One class, whatever the page's language: the German page and its English twin.
+  const cls = (page) => classifyWall({ status: 200, headers: {}, html: page, fetchStatus: 'blocked', url: SPLASH_DE });
+  assert.equal(cls(h), 'challenge');
+  assert.equal(cls(SPLASH_EN), 'challenge');
+  assert.equal(classifyWall({ status: 200, headers: {}, html: h, fetchStatus: 'ok', url: SPLASH_DE }), undefined);
+  // A wall never writes the clearance jar back (web_fetch's keepJar).
+  assert.equal(jarWorthKeeping(classifyHealth(h, 200, text, SPLASH_DE)), false);
+});
+
+test('fetchStatus: the German challenge sentence served in place is a wall on a short page', () => {
+  const h = html('ebay-splashui-de.html');
+  const item = 'https://www.ebay.de/itm/336205838302';
+  assert.equal(classifyHealth(h, 200, extractReadable(h, item).text, item), 'blocked');
+  assert.equal(classifyHealth(h, 200, extractReadable(h, item).text), 'blocked');
+});
+
+test('fetchStatus: a long German article quoting the challenge sentence, and paths that only mention splashui, stay ok', () => {
+  const article =
+    'Wer bei großen Händlern einkauft, sieht manchmal kurz eine Seite mit dem Satz „Ihr Browser wird geprüft“, ' +
+    'bevor das Angebot erscheint. Dahinter steckt ein Bot-Manager, der Menschen von Skripten unterscheiden soll. ' +
+    'Die Händler stimmen diese Systeme so ab, dass echte Kunden möglichst selten aufgehalten werden. '.repeat(20);
+  const h =
+    '<html lang="de"><head><title>Warum Shops Ihren Browser prüfen</title></head>' +
+    `<body><article><h1>Warum Shops Ihren Browser prüfen</h1><p>${article}</p></article></body></html>`;
+  const at = 'https://news.example.test/browser-pruefung';
+  const { text } = extractReadable(h, at);
+  assert.ok(text.length >= 1500, `a full article (${text.length} chars)`);
+  assert.equal(classifyHealth(h, 200, text, at), 'ok');
+  // Only a path that STARTS at /splashui/challenge or /splashui/captcha is the landing.
+  for (const u of [
+    'https://news.example.test/blog/splashui/challenge',
+    'https://www.ebay.de/splashuichallenge',
+    'https://www.ebay.de/splashui/challenger-reviews',
+    'https://www.ebay.de/itm/1?ru=%2Fsplashui%2Fchallenge',
+  ]) {
+    assert.equal(classifyHealth(h, 200, text, u), 'ok', u);
+  }
+  // No URL, or one that does not parse, is no evidence either way.
+  assert.equal(classifyHealth(h, 200, text, undefined), 'ok');
+  assert.equal(classifyHealth(h, 200, text, 'not a url'), 'ok');
+});
+
 test('readable: a results table whose rows all link out is kept, one row per line', () => {
   // egov.sos.state.or.us search, 2026-10-30: Readability kept the header table and
   // dropped the results, so `text` was "Business Entity Names returned for: ..." only.

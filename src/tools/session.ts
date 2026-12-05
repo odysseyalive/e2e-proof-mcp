@@ -44,7 +44,7 @@ import {
 } from '../secrets.js';
 import { registrableDomain, storageStateDomains, wrapUntrusted } from '../exfil.js';
 import { startDoneButton, type DoneButton } from '../login-done.js';
-import { classifyHealth, extractReadable, isBotManagerCookie, jarWorthKeeping } from '../extract.js';
+import { classifyHealth, extractReadable, isBotManagerCookie, jarWorthKeeping, wallLanding } from '../extract.js';
 import { bindSession } from '../upstream.js';
 import { cookieSentTo, identitySite, openSessionContext, writeBackSessionJar, type SessionContext } from '../browser.js';
 import { browserQueue, leaseArg, LEASE_PROPERTY, queueLabel, type RunOptions } from '../queue.js';
@@ -772,7 +772,9 @@ const WALL_PATH = /\/(sorry|cdn-cgi\/challenge|challenge-platform|captcha|_incap
  * scripts/test-session.mjs fails the build if one appears.
  */
 export function wallUp(currentUrl: string, title: string): boolean {
-  if (WALL_TITLE.test(title)) return true;
+  // A challenge page on its own path, in any language (extract.ts wallLanding): eBay's
+  // /splashui/challenge passed WALL_PATH, so a window parked there read as cleared.
+  if (WALL_TITLE.test(title) || wallLanding(currentUrl)) return true;
   try {
     return WALL_PATH.test(new URL(currentUrl).pathname);
   } catch {
@@ -828,9 +830,9 @@ export type RealBrowserRefusal = 'blocked' | 'rate-limited';
  *                 the page to solve: the real Chrome is turned away too, and no
  *                 window can clear that.
  */
-export function challengeVerdict(status: number, html: string, text: string): 'cleared' | 'wall' | RealBrowserRefusal {
-  if (classifyHealth(html, status, text) !== 'blocked') return 'cleared';
-  if (classifyHealth(html, 200, text) === 'blocked') return 'wall';
+export function challengeVerdict(status: number, html: string, text: string, url?: string): 'cleared' | 'wall' | RealBrowserRefusal {
+  if (classifyHealth(html, status, text, url) !== 'blocked') return 'cleared';
+  if (classifyHealth(html, 200, text, url) === 'blocked') return 'wall';
   return status === 429 ? 'rate-limited' : 'blocked';
 }
 
@@ -1601,7 +1603,7 @@ export function readOutDue(last: { key: string; at: number } | undefined, key: s
 export function readOutVerdict(status: unknown, html: string | undefined, url: string): ReturnType<typeof challengeVerdict> {
   if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return 'wall';
   if (html === undefined) return 'wall';
-  return challengeVerdict(status, html, extractReadable(html, url).text);
+  return challengeVerdict(status, html, extractReadable(html, url).text, url);
 }
 
 /**
@@ -2344,7 +2346,7 @@ async function statusVerdict(opts: StatusOptions): Promise<StatusResult> {
     // nothing about the login either way, so it is 'unreachable', and nothing is saved.
     if (!stale) {
       const html = await page.content();
-      const health = classifyHealth(html, resp?.status() ?? 0, extractReadable(html, url).text);
+      const health = classifyHealth(html, resp?.status() ?? 0, extractReadable(html, url).text, url);
       if (!jarWorthKeeping(health)) return { name: opts.name, state: 'unreachable', walled: true, checkedAt };
     }
     if (!stale) {
