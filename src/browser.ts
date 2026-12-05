@@ -956,8 +956,10 @@ const SEED_STAMP = '.pwmcp-session-seed';
 // Salted, so a stamp an older server wrote matches no file and each profile it left reads
 // cold once: one written at seed time, before any write-back, and one from a server that
 // dropped only Local Storage from an untrusted profile ('written-back', e6de5b8), whose
-// stamp vouches for nothing else in `Default`.
-const stampOf = (text: string) => createHash('sha256').update('written-back,default-reset\0').update(text).digest('hex');
+// stamp vouches for nothing else in `Default`, and one from a server that dropped only
+// `Default` ('written-back,default-reset', 7757c7d), whose stamp vouches for nothing
+// beside it (segmentation_platform's URLs, R1).
+const stampOf = (text: string) => createHash('sha256').update('written-back,profile-reset\0').update(text).digest('hex');
 
 /**
  * Whether the profile can be read warm: it still holds what the file `text` says,
@@ -970,14 +972,20 @@ const stampOf = (text: string) => createHash('sha256').update('written-back,defa
  *
  * Dropped from disk, while no browser holds the profile, because setStorageState
  * clears only the origins its own browser has visited, and a fresh launch has
- * visited none. All of `Default` goes, not a list of its stores: every store a page
- * can write lives there (Local Storage, Session Storage, IndexedDB, Service Worker
- * with its CacheStorage, WebStorage for storage buckets, File System for OPFS,
- * Cookies, Cache; observed on the bundled Chromium, 2026-12-05), and a list would
- * miss the next one Chromium adds. Chrome makes a new `Default` at launch, as on a
- * profile's first read; the dir itself and its browser-wide files stay. The stamp
- * goes first, so a read killed mid-delete leaves the profile untrusted. Throws when
- * the profile cannot be made safe to read; the caller then reads ephemeral.
+ * visited none. Everything in the profile dir goes, not a list of stores: every
+ * store a page can write lives in `Default` (Local Storage, Session Storage,
+ * IndexedDB, Service Worker with its CacheStorage, WebStorage for storage buckets,
+ * File System for OPFS, Cookies, Cache; observed on the bundled Chromium,
+ * 2026-12-05), and Chrome's own records of the read live beside it:
+ * `segmentation_platform/ukm_db` keeps each URL visited, query string included (a
+ * sign-in callback's `?code=`; engineering-security i1 R1, on Chrome 2026-12-05).
+ * A list would miss the next one Chromium adds. Chrome makes the profile anew at
+ * launch, exactly as on its first read; only the dir itself stays. Read profiles
+ * are not launched with that recording switched off instead: `--disable-features`
+ * would replace Playwright's own list, which includes page-visible features
+ * (ThirdPartyStoragePartitioning, HttpsUpgrades). The stamp goes first, so a read
+ * killed mid-delete leaves the profile untrusted. Throws when the profile cannot be
+ * made safe to read; the caller then reads ephemeral.
  */
 function claimReadProfile(dir: string, text: string): boolean {
   const stamp = path.join(dir, SEED_STAMP);
@@ -989,7 +997,7 @@ function claimReadProfile(dir: string, text: string): boolean {
   }
   fs.rmSync(stamp, { force: true });
   const trusted = seen === stampOf(text);
-  if (!trusted) fs.rmSync(path.join(dir, 'Default'), { recursive: true, force: true });
+  if (!trusted) for (const entry of fs.readdirSync(dir)) fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
   return trusted;
 }
 

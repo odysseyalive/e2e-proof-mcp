@@ -1447,6 +1447,44 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
     assert.equal(before, 'b', 'the popup ran on the other origin and saw its localStorage');
     assert.deepEqual(savedOrigins(file), [base], 'the origin emptied in the popup is not put back in the file');
   });
+
+  // R1 (engineering-security i1, 2026-12-05): Chrome records the read's URLs outside
+  // `Default` too (segmentation_platform/ukm_db at the profile's top level keeps each one,
+  // query string included), so a reset of `Default` alone kept a sign-in callback's code.
+  // Checked by bytes over every file of the profile, so a store Chrome adds later is seen too.
+  const filesHolding = (dir, needle) => {
+    const out = [];
+    const walk = (d) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (e.isFile() && fs.readFileSync(p).includes(needle)) out.push(path.relative(dir, p));
+      }
+    };
+    walk(dir);
+    return out;
+  };
+  const r1 = async (name, between) => {
+    const { file, jar } = jarFor(name);
+    const code = `${name}-sign-in-code`;
+    await read(name, file, (page) => page.goto(`${base}/callback?code=${code}`), false);
+    const dir = path.join(process.env.E2E_PROOF_MCP_READ_PROFILES, name);
+    assert.notDeepEqual(filesHolding(dir, code), [], 'the no-jar read left its URL in the profile (else this case sees nothing)');
+    between?.(jar);
+    await read(name, file, setKey('seen'), true);
+    assert.equal(savedLocalStorage(file).seen, '1', 'the next read still reads and writes its jar back');
+    assert.deepEqual(filesHolding(dir, code), [], 'no file of the profile, top level included, keeps the URL the no-jar read visited');
+  };
+
+  await t.test('R1: a URL a read that kept no jar visited is in no file of the profile after the next read, its top level included', () => r1('r1ukm'));
+
+  // A stamp a server built from 7757c7d wrote vouched only for `Default`, so under this build
+  // it must read cold: what that server kept beside `Default` (the URLs) is dropped too.
+  await t.test('R1 migration: a stamp a 7757c7d server wrote leaves the profile untrusted', () =>
+    r1('r1migrate', (jar) => {
+      const old = createHash('sha256').update('written-back,default-reset\0').update(jar).digest('hex');
+      fs.writeFileSync(stamp('r1migrate'), old, { mode: 0o600 });
+    }));
 });
 
 // Fixture (iv), policy-json: the site refuses every client on its .json paths, the
