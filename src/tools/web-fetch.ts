@@ -1488,12 +1488,12 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
       // this costs one click per domain, ever.
       await dismissConsent(page);
       const html = await page.content();
-      // Where that HTML was read, not where the navigation committed: a script hop onto a
-      // challenge path (wallLanding) lands after the commit, and the landing is the wall.
+      // Where that HTML was read, which a script may have moved on from finalUrl: a hop onto a
+      // challenge path (wallLanding) lands after the commit. Extra evidence, never a substitute.
       const readAt = canonicalUrl(page.url());
       // The page is in hand: from here on everything is pure code over a string.
       stage = 'extracting';
-      ({ result, classified } = pageResult(html, status, headers, url, readAt, opts, wallAdvice));
+      ({ result, classified } = pageResult(html, status, headers, url, finalUrl, opts, wallAdvice, readAt));
     }
 
     if (!loaded) {
@@ -1577,17 +1577,24 @@ function pageResult(
   finalUrl: string,
   opts: FetchOptions,
   wallAdvice?: string,
+  // Where the HTML was read, when a script may have moved the page after `finalUrl`.
+  // The wall classifiers read it, since the HTML is that page's: a hop onto a challenge
+  // path is a wall, and a challenge that passed and moved on is not. The sign-in check
+  // reads BOTH, so a hop off a sign-in page never unmakes a login wall
+  // (engineering-security i1 F1: that wrote a signed-out jar over a session).
+  readAt: string = finalUrl,
 ): { result: FetchResult; classified: FetchStatus } {
   const linkScope: LinkScope = opts.linkScope ?? 'outbound';
   let result: FetchResult;
   let classified: FetchStatus;
   let readable = extractReadable(html, finalUrl);
-  let fetchStatus = classifyHealth(html, status, readable.text, finalUrl);
+  let fetchStatus = classifyHealth(html, status, readable.text, readAt);
   // Sent somewhere that reads as a sign-in step: the page needs a login, or the
   // session's has lapsed. Checked before the wall test, since a login page that
   // carries a captcha widget is still a login page and must never open the
   // bot-wall window. Only a REDIRECT counts: fetching /login itself is fine.
-  if (finalUrl !== url && looksLikeSignIn(finalUrl) && !looksLikeSignIn(url)) fetchStatus = 'login-wall';
+  const sentToSignIn = (at: string) => at !== url && looksLikeSignIn(at) && !looksLikeSignIn(url);
+  if (sentToSignIn(finalUrl) || sentToSignIn(readAt)) fetchStatus = 'login-wall';
   // A server error that is not a wall (nginx's rate-limit 503 on ntrs.nasa.gov)
   // used to come back 'ok' with the error page's text as the body. A challenge
   // served with a 5xx (Cloudflare's 503) is already 'blocked' above and stays a
@@ -1600,7 +1607,7 @@ function pageResult(
   // body, never one post's text or a sign-up modal Readability picked instead.
   // A wall, a not-found, a sign-in redirect or an HTTP error keeps its name.
   const posts = fetchStatus === 'blocked' || fetchStatus === '404' || fetchStatus === 'parked' ||
-    status >= 400 || (fetchStatus === 'login-wall' && finalUrl !== url)
+    status >= 400 || (fetchStatus === 'login-wall' && (finalUrl !== url || readAt !== url))
     ? []
     : extractListing(html, finalUrl);
   if (posts.length) {
@@ -1668,7 +1675,7 @@ function pageResult(
           'Not a bot wall; retry later, or treat the source as unavailable';
   }
   // A 5xx that is no wall was renamed 'blocked' just above: classified as what it was.
-  const cls = classifyWall({ status, headers, html, fetchStatus: serverError ? 'ok' : classified, url: finalUrl });
+  const cls = classifyWall({ status, headers, html, fetchStatus: serverError ? 'ok' : classified, url: readAt });
   if (cls) {
     const vendor = wallVendor(html);
     wallMeta.set(result, {

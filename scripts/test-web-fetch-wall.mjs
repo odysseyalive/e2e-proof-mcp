@@ -914,6 +914,45 @@ test('web_fetch: unparseable CSS is content, an empty or 4xx page is an error-pa
   });
 });
 
+// engineering-security, i1 F1 (2026-12-04): ecb8f4c classified the page at the URL read with
+// its HTML, after networkidle and the consent click, and the sign-in check read that URL too.
+// A session read sent to /login that a script then moved on to an ordinary page came back
+// 'ok' and wrote the signed-out jar over the session file. Where it was sent still counts.
+test('web_fetch: a session read sent to sign-in stays a login wall after the page hops off it, and writes no jar', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    if (req.url === '/mine') return void res.writeHead(302, { location: '/login' }).end();
+    // After DOMContentLoaded, well inside the networkidle wait, never before it.
+    if (req.url === '/login')
+      return void res.end(
+        '<html><head><title>Sign in</title></head><body><p>Sign in.</p>' +
+          "<script>addEventListener('load', () => setTimeout(() => location.replace('/home'), 300));</script></body></html>",
+      );
+    // A read kept as content would roll this cookie into the session's jar.
+    if (req.url === '/home')
+      return void res.setHeader('set-cookie', 'roll=2; Path=/').end(
+        `<html><head><title>Home</title></head><body><article><p>${'Welcome to the shop front page. '.repeat(80)}</p></article></body></html>`,
+      );
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.close();
+    await closeBrowser();
+  });
+  const file = path.join(sessions, 'hopjar.json');
+  const jar = JSON.stringify({
+    cookies: [{ name: 'sid', value: 'human', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
+    origins: [],
+  });
+  fs.writeFileSync(file, jar, { mode: 0o600 });
+  const r = await fetchUrl({ url: `${base}/mine`, session: 'hopjar' }, { trust: 'stdio' });
+  assert.equal(r.fetchStatus, 'login-wall', `${r.fetchStatus} at ${r.url}`);
+  assert.match(r.error, /not logged in/);
+  assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the session file is left as it was');
+});
+
 // Fixture (iv), policy-json: the site refuses every client on its .json paths, the
 // window's real Chrome included (session.ts challengeVerdict). One refused window is
 // remembered, so the next fetch of that kind of path opens none; a 429 in the window
