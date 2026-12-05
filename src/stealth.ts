@@ -530,6 +530,15 @@ export function stealthArgs(gpu: boolean = hostGpu()): string[] {
 }
 
 /**
+ * Playwright's own SIGINT/SIGTERM/SIGHUP handlers, off at every launch: the server's shutdown
+ * (src/index.ts, watchOwner) already closes each browser on those signals, and a second close of
+ * the same browser from Playwright's handler is a SIGKILL (its gracefullyClose, called twice, kills).
+ * A killed Chrome leaves its singleton dir in TMPDIR (MEASURED 2026-12-04, run i1-tmp-leftovers:
+ * test-browser-ownership's SIGTERM case left one). Playwright's 'exit' hook stays as the last resort.
+ */
+export const OWN_SIGNALS = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false } as const;
+
+/**
  * Launch options for a stealth browser: the REAL installed Google Chrome
  * (`channel:'chrome'`) plus the automation-tell strip. Bundled Chromium is a
  * distinct fingerprint that aggressive bot walls (DataDome, PerimeterX) flag on
@@ -541,6 +550,7 @@ export function stealthArgs(gpu: boolean = hostGpu()): string[] {
  * challenge it. Spread into chromium.launch().
  */
 export const STEALTH_LAUNCH = {
+  ...OWN_SIGNALS,
   channel: BROWSER_CHANNEL,
   /**
    * A getter like `env` below, read at each launch: STEALTH_ARGS, plus GPU_ARGS

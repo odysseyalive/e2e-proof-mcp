@@ -24,6 +24,10 @@
             {
               "runner": "node",
               "file": "scripts/test-browser-lifecycle.mjs"
+            },
+            {
+              "runner": "node",
+              "file": "scripts/test-tmp-leftovers.mjs"
             }
           ]
         },

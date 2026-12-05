@@ -722,6 +722,38 @@ test('CI sample: walks every commit with its own message, gate from BASE; loosen
   assert.match(gone.stdout, /base commit deadbeef[0-9a-f]* is not in this checkout/);
 });
 
+test('CI sample: its temp dir is removed on every exit (pass 0, findings 1, internal error 2)', () => {
+  const script = ciScript();
+  const run = (d, base) => {
+    const tmp = fs.mkdtempSync(path.join(TMP, 'ci-tmp-'));
+    const env = { ...ENV, TMPDIR: tmp, BASE_SHA: base, HEAD_SHA: head(d), DEFAULT_BRANCH: 'main', GITHUB_STEP_SUMMARY: path.join(TMP, `summary-${++count}`) };
+    const r = sh(d, 'bash', ['-c', script], { env });
+    return { ...r, left: fs.readdirSync(tmp) };
+  };
+  const d = repo();
+  const base = head(d);
+  edit(d, 'tests/run.sh', 'x=$HOME', 'x=$HOME # tidy');
+  commit(d, 'tidy');
+  const pass = run(d, base);
+  assert.equal(pass.status, 0, pass.stdout + pass.stderr);
+  assert.deepEqual(pass.left, [], 'a passing run leaves no temp dir');
+  edit(d, 'tests/a.spec.js', '  expect(n).toBe(2);\n', '');
+  commit(d, 'drop a check');
+  const fail = run(d, base);
+  assert.equal(fail.status, 1, fail.stdout + fail.stderr);
+  assert.deepEqual(fail.left, [], 'a run with findings leaves no temp dir');
+  // BASE's gate script itself fails: the early `exit 2` inside the loop, after the mktemp.
+  const b = repo();
+  write(b, GATE_REL, 'process.exit(3);\n');
+  commit(b, 'a broken gate');
+  const bbase = head(b);
+  edit(b, 'tests/run.sh', 'x=$HOME', 'x=$HOME # tidy');
+  commit(b, 'tidy');
+  const broken = run(b, bbase);
+  assert.equal(broken.status, 2, broken.stdout + broken.stderr);
+  assert.deepEqual(broken.left, [], 'an early exit leaves no temp dir');
+});
+
 /* ---- the Stop notice -------------------------------------------------- */
 
 test('Stop notice: one {"systemMessage"} line and exit 0 when the condition holds; silent exit 0 otherwise', () => {

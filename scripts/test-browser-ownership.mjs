@@ -815,6 +815,9 @@ test('reaper: a server starting up kills the browser of a registry entry whose o
     const root = mine.sort((a, b) => b.start - a.start)[0];
     assert.ok(root, 'found the test\'s own Chrome');
     const dir = chromeRootDir(root);
+    // Chrome's singleton dir under TMPDIR (src/lifetime.ts): a kill leaves it unless the reaper removes it.
+    const singleton = path.dirname(fs.readlinkSync(path.join(dir, 'SingletonSocket')));
+    assert.ok(fs.existsSync(singleton), 'the live Chrome has its singleton dir');
     const regDir = w.env.E2E_PROOF_MCP_BROWSER_REGISTRY;
     fs.mkdirSync(regDir, { recursive: true, mode: 0o700 });
     const stale = path.join(regDir, `${DEAD_PID}.json`);
@@ -833,6 +836,7 @@ test('reaper: a server starting up kills the browser of a registry entry whose o
       await assertAllGone([dir], 10_000);
       await waitFor(() => !fs.existsSync(stale), 5_000, 'the dead server\'s file to be removed');
       assert.match(s.stderr(), new RegExp(`reaping Chrome pid ${root.pid}`), 'and the reap is logged');
+      await waitFor(() => !fs.existsSync(singleton), 5_000, 'the reaped Chrome\'s singleton dir to be removed (Issue i1)');
     } finally {
       s.child.kill('SIGTERM');
       await s.exited;

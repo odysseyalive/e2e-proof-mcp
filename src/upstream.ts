@@ -62,6 +62,7 @@ import {
   BROWSER_CHANNEL,
   browserGlibcEnv,
   legacyGlibc,
+  OWN_SIGNALS,
   stealthArgs,
   STEALTH_INIT,
   stealthContextOptions,
@@ -187,6 +188,7 @@ export async function withSandboxFallback<T>(launch: () => Promise<T>, { quiet =
 
 export function upstreamLaunch(storageState?: string) {
   const launchOptions: LaunchOptions = {
+    ...OWN_SIGNALS,
     headless: true,
     channel: BROWSER_CHANNEL,
     args: stealthArgs(),

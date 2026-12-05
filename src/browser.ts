@@ -55,6 +55,7 @@ import {
   BROWSER_CHANNEL,
   browserGlibcEnv,
   CHROME_MAJOR,
+  OWN_SIGNALS,
   stealthArgs,
   STEALTH_INIT,
   STEALTH_LAUNCH,
@@ -241,6 +242,10 @@ export async function launchOnPool<T>(
 ): Promise<{ context: T; dir: string }> {
   reapOrphanTempProfiles(pool);
   let dir = claimTempProfile(pool, selectProfile(pool));
+  // Made here as Playwright would make it (recursive, 0700), so a path that cannot be a dir fails
+  // BEFORE the launch: Playwright makes its playwright-artifacts-* dir first and never removes it when
+  // its own mkdir throws (MEASURED 2026-12-04, run i1-tmp-leftovers: one per failed launch).
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   clearStaleSingletons(dir);
   let context: T;
   try {
@@ -309,6 +314,7 @@ function claimTempProfile(pool: ProfilePool, dir: string): string {
  */
 async function launchStealthProfile(dir: string, args: string[] = stealthArgs()): Promise<BrowserContext> {
   const context = await chromium.launchPersistentContext(dir, {
+    ...OWN_SIGNALS,
     channel: BROWSER_CHANNEL,
     headless: true,
     args,

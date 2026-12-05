@@ -39,6 +39,7 @@ jobs:
             exit 0
           fi
           TMP=$(mktemp -d)
+          trap 'rm -rf "$TMP"' EXIT
           git show "$BASE_SHA:$GATE_PATH" > "$TMP/gate.mjs" || exit 2
           status=0
           for c in $(git rev-list --no-merges --reverse "$BASE_SHA..$HEAD_SHA"); do

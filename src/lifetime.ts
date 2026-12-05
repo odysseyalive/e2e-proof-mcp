@@ -149,6 +149,8 @@ interface Tracked {
   close: () => Promise<void>;
   busy?: () => boolean;
   closing?: Promise<void>;
+  /** Chrome's singleton dir, read back from the profile at launch (singletonDirOf); removed once that Chrome is gone. */
+  singletonDir?: string;
 }
 
 const tracked = new Map<string, Tracked>();
@@ -432,6 +434,8 @@ export function trackBrowser(opts: TrackOptions): BrowserHandle {
   // process, so the next sweep tick finds it from the one snapshot it takes.
   if (PLATFORM === 'linux') discover(entry, procTable());
   const t: Tracked = { entry, holds: 0, close: opts.close, busy: opts.busy };
+  // Only for a Chrome found running as our child on that profile: then the profile's link is its.
+  if (entry.pid !== undefined && opts.pid === undefined) t.singletonDir = singletonDirOf(entry.userDataDir, [entry.pid]);
   tracked.set(entry.id, t);
   writeRegistry();
   void makeRoom(entry.id);
@@ -454,7 +458,11 @@ export function trackBrowser(opts: TrackOptions): BrowserHandle {
       };
     },
     done: () => {
-      if (tracked.delete(entry.id)) writeRegistry();
+      if (!tracked.delete(entry.id)) return;
+      writeRegistry();
+      // A clean close already removed it; a Chrome that was killed did not. Never under a live root.
+      const dir = t.singletonDir;
+      if (dir && fs.existsSync(dir) && !(entry.pid && sameProcess(procTable(), entry.pid, entry.start))) removeSingletonDir(dir);
     },
   };
 }
@@ -595,11 +603,16 @@ export async function killBrowsersOn(userDataDir: string, boundMs = CLOSE_GRACE_
       return dir !== undefined && samePath(dir, userDataDir);
     });
     const tree = roots.flatMap((r) => treeOf(r.pid, first.table));
+    // Read while our Chrome still holds the profile, so the link is its own. A kill leaves the dir.
+    const singleton = singletonDirOf(userDataDir, roots.map((r) => r.pid));
     await Promise.all(roots.map((r) => killTree(r.pid, r.start)));
     const deadline = Date.now() + boundMs;
     for (;;) {
       const { ok, table } = await loadTable();
-      if (ok && !tree.some((p) => sameProcess(table, p.pid, p.start))) return true;
+      if (ok && !tree.some((p) => sameProcess(table, p.pid, p.start))) {
+        if (singleton) removeSingletonDir(singleton);
+        return true;
+      }
       if (Date.now() >= deadline) return false;
       if (ok) for (const p of tree) if (sameProcess(table, p.pid, p.start)) signalTree(p.pid, 'SIGKILL', table);
       await sleep(100);
@@ -639,10 +652,116 @@ export function closeAllBrowsers(graceMs = CLOSE_GRACE_MS): Promise<void> {
     await Promise.race([Promise.allSettled(closes), new Promise<void>((r) => (timer = setTimeout(r, graceMs)))]);
     clearTimeout(timer);
     killEverythingNow();
+    await dropSingletonsOfKilled([...tracked.values()]);
     tracked.clear();
     removeOwnFile();
   })();
   return shuttingDown;
+}
+
+/**
+ * After the shutdown kill: remove each recorded singleton dir once its root is confirmed gone, for at
+ * most `boundMs`. One whose root outlives the bound, or that the table cannot confirm, is left.
+ */
+async function dropSingletonsOfKilled(list: Tracked[], boundMs = CLOSE_GRACE_MS): Promise<void> {
+  let pending = list.filter((t) => t.singletonDir && t.entry.pid);
+  const deadline = Date.now() + boundMs;
+  while (pending.length) {
+    const { ok, table } = await loadTable();
+    if (ok)
+      pending = pending.filter((t) => {
+        if (sameProcess(table, t.entry.pid!, t.entry.start)) return true;
+        removeSingletonDir(t.singletonDir!);
+        return false;
+      });
+    if (!pending.length || Date.now() >= deadline) return;
+    await sleep(100);
+  }
+}
+
+/** True once `pid` (that start) is confirmed gone from a readable process table, within `boundMs`. */
+async function goneWithin(pid: number, start: number, boundMs = CLOSE_GRACE_MS): Promise<boolean> {
+  const deadline = Date.now() + boundMs;
+  for (;;) {
+    const { ok, table } = await loadTable();
+    if (ok && !sameProcess(table, pid, start)) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(100);
+  }
+}
+
+// ── Chrome's singleton dir ──────────────────────────────────────────────────
+
+/**
+ * Chrome's ProcessSingleton keeps its socket in a dir of its own under TMPDIR,
+ * <tmp>/com.google.Chrome.XXXXXX (Chromium: .org.chromium.Chromium.XXXXXX), linked from
+ * <user-data-dir>/SingletonSocket. Chrome removes it only on a clean close: a SIGTERM, a SIGKILL or
+ * a launcher that exits first leaves it behind (MEASURED 2026-12-04, run i1-tmp-leftovers; over
+ * 1,200 had piled up in /tmp). So the dir is READ BACK from the profile while our Chrome holds it,
+ * and removed only once that Chrome is closed or confirmed dead. TMPDIR is never listed.
+ */
+const SINGLETON_DIR_RE = /^\.?(?:com\.google\.Chrome|org\.chromium\.Chromium)\.[A-Za-z0-9]{6}$/;
+const SINGLETON_NAMES = ['SingletonSocket', 'SingletonCookie', 'SingletonLock'];
+
+/**
+ * True when `dir` can only be a singleton dir this user's Chrome made under this process's TMPDIR:
+ * Chrome's name for it, directly in os.tmpdir() (itself sticky, or writable by this user only), a
+ * real directory (not a symlink) owned by this uid with no group or other bits. POSIX only. Exported
+ * for tests.
+ */
+export function isOwnSingletonDir(dir: string): boolean {
+  if (PLATFORM === 'win32' || PLATFORM === 'other') return false;
+  try {
+    if (!path.isAbsolute(dir) || !SINGLETON_DIR_RE.test(path.basename(dir))) return false;
+    const tmp = fs.realpathSync(os.tmpdir());
+    if (fs.realpathSync(path.dirname(dir)) !== tmp) return false;
+    // A TMPDIR others may write to without the sticky bit would let them swap the dir under us.
+    const t = fs.statSync(tmp);
+    if ((t.mode & 0o022) !== 0 && (t.mode & 0o1000) === 0) return false;
+    const st = fs.lstatSync(dir);
+    return st.isDirectory() && st.uid === process.getuid?.() && (st.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The singleton dir `userDataDir`'s SingletonSocket links into, when it passes isOwnSingletonDir AND
+ * the profile's SingletonLock (`<host>-<pid>`) names this host and one of `pids`: the Chrome the
+ * caller found on it. A sibling server that took the profile mid-launch holds the lock under its own
+ * pid, so its live dir is never recorded. Exported for tests.
+ */
+export function singletonDirOf(userDataDir: string | undefined, pids: number[]): string | undefined {
+  if (!userDataDir) return undefined;
+  try {
+    const lock = fs.readlinkSync(path.join(userDataDir, 'SingletonLock'));
+    const dash = lock.lastIndexOf('-');
+    if (dash === -1 || lock.slice(0, dash) !== os.hostname() || !pids.includes(Number(lock.slice(dash + 1)))) return undefined;
+    const dir = path.dirname(fs.readlinkSync(path.join(userDataDir, 'SingletonSocket')));
+    return isOwnSingletonDir(dir) ? dir : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Remove a recorded singleton dir after its Chrome is gone: Chrome's three names in it, then the dir
+ * itself, NON-recursively, so a dir holding anything else stays. Re-checked first. Never throws.
+ * Exported for tests.
+ */
+export function removeSingletonDir(dir: string): void {
+  if (!isOwnSingletonDir(dir)) return;
+  for (const name of SINGLETON_NAMES)
+    try {
+      fs.rmSync(path.join(dir, name), { force: true });
+    } catch {
+      /* a directory by that name: not Chrome's, so the rmdir below leaves the dir */
+    }
+  try {
+    fs.rmdirSync(dir);
+  } catch {
+    /* not empty, or already gone */
+  }
 }
 
 // ── the reaper ─────────────────────────────────────────────────────────────
@@ -863,7 +982,10 @@ export async function reapOrphans(): Promise<ReapTarget[]> {
   await Promise.all(
     plan.kill.map(async (k) => {
       log(`reaping Chrome pid ${k.pid} on ${k.userDataDir ?? 'an unknown profile'}: ${k.why}`);
+      // Read while that Chrome still holds its profile; removed only once it is confirmed gone.
+      const singleton = singletonDirOf(k.userDataDir, [k.pid]);
       await killTree(k.pid, k.start);
+      if (singleton && (await goneWithin(k.pid, k.start))) removeSingletonDir(singleton);
     }),
   );
   for (const f of plan.staleFiles)
