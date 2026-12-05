@@ -49,7 +49,17 @@ import { classifyHealth, extractReadable, isBotManagerCookie, jarWorthKeeping, w
 import { bindSession } from '../upstream.js';
 import { cookieSentTo, identitySite, openSessionContext, writeBackSessionJar, type SessionContext } from '../browser.js';
 import { browserQueue, leaseArg, LEASE_PROPERTY, queueLabel, type RunOptions } from '../queue.js';
-import { idleMs, killTree, trackBrowser, type BrowserHandle } from '../lifetime.js';
+import {
+  idleMs,
+  killTree,
+  removeSingletonDir,
+  sameProcess,
+  singletonDirOf,
+  trackBrowser,
+  treeOf,
+  type BrowserHandle,
+} from '../lifetime.js';
+import { PLATFORM, snapshot, type ProcInfo } from '../proctable.js';
 import {
   STEALTH_LAUNCH,
   STEALTH_INIT,
@@ -1936,6 +1946,9 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
       ...(err instanceof RefusedInRealBrowserError ? { refusedInRealBrowser: err.kind } : {}),
     };
   } finally {
+    // Read before any close: a kill leaves Chrome's singleton dir in TMPDIR, and the profile's
+    // links to it go with the profile. Only a profile we may reap; a real one driven in place is not read.
+    const singleton = child?.pid && (prof.cleanup || prof.dedicated) ? await attachSingletonDir(prof.dir, child.pid) : undefined;
     // A dedicated profile is kept for the next login, so let Chrome shut down cleanly:
     // it writes its cookie store on the way out, where a kill can lose what the last
     // seconds earned (a just-solved captcha), and the next launch shows no crash bubble.
@@ -1948,6 +1961,47 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     tracker?.done();
     button?.close();
     if (prof.cleanup) fs.rmSync(prof.dir, { recursive: true, force: true }); // NEVER delete a real profile
+    if (singleton) await removeAttachSingletonDir(singleton);
+  }
+}
+
+/** The singleton dir of the Chrome a capture spawned, and that Chrome's process tree as it was read. */
+export interface AttachSingleton {
+  dir: string;
+  tree: ProcInfo[];
+}
+
+/**
+ * Chrome's singleton dir (lifetime.ts singletonDirOf) for the Chrome a capture spawned as `rootPid`,
+ * read while it still holds `userDataDir`. The lock may name any process of the tree we started: a
+ * launcher (a wrapper script, the test fixture) can run Chrome as its child. A lock naming anything
+ * outside that tree is not ours. Undefined with no readable process table, and on Windows, where
+ * isOwnSingletonDir owns no dir (so no snapshot is spent). Exported for tests.
+ */
+export async function attachSingletonDir(userDataDir: string, rootPid: number): Promise<AttachSingleton | undefined> {
+  if (PLATFORM === 'win32' || PLATFORM === 'other') return undefined;
+  const { ok, table } = await snapshot();
+  if (!ok) return undefined;
+  const tree = treeOf(rootPid, table);
+  const dir = singletonDirOf(userDataDir, tree.map((p) => p.pid));
+  return dir ? { dir, tree } : undefined;
+}
+
+/**
+ * Remove it once every process of that tree is confirmed gone from a readable process table, within
+ * `boundMs`; past the bound it stays (lifetime.ts removeSingletonDir re-checks it). True when removed.
+ * Exported for tests.
+ */
+export async function removeAttachSingletonDir(rec: AttachSingleton, boundMs = 5_000): Promise<boolean> {
+  const deadline = Date.now() + boundMs;
+  for (;;) {
+    const { ok, table } = await snapshot();
+    if (ok && !rec.tree.some((p) => sameProcess(table, p.pid, p.start))) {
+      removeSingletonDir(rec.dir);
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await sleep(100);
   }
 }
 

@@ -7,7 +7,7 @@
 import './fixtures/browser-tmpdir-guard.mjs'; // first: fails fast under a TMPDIR too long for Chrome
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,6 +41,8 @@ const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertO
 const { validateProfileDirectory, copyProfileEssentials, sqliteCopyIntact, DEFAULT_PROFILE_DIRECTORY } =
   await import('../dist/tools/session.js');
 const { DatabaseSync } = await import('node:sqlite');
+const { attachSingletonDir, removeAttachSingletonDir } = await import('../dist/tools/session.js');
+const { isOwnSingletonDir } = await import('../dist/lifetime.js');
 const { startWallServer, CAPTCHA_403, ODD_TITLE_403 } = await import('./fixtures/fake-wall-server.mjs');
 
 /** Read once, before any test fakes it, so a leaked fake is detectable. */
@@ -2421,4 +2423,103 @@ test('human-harvest (O5): a cleared window yields its page beside the result, ne
   const moved = await cap('wall-harvest3.test', `http://victim.co.localhost:${port}/sibling/start`, true);
   assert.equal(moved.ok, true, moved.error);
   assert.equal(harvestOf(moved), undefined, 'a window that ended on another page harvests nothing');
+});
+
+// ── i1 item 3: a capture's killed Chrome leaves no singleton dir in TMPDIR ──────
+// Chrome keeps its ProcessSingleton socket in <TMPDIR>/org.chromium.Chromium.XXXXXX and
+// removes it only on a clean close; a capture ends its Chrome with a kill. Measured
+// 2026-12-05 (run i1-test-session-chromium): one dir left per headless capture, 11 per
+// run of this file. headless-chrome.mjs runs Chromium as its CHILD, so the lock names
+// a pid below the one sessionAttach spawned: the tree is what owns the dir, as with a
+// launcher script in front of a real Chrome.
+
+/** A dir that passes every isOwnSingletonDir check, made by the test, not by any Chrome. */
+function plantSingletonDir(parent, suffix) {
+  const dir = path.join(parent, `org.chromium.Chromium.${suffix}`);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'SingletonSocket'), '');
+  fs.writeFileSync(path.join(dir, 'SingletonCookie'), '');
+  return dir;
+}
+
+/** A profile whose SingletonLock names `pid` on this host and whose SingletonSocket links into `dir`. */
+function plantLockedProfile(dir, pid) {
+  const profile = fs.mkdtempSync(path.join(TMP, 'lk-'));
+  fs.symlinkSync(`${os.hostname()}-${pid}`, path.join(profile, 'SingletonLock'));
+  fs.symlinkSync(path.join(dir, 'SingletonSocket'), path.join(profile, 'SingletonSocket'));
+  return profile;
+}
+
+/** A live process that is no Chrome, standing in for one. Killed by the caller. */
+const liveStandIn = () => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+
+/** Run `fn` with os.tmpdir() pointed at `dir` (read at call time; Chrome inherits it). */
+async function withTmpdir(dir, fn) {
+  const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+  process.env.TMPDIR = process.env.TEMP = process.env.TMP = dir;
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+/** Remove what plantSingletonDir made, by name, then the dir; never recursively. */
+function unplant(dir) {
+  for (const name of ['SingletonSocket', 'SingletonCookie']) fs.rmSync(path.join(dir, name), { force: true });
+  fs.rmdirSync(dir);
+}
+
+test('a capture and a challenge remove their own Chrome\'s singleton dir from TMPDIR, and nothing else there', { skip: skipNoShebang }, async (t) => {
+  const wall = await startWallServer();
+  t.after(() => wall.close());
+  const priv = fs.mkdtempSync(path.join(TMP, 'sg-'));
+  // A look-alike made before the captures: Chrome's name, mode 0700, Chrome's files inside.
+  const decoy = plantSingletonDir(priv, 'Decoy1');
+  // A live process's dir: its profile's lock names a pid outside any capture's tree.
+  const holder = liveStandIn();
+  t.after(() => holder.kill('SIGKILL'));
+  const held = plantSingletonDir(priv, 'Held01');
+  const heldProfile = plantLockedProfile(held, holder.pid);
+  await withTmpdir(priv, async () => {
+    assert.equal(isOwnSingletonDir(decoy), true, 'the decoy passes every ownership check: only its path tells it apart');
+    assert.equal(isOwnSingletonDir(held), true);
+    const login = await humanCapture('singleton-login');
+    assert.equal(login.ok, true, login.error);
+    const solved = await challengeCapture('singleton-wall.test', `${wall.base}/fine/`);
+    assert.equal(solved.ok, true, solved.error);
+  });
+  assert.deepEqual(fs.readdirSync(priv).sort(), [path.basename(decoy), path.basename(held)].sort(), 'no Chrome singleton dir and no temp profile left');
+  for (const dir of [decoy, held]) assert.deepEqual(fs.readdirSync(dir).sort(), ['SingletonCookie', 'SingletonSocket'], `${dir} untouched`);
+  assert.equal(fs.readlinkSync(path.join(heldProfile, 'SingletonLock')), `${os.hostname()}-${holder.pid}`);
+  unplant(decoy);
+  unplant(held);
+  fs.rmdirSync(priv);
+});
+
+test('attachSingletonDir: only a lock held inside the spawned tree; removed only once that tree is confirmed gone', { skip: IS_WIN32 && 'POSIX singleton dir' }, async (t) => {
+  const priv = fs.mkdtempSync(path.join(TMP, 'sl-'));
+  const chrome = liveStandIn(); // stands in for the Chrome a capture spawned
+  const outsider = liveStandIn(); // a live root whose tree does not hold the lock
+  t.after(() => {
+    chrome.kill('SIGKILL');
+    outsider.kill('SIGKILL');
+  });
+  const dir = plantSingletonDir(priv, 'Stand1');
+  const profile = plantLockedProfile(dir, chrome.pid);
+  await withTmpdir(priv, async () => {
+    assert.equal(await attachSingletonDir(profile, outsider.pid), undefined, 'a lock naming a live pid outside the tree is not ours');
+    assert.equal(await attachSingletonDir(path.join(TMP, 'no-such-profile'), chrome.pid), undefined);
+    const rec = await attachSingletonDir(profile, chrome.pid);
+    assert.equal(rec?.dir, dir, 'the lock names a pid in the spawned tree');
+    assert.equal(await removeAttachSingletonDir(rec, 300), false, 'never removed while that Chrome lives');
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['SingletonCookie', 'SingletonSocket']);
+    chrome.kill('SIGKILL');
+    assert.equal(await removeAttachSingletonDir(rec, 5_000), true, 'removed once it is gone');
+    assert.equal(fs.existsSync(dir), false);
+  });
+  fs.rmdirSync(priv);
 });
