@@ -953,6 +953,127 @@ test('web_fetch: a session read sent to sign-in stays a login wall after the pag
   assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the session file is left as it was');
 });
 
+// engineering-security, i1 F2 (2026-12-04), the STRICT variant the user chose: the sign-in
+// check sampled two URLs, where the page committed and where its HTML was read, so a chain
+// that went THROUGH a sign-in step and came out elsewhere was 'ok' and rolled its jar
+// forward. Every main-frame document request of a session read now counts. The user's
+// accepted cost: a silent SSO re-login, 'ok' before, is a login wall now.
+test('web_fetch: a session read whose chain passes through a sign-in step is a login wall and writes no jar', { skip: !BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1' }, async (t) => {
+  const PDF = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'web-fetch', 'sample.pdf'));
+  const page = (title) =>
+    `<html><head><title>${title}</title></head><body><article><p>${'Welcome to the shop front page. '.repeat(80)}</p></article></body></html>`;
+  const hits = [];
+  // What the site was sent, the browser's own favicon request aside.
+  const sent = () => hits.filter((h) => h !== '/favicon.ico');
+  const server = http.createServer((req, res) => {
+    hits.push(req.url);
+    const sso = /(^|;\s*)sso=1/.test(req.headers.cookie ?? '');
+    // (a) A silent re-login: no 'sso' cookie, a 302 to /login, which sets it and 302s back.
+    // Neither 302 commits, so the page commits and is read at the asked URL.
+    if (req.url === '/mine' || req.url === '/paper.pdf') {
+      if (!sso) return void res.writeHead(302, { location: `/login?next=${encodeURIComponent(req.url)}` }).end();
+      // A read kept as content would roll this cookie into the session's jar.
+      res.setHeader('set-cookie', 'roll=2; Path=/');
+      if (req.url === '/paper.pdf') return void res.writeHead(200, { 'content-type': 'application/pdf' }).end(PDF);
+      return void res.setHeader('content-type', 'text/html').end(page('Mine'));
+    }
+    if (req.url.startsWith('/login?next='))
+      return void res.writeHead(302, { location: decodeURIComponent(req.url.slice('/login?next='.length)), 'set-cookie': 'sso=1; Path=/' }).end();
+    res.setHeader('content-type', 'text/html');
+    // (b) Committed pages: /start moves on after load (after the commit sample, and well
+    // inside the networkidle wait), to a sign-in page that leaves at once for /home, where
+    // the HTML is read. Neither sample is a sign-in URL.
+    if (req.url === '/start')
+      return void res.end(
+        '<html><head><title>Start</title></head><body><p>Starting.</p>' +
+          "<script>addEventListener('load', () => setTimeout(() => location.replace('/signin'), 300));</script></body></html>",
+      );
+    if (req.url === '/signin') return void res.end("<html><head><script>location.replace('/home');</script></head><body>Signing in.</body></html>");
+    if (req.url === '/home') return void res.setHeader('set-cookie', 'roll=2; Path=/').end(page('Home'));
+    // (c) The asked URL is itself a sign-in URL, sent on to the content.
+    if (req.url === '/login') return void res.writeHead(302, { location: '/welcome' }).end();
+    if (req.url === '/welcome') return void res.setHeader('set-cookie', 'roll=2; Path=/').end(page('Welcome'));
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.close();
+    await closeBrowser();
+  });
+  // One session file per case: each name reads in its own profile.
+  const jarFor = (name) => {
+    const file = path.join(sessions, `${name}.json`);
+    const jar = JSON.stringify({
+      cookies: [{ name: 'sid', value: 'human', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
+      origins: [],
+    });
+    fs.writeFileSync(file, jar, { mode: 0o600 });
+    return { file, jar };
+  };
+
+  await t.test('(a) a 302 through /login and back to the asked page', async () => {
+    const { file, jar } = jarFor('chain302');
+    hits.length = 0;
+    const r = await fetchUrl({ url: `${base}/mine`, session: 'chain302' }, { trust: 'stdio' });
+    assert.deepEqual(sent(), ['/mine', '/login?next=%2Fmine', '/mine'], 'the chain ran through /login');
+    assert.equal(r.url, `${base}/mine`, 'committed and read at the asked URL');
+    assert.equal(r.fetchStatus, 'login-wall', `${r.fetchStatus} at ${r.url}`);
+    assert.match(r.error, /session "chain302" is not logged in/);
+    assert.doesNotMatch(`${r.error} ${r.note ?? ''}`, /login\?next|127\.0\.0\.1/, 'no hop URL in server text');
+    assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the session file is left as it was');
+  });
+
+  await t.test('(b) a committed sign-in page passed through after the commit, read elsewhere', async () => {
+    const { file, jar } = jarFor('chaincommit');
+    hits.length = 0;
+    const r = await fetchUrl({ url: `${base}/start`, session: 'chaincommit' }, { trust: 'stdio' });
+    assert.deepEqual(sent(), ['/start', '/signin', '/home'], 'the page went through /signin to /home');
+    assert.equal(r.fetchStatus, 'login-wall', `${r.fetchStatus} at ${r.url}`);
+    assert.match(r.error, /session "chaincommit" is not logged in/);
+    assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the session file is left as it was');
+  });
+
+  await t.test('the PDF path: a 302 through /login to a PDF is a login wall too', async () => {
+    const { file, jar } = jarFor('chainpdf');
+    hits.length = 0;
+    const r = await fetchUrl({ url: `${base}/paper.pdf`, session: 'chainpdf' }, { trust: 'stdio' });
+    // The PDF's bytes may be asked for once more after the render (pdfBytes): the chain is the first three.
+    assert.deepEqual(sent().slice(0, 3), ['/paper.pdf', '/login?next=%2Fpaper.pdf', '/paper.pdf'], 'the chain ran through /login');
+    assert.equal(r.fetchStatus, 'login-wall', `${r.fetchStatus} at ${r.url}`);
+    assert.match(r.error, /session "chainpdf" is not logged in/);
+    assert.equal(fs.readFileSync(file, 'utf8'), jar, 'the session file is left as it was');
+  });
+
+  await t.test('(c) negative: an asked URL that is itself a sign-in URL reads as before, and keeps its jar rolling', async () => {
+    const { file, jar } = jarFor('chainasked');
+    hits.length = 0;
+    const r = await fetchUrl({ url: `${base}/login`, session: 'chainasked' }, { trust: 'stdio' });
+    assert.deepEqual(sent(), ['/login', '/welcome']);
+    assert.equal(r.fetchStatus, 'ok', `${r.fetchStatus}: ${r.error}`);
+    assert.equal(r.error, undefined);
+    const after = fs.readFileSync(file, 'utf8');
+    assert.notEqual(after, jar, 'a read that came back as content writes its jar back, as today');
+    assert.ok(JSON.parse(after).cookies.some((c) => c.name === 'roll' && c.value === '2'), 'with the cookie the read was handed');
+  });
+
+  // The CEO, 2026-12-04: a `wall-<host>` clearance has no login to lose, so the chain is not
+  // judged there and the read keeps today's classification (a wall stays a wall, solvable).
+  await t.test('guard: a wall- clearance read through the same 302 chain reads as before', async () => {
+    freshWalls();
+    const name = `wall-${new URL(base).hostname}`;
+    const { file, jar } = jarFor(name);
+    hits.length = 0;
+    const r = await fetchUrl({ url: `${base}/mine`, session: name }, { trust: 'stdio' });
+    assert.deepEqual(sent(), ['/mine', '/login?next=%2Fmine', '/mine'], 'the chain ran through /login');
+    assert.equal(r.fetchStatus, 'ok', `${r.fetchStatus}: ${r.error}`);
+    assert.equal(r.error, undefined);
+    const after = fs.readFileSync(file, 'utf8');
+    assert.notEqual(after, jar, 'a clearance read that came back as content writes its jar back, as today');
+    assert.ok(JSON.parse(after).cookies.some((c) => c.name === 'roll' && c.value === '2'));
+  });
+});
+
 // Fixture (iv), policy-json: the site refuses every client on its .json paths, the
 // window's real Chrome included (session.ts challengeVerdict). One refused window is
 // remembered, so the next fetch of that kind of path opens none; a 429 in the window

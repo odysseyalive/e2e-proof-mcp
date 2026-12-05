@@ -1309,6 +1309,8 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
   let landedUrl: string | undefined;
   // fetchUrl's per-hop gate, watching this render's main-frame navigations (O10).
   let hopWatch: { hit: () => boolean } | undefined;
+  // A caller-named session read's main frame sent through a sign-in step on the way (watchSignInHops).
+  let signInHops: { seen: () => boolean } | undefined;
   try {
     if (launch) {
       // A wall rung: its own short-lived browser, never the shared profile, closed
@@ -1386,10 +1388,11 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
         // Rolling session write-back (writeBackSessionJar), only after a read that
         // came back as content (jarWorthKeeping): a logged-out jar, or one a bot
         // wall just rewrote, must never overwrite the captured one. A read that
-        // threw never sets `keepJar` at all.
+        // threw never sets `keepJar` at all. Nor after a chain through a sign-in step,
+        // seen up to this moment, not only up to the read (watchSignInHops).
         try {
           const landed = landedUrl ?? page.url();
-          if (keepJar && !looksLikeSignIn(landed)) await writeBackSessionJar(context, file, session.profile);
+          if (keepJar && !signInHops?.seen() && !looksLikeSignIn(landed)) await writeBackSessionJar(context, file, session.profile);
         } catch {
           /* write-back is best-effort; the read result is unaffected */
         }
@@ -1421,6 +1424,25 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     );
   }
   try {
+    // Every read of a session the caller named, whatever else this render watches: where its
+    // main frame is sent on the way decides whether the jar may roll forward. Watched or not
+    // read at all: such a read that cannot watch is never made (fails closed, nothing sent, no
+    // jar written). A `wall-` clearance is not watched (the CEO, 2026-12-04): it has no login
+    // to lose, and a bot wall reached through a sign-in-like hop must stay a wall, solvable.
+    if (opts.session && !opts.session.toLowerCase().startsWith(WALL_SESSION_PREFIX)) {
+      try {
+        signInHops = await watchSignInHops(page, url);
+      } catch (err) {
+        return errorResult(
+          url,
+          'blocked',
+          'the session read was not made: the browser could not watch where the site sends it, which a ' +
+            'session read needs before its cookies are kept. Retry; the browser error is quarantined below as `errorDetail`',
+          opts.links,
+          briefly(err),
+        );
+      }
+    }
     // fetchUrl's per-hop gate (O8, O10), watched and never paused (watchHops), on every render
     // but wall_report's verification read (its own judge, above) and the host-headers rung
     // (which judges hops in its own pause, routeRuleHeaders, by design for its headers).
@@ -1479,6 +1501,12 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
         result.note = 'the PDF has no text layer (likely a scanned image); OCR is not done here';
       }
       if (typeof got !== 'string' && got.viaNode) result = withNote(result, PDF_VIA_NODE_NOTE);
+      // Never past pageResult, so the sign-in chain is judged here: a PDF reached through a
+      // sign-in step is the login wall pageResult would have called the page.
+      if (signInHops?.seen()) {
+        result = { ...result, fetchStatus: 'login-wall', text: '', error: loginWallError(opts) };
+        delete result.note;
+      }
     } else {
       await page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => {});
       // Dismiss any cookie-consent banner BEFORE extracting. On a link-dense
@@ -1491,9 +1519,11 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
       // Where that HTML was read, which a script may have moved on from finalUrl: a hop onto a
       // challenge path (wallLanding) lands after the commit. Extra evidence, never a substitute.
       const readAt = canonicalUrl(page.url());
+      // Every main-frame document from the goto to this read, as one yes or no.
+      const signInHop = signInHops?.seen() === true;
       // The page is in hand: from here on everything is pure code over a string.
       stage = 'extracting';
-      ({ result, classified } = pageResult(html, status, headers, url, finalUrl, opts, wallAdvice, readAt));
+      ({ result, classified } = pageResult(html, status, headers, url, finalUrl, opts, wallAdvice, readAt, signInHop));
     }
 
     if (!loaded) {
@@ -1508,7 +1538,8 @@ async function renderOnce(opts: FetchOptions, wallAdvice?: string, launch?: Rung
     if (stopped) result = withNote(result, stoppedNote(stopped));
     // A script or meta navigation onto a stopped key after the page committed: still never kept.
     if (hopWatch?.hit()) return stoppedHopResult(url, stop, opts);
-    keepJar = jarWorthKeeping(result.fetchStatus) && (classified === undefined || jarWorthKeeping(classified));
+    // A chain through a sign-in step keeps no jar on either path, whatever the result says.
+    keepJar = !signInHops?.seen() && jarWorthKeeping(result.fetchStatus) && (classified === undefined || jarWorthKeeping(classified));
     if (opts.quality === 'research') result.appraisalRequested = true;
     // A failure is not cached: a wall must be seen again after a solve, and a
     // transient one (a 503, a half-loaded page) must not stick for five minutes.
@@ -1583,6 +1614,10 @@ function pageResult(
   // reads BOTH, so a hop off a sign-in page never unmakes a login wall
   // (engineering-security i1 F1: that wrote a signed-out jar over a session).
   readAt: string = finalUrl,
+  // A caller-named session read's main frame was sent through a sign-in step between the goto
+  // and the read, while the asked URL is no sign-in URL (watchSignInHops). The user's STRICT rule,
+  // 2026-12-04: a login wall, even when the chain came back signed in (a silent SSO re-login).
+  signInHop = false,
 ): { result: FetchResult; classified: FetchStatus } {
   const linkScope: LinkScope = opts.linkScope ?? 'outbound';
   let result: FetchResult;
@@ -1594,7 +1629,7 @@ function pageResult(
   // carries a captcha widget is still a login page and must never open the
   // bot-wall window. Only a REDIRECT counts: fetching /login itself is fine.
   const sentToSignIn = (at: string) => at !== url && looksLikeSignIn(at) && !looksLikeSignIn(url);
-  if (sentToSignIn(finalUrl) || sentToSignIn(readAt)) fetchStatus = 'login-wall';
+  if (sentToSignIn(finalUrl) || sentToSignIn(readAt) || signInHop) fetchStatus = 'login-wall';
   // A server error that is not a wall (nginx's rate-limit 503 on ntrs.nasa.gov)
   // used to come back 'ok' with the error page's text as the body. A challenge
   // served with a 5xx (Cloudflare's 503) is already 'blocked' above and stays a
@@ -1607,7 +1642,7 @@ function pageResult(
   // body, never one post's text or a sign-up modal Readability picked instead.
   // A wall, a not-found, a sign-in redirect or an HTTP error keeps its name.
   const posts = fetchStatus === 'blocked' || fetchStatus === '404' || fetchStatus === 'parked' ||
-    status >= 400 || (fetchStatus === 'login-wall' && (finalUrl !== url || readAt !== url))
+    status >= 400 || (fetchStatus === 'login-wall' && (finalUrl !== url || readAt !== url || signInHop))
     ? []
     : extractListing(html, finalUrl);
   if (posts.length) {
@@ -1653,13 +1688,7 @@ function pageResult(
     citation,
   };
   if (note) result.note = note;
-  if (fetchStatus === 'login-wall') {
-    result.error = opts.session
-      ? `session "${opts.session}" is not logged in: the site sent this request to its sign-in page. ` +
-        'Capture it again with session_login.'
-      : 'this page needs a login: the site sent this request to its sign-in page. Capture one with ' +
-        'session_login, then retry with web_fetch({url, session: name}).';
-  }
+  if (fetchStatus === 'login-wall') result.error = loginWallError(opts);
   if (fetchStatus === 'consent-wall') {
     result.error =
       'a cookie-consent notice was returned instead of page content and could not be dismissed; ' +
@@ -1832,6 +1861,38 @@ async function watchHops(page: Page, stop: HopStop): Promise<{ hit: () => boolea
   });
   await cdp.send('Network.enable');
   return { hit: () => hit };
+}
+
+/**
+ * Whether a session read's main frame was sent through a sign-in step (looksLikeSignIn) on
+ * its way, while the asked URL is none: every main-frame document request, each redirect
+ * hop of a chain included, as Chrome reports it (Network.requestWillBeSent, as watchHops).
+ * A 302 through /login never commits, so where the page committed and where it was read
+ * both miss it (engineering-security i1 F2). Watch only: no Fetch, no route, nothing paused
+ * or reordered (watchHops says why). Only the yes or no is kept, never a URL: a sign-in
+ * hop carries codes and tokens.
+ */
+async function watchSignInHops(page: Page, url: string): Promise<{ seen: () => boolean }> {
+  const cdp = await page.context().newCDPSession(page);
+  const tree = (await cdp.send('Page.getFrameTree')) as { frameTree: { frame: { id: string } } };
+  const mainFrame = tree.frameTree.frame.id;
+  const askedSignIn = looksLikeSignIn(url);
+  let seen = false;
+  cdp.on('Network.requestWillBeSent', (e: { type?: string; frameId?: string; request: { url: string } }) => {
+    if (seen || askedSignIn || e.type !== 'Document' || e.frameId !== mainFrame) return;
+    if (looksLikeSignIn(e.request.url)) seen = true;
+  });
+  await cdp.send('Network.enable');
+  return { seen: () => seen };
+}
+
+/** A login wall's error: server text only, no URL. */
+function loginWallError(opts: FetchOptions): string {
+  return opts.session
+    ? `session "${opts.session}" is not logged in: the site sent this request to its sign-in page. ` +
+        'Capture it again with session_login.'
+    : 'this page needs a login: the site sent this request to its sign-in page. Capture one with ' +
+        'session_login, then retry with web_fetch({url, session: name}).';
 }
 
 /** What a render stopped at a hop returns: that key's own result (fetchUrl uses `hit`), or a constant refusal. */
