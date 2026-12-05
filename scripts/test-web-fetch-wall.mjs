@@ -1376,16 +1376,14 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
     await read(name, file, setKey('second'), true);
     assert.deepEqual(savedLocalStorage(file), { keep: 'a', first: '1', second: '1' }, 'the warm read wrote its own origin back');
     const afterWarm = savedLocalStorage(file, other);
-    // What the file lost is still in the profile, so the loss is the file's alone until the
-    // profile is next reset (a read that keeps no jar, or one that falls back to ephemeral).
+    // The warm profile still holds the unvisited origin too, so the file the write-back
+    // stamped says what the profile holds (claimReadProfile's warm read relies on that).
     const inProfile = await read(name, file, async (page) => {
       await page.goto(`${other}/`);
       return page.evaluate(() => localStorage.getItem('keep'));
     }, false);
     assert.equal(inProfile, 'b', 'the warm profile still holds the unvisited origin\'s localStorage');
-    await t2.test('the warm write-back keeps the unvisited origin in the file', {
-      todo: 'Q5 confirmed, fix deferred: writeBackSessionJar replaces origins with storageState(), which a warm read never filled for an origin it did not visit',
-    }, () => {
+    await t2.test('the warm write-back keeps the unvisited origin in the file', () => {
       assert.deepEqual(afterWarm, { keep: 'b' }, 'the origin the warm read never visited keeps its localStorage');
     });
   });
@@ -1400,6 +1398,54 @@ test('session read profile: nothing a read that kept no jar stored reaches the s
     assert.ok(fs.existsSync(stamp('q5emptywarm')), 'the first ok read left the profile trusted, so the next read is warm');
     await read('q5emptywarm', warm, clear, true);
     assert.equal(savedOrigins(warm).includes(base), false, 'warm: the emptied origin is gone from the file, not saved as an empty entry');
+    // The write-back puts back what the file holds for an origin the read did not visit
+    // (writeBackSessionJar). The emptied origin was visited, so it is not put back.
+    assert.deepEqual(savedOrigins(warm), [other], 'warm: the emptied origin stays out of the file and the unvisited one is kept');
+    assert.deepEqual(savedLocalStorage(warm, other), { keep: 'b' }, 'warm: the unvisited origin keeps its localStorage');
+  });
+
+  // A missed visit is the dangerous direction: it would put an emptied origin back. A read
+  // reaches an origin through a subframe or a popup as well as its top frame. Both hosts are
+  // 127.0.0.1, so one site: the frame and the popup see the origin's own, unpartitioned storage.
+  await t.test('Q5 subframe: an origin a warm read emptied only in a subframe is not put back in the file', async () => {
+    const name = 'q5subframe';
+    const { file } = jarFor(name, twoOrigins());
+    await read(name, file, setKey('first'), true);
+    assert.ok(fs.existsSync(stamp(name)), 'the first ok read left the profile trusted, so the next read is warm');
+    const before = await read(name, file, async (page) => {
+      await page.evaluate((src) => new Promise((resolve, reject) => {
+        const f = document.createElement('iframe');
+        f.onload = resolve;
+        f.onerror = reject;
+        f.src = src;
+        document.body.append(f);
+      }), `${other}/`);
+      const frame = page.frames().find((f) => f.url().startsWith(other));
+      const kept = await frame.evaluate(() => localStorage.getItem('keep'));
+      await frame.evaluate(() => localStorage.clear());
+      return kept;
+    }, true);
+    assert.equal(before, 'b', 'the subframe ran on the other origin and saw its localStorage');
+    assert.deepEqual(savedOrigins(file), [base], 'the origin emptied in the subframe is not put back in the file');
+  });
+
+  await t.test('Q5 popup: an origin a warm read emptied only in a popup is not put back in the file', async () => {
+    const name = 'q5popup';
+    const { file } = jarFor(name, twoOrigins());
+    await read(name, file, setKey('first'), true);
+    assert.ok(fs.existsSync(stamp(name)), 'the first ok read left the profile trusted, so the next read is warm');
+    const before = await read(name, file, async (page) => {
+      const [popup] = await Promise.all([page.waitForEvent('popup'), page.evaluate((u) => void window.open(u), `${other}/`)]);
+      await popup.waitForLoadState();
+      assert.ok(popup.url().startsWith(other), 'the popup is on the other origin');
+      const kept = await popup.evaluate(() => localStorage.getItem('keep'));
+      await popup.evaluate(() => localStorage.clear());
+      // Closed before the write-back: what the file gets cannot depend on the popup still being open.
+      await popup.close();
+      return kept;
+    }, true);
+    assert.equal(before, 'b', 'the popup ran on the other origin and saw its localStorage');
+    assert.deepEqual(savedOrigins(file), [base], 'the origin emptied in the popup is not put back in the file');
   });
 });
 

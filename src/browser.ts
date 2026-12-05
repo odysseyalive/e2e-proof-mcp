@@ -32,7 +32,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { chromium, type BrowserContext } from 'playwright';
+import { chromium, type BrowserContext, type Page } from 'playwright';
 
 import { seedConsent } from './consent.js';
 import { keepSavedBotCookies, type Jar } from './extract.js';
@@ -1315,6 +1315,38 @@ export interface SessionContext {
 }
 
 /**
+ * The origins a session read's documents ran on, per context (Q5). storageState()
+ * leaves out an origin the read visited and emptied exactly as it leaves out one the
+ * read never visited, so writeBackSessionJar cannot tell from it alone which of the
+ * file's origins to keep. Only a document of an origin can change that origin's
+ * localStorage, so this records the origin of every frame of every page, each popup
+ * and subframe included, from before the read's first navigation to the write-back.
+ * A popup can reach the 'page' event after its first document committed, so a page's
+ * frames are recorded as they are when it is seen as well as on each navigation. An
+ * origin recorded that the read never changed only loses what every read lost before.
+ */
+const visitedOrigins = new WeakMap<BrowserContext, Set<string>>();
+
+function trackVisitedOrigins(context: BrowserContext): void {
+  const seen = new Set<string>();
+  visitedOrigins.set(context, seen);
+  const note = (url: string) => {
+    try {
+      const origin = new URL(url).origin;
+      if (origin !== 'null') seen.add(origin);
+    } catch {
+      /* not a URL: no origin, so no storage of its own */
+    }
+  };
+  const watch = (page: Page) => {
+    for (const frame of page.frames()) note(frame.url());
+    page.on('framenavigated', (frame) => note(frame.url()));
+  };
+  for (const page of context.pages()) watch(page);
+  context.on('page', watch);
+}
+
+/**
  * A headless stealth context carrying the named session, for one read. Its
  * persistent read profile when that can be had; otherwise, exactly as before, an
  * ephemeral browser seeded from the file. The fallback covers a profile another
@@ -1340,6 +1372,7 @@ export async function openSessionContext(name: string, file: string): Promise<Se
       const text = fs.readFileSync(file, 'utf8');
       const trusted = claimReadProfile(dir, text);
       context = await launchStealthProfile(dir);
+      trackVisitedOrigins(context);
       // Registered for ownership, status and shutdown. Call-scoped, so never
       // idle-closed: it closes when its one read is done.
       const ctx = context;
@@ -1365,6 +1398,7 @@ export async function openSessionContext(name: string, file: string): Promise<Se
   const handle = trackBrowser({ kind: 'read-profile', session: name, close: () => browser.close() });
   try {
     const context = await browser.newContext({ ...stealthContextOptions, storageState: file });
+    trackVisitedOrigins(context);
     await context.addInitScript(STEALTH_INIT);
     return {
       context,
@@ -1391,6 +1425,14 @@ export async function openSessionContext(name: string, file: string): Promise<Se
  *   - over the human's own capture without a copy: the first write-back after a
  *     capture keeps that capture once, as humanCapturePath(file).
  *
+ * And one thing is never dropped: the localStorage the file holds for an origin no
+ * document of this read ran on (Q5). storageState() saves only the origins this
+ * browser visited, and a warm read (seedFromSession: cookies only) visits just what
+ * its pages do, so without this every other origin of the file was lost. Taken from
+ * the file, never the profile, and only for an origin trackVisitedOrigins did not
+ * record: an origin the read visited and emptied stays out. A context that was not
+ * tracked keeps nothing extra.
+ *
  * Throws on a failed write; callers treat the write-back as best-effort.
  */
 export async function writeBackSessionJar(context: BrowserContext, file: string, profile?: string): Promise<void> {
@@ -1401,6 +1443,19 @@ export async function writeBackSessionJar(context: BrowserContext, file: string,
     saved = JSON.parse(savedText) as Jar;
   } catch {
     /* a corrupt file has no cookies worth keeping */
+  }
+  // Read after storageState() has answered, so every navigation sent before it is in.
+  const visited = visitedOrigins.get(context);
+  if (visited) {
+    const originOf = (o: unknown) => (typeof (o as { origin?: unknown } | null)?.origin === 'string' ? (o as { origin: string }).origin : undefined);
+    const fresh = new Set((refreshed.origins ?? []).map(originOf));
+    const unvisited = (Array.isArray(saved.origins) ? saved.origins : []).filter((o) => {
+      const origin = originOf(o);
+      if (origin === undefined || visited.has(origin) || fresh.has(origin)) return false;
+      const stored = (o as { localStorage?: unknown }).localStorage;
+      return Array.isArray(stored) && stored.length > 0;
+    });
+    refreshed.origins = [...(refreshed.origins ?? []), ...unvisited];
   }
   // Written to the NEW sessions dir even when `file` was read from playwright-mcp's,
   // which is never rewritten (src/state-path.ts). Same name, so the next read finds this one.
