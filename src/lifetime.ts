@@ -145,8 +145,9 @@ export interface BrowserHandle {
    * Its close could not confirm the browser dead (O12 N8). It stays registered, so the shutdown
    * kill still finds it, and stops counting its owner's busy signal. From now on its close only
    * re-checks this entry's own pid (never its profile, which a later launch may have taken):
-   * a kill, then done() once that process is confirmed gone. An entry with no pid stays until
-   * the shutdown kill.
+   * a kill, then done() once that process is confirmed gone. Its pid is looked for once more
+   * here; an entry still without one is never given one later, since a later launch may be on its
+   * profile (O12 L1). It stays until the shutdown kill, which finds its Chrome as our child.
    */
   unconfirmed(): void;
 }
@@ -159,6 +160,8 @@ interface Tracked {
   closing?: Promise<void>;
   /** Chrome's singleton dir, read back from the profile at launch (singletonDirOf); removed once that Chrome is gone. */
   singletonDir?: string;
+  /** Marked by handle.unconfirmed(): pid discovery never matches it again. */
+  unconfirmed?: true;
 }
 
 const tracked = new Map<string, Tracked>();
@@ -474,6 +477,9 @@ export function trackBrowser(opts: TrackOptions): BrowserHandle {
     },
     done: release,
     unconfirmed: () => {
+      // Before the next launch: a Chrome on this profile now is still this entry's.
+      if (entry.pid === undefined && PLATFORM === 'linux') discover(entry, procTable());
+      t.unconfirmed = true;
       t.busy = undefined;
       t.close = async () => {
         const pid = entry.pid;
@@ -1034,7 +1040,7 @@ async function discoverMissing(): Promise<void> {
   if (ticking) return;
   ticking = true;
   try {
-    const missing = [...tracked.values()].filter((t) => t.entry.pid === undefined);
+    const missing = [...tracked.values()].filter((t) => t.entry.pid === undefined && !t.unconfirmed);
     if (missing.length && PLATFORM !== 'other') {
       const { ok, table } = await loadTable();
       if (ok) {

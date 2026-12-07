@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import { getStealthContext, closeBrowser, isStaleLock } from '../dist/browser.js';
 import { fetchUrl } from '../dist/tools/web-fetch.js';
@@ -570,6 +571,37 @@ test('N8: a retained unconfirmed entry never closes the current context; it stay
     killAll(pids1);
     await within(closeBrowser(), CLOSE_RETURNS_MS);
   }
+});
+
+// ── a pid-less unconfirmed entry never takes the next launch's Chrome (O12 L1) ──
+// An entry marked unconfirmed before pid discovery found its Chrome could later be matched by
+// discovery to the NEXT launch's Chrome on the same profile, and its close would then kill the
+// current context. Run in a child: it needs startLifetime's discovery tick.
+
+function runPidlessChild(mode) {
+  const r = spawnSync(process.execPath, [new URL('./fixtures/unconfirmed-pidless-child.mjs', import.meta.url).pathname, mode], {
+    encoding: 'utf8',
+    timeout: 120_000,
+    env: { ...process.env, XDG_CACHE_HOME: tmp(`l1${mode}`), E2E_PROOF_MCP_BROWSER_REGISTRY: path.join(tmp(`l1reg${mode}`), 'browsers') },
+  });
+  assert.equal(r.status, 0, `child: ${r.stderr}`);
+  return JSON.parse(r.stdout.trim().split('\n').pop());
+}
+
+test('L1: a pid-less unconfirmed entry never claims the next launch\'s Chrome on its profile; the current context stays open', { skip: (!BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1') || (process.platform !== 'linux' && 'the /proc table is Linux only') }, () => {
+  const out = runPidlessChild('steal');
+  assert.equal(out.e1HadNoPid && out.chrome1Up && out.e1Kept, true, `setup: an unconfirmed entry with no pid, kept (${JSON.stringify(out)})`);
+  assert.equal(out.chrome1Gone && out.ctx2SameProfile, true, `setup: the next launch is on the same profile (${JSON.stringify(out)})`);
+  assert.equal(out.e1TookCurrentChrome, false, `the retained entry never took the current Chrome's pid (${JSON.stringify(out)})`);
+  assert.equal(out.ctx2Closed, false, 'the current context was not closed');
+  assert.equal(out.chrome2Alive, true, 'its Chrome is still up');
+  assert.notEqual(out.e2Pid, null, 'the current entry has its own Chrome\'s pid');
+});
+
+test('L1: the shutdown kill still reaches the Chrome of a pid-less unconfirmed entry', { skip: (!BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1') || (process.platform !== 'linux' && 'the /proc table is Linux only') }, () => {
+  const out = runPidlessChild('shutdown');
+  assert.equal(out.e1HadNoPid && out.chrome1Up && out.e1Kept, true, `setup: an unconfirmed entry with no pid, kept (${JSON.stringify(out)})`);
+  assert.equal(out.chrome1GoneAfterShutdown, true, 'closeAllBrowsers killed its Chrome');
 });
 
 // eBay/Akamai, 2026-11-23: a session earned in headed Chrome was replayed by a
