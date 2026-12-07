@@ -341,6 +341,33 @@ test('idle: a capture or solve window is NEVER idle-closed: a human is in it, wi
   }
 });
 
+test('idle: a close that never returns does not stop later sweeps; the next idle browser still closes (O12 2b)', async () => {
+  // In a child: startLifetime's timer and a never-closing entry would otherwise stay in this file's registry.
+  const { spawnSync } = await import('node:child_process');
+  const lifetimeUrl = new URL('../dist/lifetime.js', import.meta.url).href;
+  const code = `
+    const l = await import(${JSON.stringify(lifetimeUrl)});
+    l.startLifetime({ reap: false });
+    let hungStarted = false;
+    l.trackBrowser({ kind: 'other', idleClose: true, close: () => { hungStarted = true; return new Promise(() => {}); } });
+    const wait = async (cond, ms) => { const end = Date.now() + ms; while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 50)); return cond(); };
+    const first = await wait(() => hungStarted, 10_000);
+    let closed = false;
+    l.trackBrowser({ kind: 'other', idleClose: true, close: async () => { closed = true; } });
+    const second = await wait(() => closed, 10_000);
+    console.log(JSON.stringify({ first, second }));
+    process.exit(0);`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: { ...process.env, E2E_PROOF_MCP_BROWSER_IDLE_MS: '1000', E2E_PROOF_MCP_BROWSER_REGISTRY: path.join(scratch, 'registry-tick') },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.trim().split('\n').pop());
+  assert.equal(out.first, true, 'the first idle browser\'s close started and never returned');
+  assert.equal(out.second, true, 'a browser that went idle after it was still closed by a later sweep');
+});
+
 test('cap: past PLAYWRIGHT_MCP_MAX_BROWSERS a launch closes the least recently used idle browser', async () => {
   process.env.E2E_PROOF_MCP_MAX_BROWSERS = '2';
   const made = [];

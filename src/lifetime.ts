@@ -1028,9 +1028,9 @@ function stopTimers(): void {
   idleTimer = reapTimer = writeTimer = undefined;
 }
 
-/** One sweep tick: at most one process snapshot, and only when an entry still lacks its pid. */
+/** At most one process snapshot in flight, and only when an entry still lacks its pid. */
 let ticking = false;
-async function tick(): Promise<void> {
+async function discoverMissing(): Promise<void> {
   if (ticking) return;
   ticking = true;
   try {
@@ -1042,10 +1042,18 @@ async function tick(): Promise<void> {
         writeSoon();
       }
     }
-    await sweepIdle();
   } finally {
     ticking = false;
   }
+}
+
+/**
+ * One sweep tick. The sweep is NOT under the snapshot's guard (O12): a close or a snapshot that
+ * never returns used to hold it, and with it every later idle sweep, for good. A close in flight
+ * keeps its own entry's `closing` set, so an overlapping sweep skips that entry and closes the rest.
+ */
+async function tick(): Promise<void> {
+  await Promise.all([discoverMissing(), sweepIdle()]);
 }
 
 /**
