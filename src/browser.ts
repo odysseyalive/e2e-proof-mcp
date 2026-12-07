@@ -490,9 +490,12 @@ export function pace(base = 350, jitterSeed = 0.5): Promise<void> {
  *  that failed to launch is already gone, and shutdown must not hang on it.
  *
  *  Also drops this process's temp fallback profile if the pool was full and one
- *  was created. Unconditional and stateless: the path is pid-keyed, so it is
- *  ours either way, and `force` makes it a no-op when we never fell back. A hard
- *  kill that skips this is the reaper's job, not a leak. */
+ *  was created, but only once the close confirmed its Chrome gone (F1): after a
+ *  close that could not confirm it, a live Chrome may still hold that profile, so
+ *  it is left for the reaper, which removes it once this process is dead and no
+ *  Chrome holds it. The path is pid-keyed, so it is ours either way, and `force`
+ *  makes the drop a no-op when we never fell back. A hard kill that skips this is
+ *  the reaper's job, not a leak. */
 export async function closeBrowser({ keepTemp = false, prune }: { keepTemp?: boolean; prune?: string } = {}): Promise<void> {
   const pending = ctxPromise;
   const handle = liveHandle;
@@ -509,18 +512,20 @@ export async function closeBrowser({ keepTemp = false, prune }: { keepTemp?: boo
       // Its Chrome may still be alive: never prune under it, and keep it registered so the
       // shutdown kill still finds it. The next launch routes around its live lock (selectProfile).
       log('the stealth browser did not close and could not be confirmed dead — its profile is left as it is');
-      return;
+      return false;
     }
     handle?.done();
     // Inside `closing`, so the next launch waits for the prune as it waits for the close.
     if (prune) pruneFetchProfile(prune);
-  })().catch(() => {});
+    return true;
+  })().catch(() => true);
   closing = done;
-  await done;
+  const confirmed = await done;
   if (closing === done) closing = undefined;
   // An idle close keeps the temp fallback: the relaunch takes the first free
-  // slot again, and this pid's temp dir is still ours either way.
-  if (!keepTemp) dropTempProfile(FETCH_POOL);
+  // slot again, and this pid's temp dir is still ours either way. An unconfirmed
+  // close keeps it too: its Chrome may be the one holding it (F1).
+  if (!keepTemp && confirmed) dropTempProfile(FETCH_POOL);
 }
 
 /**
@@ -544,10 +549,15 @@ async function closeWithin(context: Promise<BrowserContext>, dir: string | undef
   return dir === undefined || (await killBrowsersOn(dir));
 }
 
-/** Remove this process's temp fallback profile for `pool`, if one was ever made. */
+/**
+ * Remove this process's temp fallback profile for `pool`, if one was ever made, unless a live
+ * Chrome holds it (F1): a Chrome left alive by an earlier close that could not confirm it dead.
+ */
 export function dropTempProfile(pool: ProfilePool): void {
+  const dir = tempProfileDir(pool);
+  if (isOccupied(dir)) return;
   try {
-    fs.rmSync(tempProfileDir(pool), { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   } catch {
     /* best effort */
   }

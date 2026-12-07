@@ -459,6 +459,73 @@ test('a launch whose Chrome is up but which never settles: closeBrowser kills th
   }
 });
 
+// ── an unconfirmed close keeps the temp fallback profile (O12 item 1, F1) ──
+// closeBrowser dropped this pid's temp fallback profile after every keepTemp=false close, even one
+// whose Chrome could not be confirmed dead: that Chrome may still hold the profile. The process
+// table is made unreadable (/proc only) for the close, so killBrowsersOn cannot confirm anything.
+
+/** Make the Linux process table unreadable while `fn` runs: no snapshot, so no kill is confirmed. */
+async function withoutProcTable(fn) {
+  const real = fs.readdirSync;
+  fs.readdirSync = function (p, ...rest) {
+    if (p === '/proc') throw Object.assign(new Error('EIO: /proc unreadable (test)'), { code: 'EIO' });
+    return real.call(this, p, ...rest);
+  };
+  try {
+    return await fn();
+  } finally {
+    fs.readdirSync = real;
+  }
+}
+const tempFetchProfile = () => path.join(os.tmpdir(), `pwmcp-fetch-${process.pid}`);
+/** A hung launch that reached Chrome's profile (launchDir is set), as in the O11 test above. */
+async function hungLaunch() {
+  const real = chromium.launchPersistentContext;
+  let calls = 0;
+  chromium.launchPersistentContext = () => {
+    calls += 1;
+    return new Promise(() => {});
+  };
+  void getStealthContext().catch(() => {});
+  await waitFor(() => calls === 1, 10_000, 'the launch reached Chrome');
+  return () => (chromium.launchPersistentContext = real);
+}
+
+test('F1: a shutdown close that cannot confirm its Chrome dead keeps the temp fallback profile; a confirmed one removes it', { skip: process.platform !== 'linux' && 'the /proc table is Linux only' }, async () => {
+  process.env.XDG_CACHE_HOME = tmp('f1');
+  const temp = tempFetchProfile();
+  let restore;
+  try {
+    fs.mkdirSync(temp, { recursive: true });
+    fs.writeFileSync(path.join(temp, 'marker'), 'held');
+    restore = await hungLaunch();
+    assert.equal(await within(withoutProcTable(() => closeBrowser()), CLOSE_RETURNS_MS), 'returned', 'closeBrowser returned');
+    restore();
+    assert.ok(fs.existsSync(path.join(temp, 'marker')), 'the temp profile a live Chrome may hold was left in place');
+
+    restore = await hungLaunch();
+    assert.equal(await within(closeBrowser(), CLOSE_RETURNS_MS), 'returned', 'closeBrowser returned');
+    restore();
+    assert.equal(fs.existsSync(temp), false, 'a confirmed close still removes the temp profile');
+  } finally {
+    restore?.();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('F1: a confirmed close never removes a temp fallback profile a live Chrome holds (its SingletonLock names a live pid)', { skip: NO_SYMLINKS }, async () => {
+  process.env.XDG_CACHE_HOME = tmp('f1lock');
+  const temp = tempFetchProfile();
+  try {
+    fs.mkdirSync(temp, { recursive: true });
+    fs.symlinkSync(`${os.hostname()}-${process.pid}`, path.join(temp, 'SingletonLock'));
+    await closeBrowser();
+    assert.ok(fs.lstatSync(path.join(temp, 'SingletonLock')).isSymbolicLink(), 'the held temp profile is still there');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 // eBay/Akamai, 2026-11-23: a session earned in headed Chrome was replayed by a
 // context whose Accept-Language, header order, time zone and plugin list each
 // differed from that same browser's own. The disguise must change none of them.
