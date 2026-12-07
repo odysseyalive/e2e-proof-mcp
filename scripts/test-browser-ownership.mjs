@@ -49,7 +49,9 @@ const DEAD_PID = 2147483646;
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-own-'));
 process.env.E2E_PROOF_MCP_BROWSER_REGISTRY = path.join(scratch, 'registry');
 process.env.E2E_PROOF_MCP_BROWSER_IDLE_MS = '1000';
-after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+// Not a root after(): under --test-name-pattern node:test can run it BEFORE a matched test,
+// removing the cwd of the servers that test starts (O12 item 3).
+process.on('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const lifetime = await import('../dist/lifetime.js');
 const { BrowserQueue } = await import('../dist/queue.js');
@@ -518,6 +520,9 @@ async function fixtureUrl(p) {
       else res.end(`<html><head><title>Owned</title></head><body><article><h1>Owned</h1>${'<p>Browser lifetime fixture text. '.repeat(40)}</p></article></body></html>`);
     });
     await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
+    // Never what keeps this file alive: under --test-name-pattern the root after() above can run
+    // before the matched test makes this server, and then never closes it (O12 item 3).
+    fixture.unref();
   }
   return `http://127.0.0.1:${fixture.address().port}${p}`;
 }
