@@ -526,6 +526,52 @@ test('F1: a confirmed close never removes a temp fallback profile a live Chrome 
   }
 });
 
+// ── a retained unconfirmed entry never steals the current context (O12 item 2a, N8) ──
+// After an unconfirmed close the entry stays registered, so the shutdown kill still finds its
+// Chrome. Its close used to be closeBrowser itself, so every later idle sweep closed whatever
+// context was CURRENT. Now it re-checks its own pid and is released once that Chrome is gone.
+
+test('N8: a retained unconfirmed entry never closes the current context; it stays tracked until its Chrome is confirmed gone, then is released', { skip: (!BROWSER_TESTS && 'set E2E_PROOF_MCP_TEST_BROWSER=1') || (process.platform !== 'linux' && 'the /proc table is Linux only') }, async () => {
+  const { sweepIdle, trackedBrowsers, idleMs } = await import('../dist/lifetime.js');
+  const cache = tmp('n8');
+  process.env.XDG_CACHE_HOME = cache;
+  const dir1 = path.join(cache, 'e2e-proof-mcp', 'profile');
+  const ctx1 = await getStealthContext();
+  const pids1 = chromeOn(dir1);
+  const isTracked = (id) => trackedBrowsers().some((b) => b.id === id);
+  try {
+    const e1 = trackedBrowsers().find((b) => b.kind === 'web_fetch' && b.userDataDir === dir1);
+    assert.ok(e1?.pid && pids1.length > 0, 'the first context is up and tracked with its pid');
+    ctx1.close = () => new Promise(() => {});
+    // Its idle close cannot confirm the Chrome dead: kept registered.
+    await within(withoutProcTable(() => sweepIdle(Date.now() + idleMs() * 10)), CLOSE_RETURNS_MS);
+    assert.ok(isTracked(e1.id), 'the unconfirmed entry stays registered for the shutdown kill');
+    assert.ok(pids1.some(alive), 'its Chrome is still alive');
+
+    const ctx2 = await getStealthContext();
+    assert.notEqual(ctx2, ctx1);
+    let ctx2Closed = false;
+    ctx2.once('close', () => (ctx2Closed = true));
+    const e2 = trackedBrowsers().find((b) => b.kind === 'web_fetch' && b.id !== e1.id);
+    assert.ok(e2, 'the current context is tracked');
+    // A sweep at which the retained entry is due and the current one is not.
+    const now = Date.parse(e2.lastUsedAt) + idleMs() - 1;
+    assert.ok(now - Date.parse(e1.lastUsedAt) >= idleMs(), 'the retained entry is due');
+    await within(withoutProcTable(() => sweepIdle(now)), CLOSE_RETURNS_MS);
+    assert.equal(ctx2Closed, false, 'the retained entry did not close the current context');
+    assert.ok(isTracked(e1.id), 'still registered: its Chrome is not confirmed gone');
+
+    await within(sweepIdle(now), CLOSE_RETURNS_MS);
+    assert.deepEqual(pids1.filter(alive), [], 'its Chrome is gone');
+    assert.equal(isTracked(e1.id), false, 'released once its Chrome is confirmed gone: it no longer counts toward the cap');
+    assert.equal(ctx2Closed, false, 'the current context is still up');
+    assert.ok(isTracked(e2.id));
+  } finally {
+    killAll(pids1);
+    await within(closeBrowser(), CLOSE_RETURNS_MS);
+  }
+});
+
 // eBay/Akamai, 2026-11-23: a session earned in headed Chrome was replayed by a
 // context whose Accept-Language, header order, time zone and plugin list each
 // differed from that same browser's own. The disguise must change none of them.

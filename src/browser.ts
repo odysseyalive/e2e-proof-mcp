@@ -137,7 +137,7 @@ let liveContext: BrowserContext | undefined;
 /** The shared context's registry handle (src/lifetime.ts) while it is up. */
 let liveHandle: BrowserHandle | undefined;
 /** A close in flight: the next launch waits for it, so the profile's lock is free again. */
-let closing: Promise<void> | undefined;
+let closing: Promise<unknown> | undefined;
 /** The profile the current launch opened (or is opening): what a close that runs out of time kills on. */
 let launchDir: string | undefined;
 /** Bumped by every close: a launch that finishes after the close of its own generation is discarded. */
@@ -511,7 +511,10 @@ export async function closeBrowser({ keepTemp = false, prune }: { keepTemp?: boo
     if (pending && !(await closeWithin(pending, dir))) {
       // Its Chrome may still be alive: never prune under it, and keep it registered so the
       // shutdown kill still finds it. The next launch routes around its live lock (selectProfile).
+      // Its entry's close no longer reaches this module (it would close the NEXT context): it
+      // re-checks that Chrome's pid and releases the entry once it is gone (O12 N8).
       log('the stealth browser did not close and could not be confirmed dead — its profile is left as it is');
+      handle?.unconfirmed();
       return false;
     }
     handle?.done();

@@ -141,6 +141,14 @@ export interface BrowserHandle {
   hold(): () => void;
   /** It is closed: forget it. Idempotent. */
   done(): void;
+  /**
+   * Its close could not confirm the browser dead (O12 N8). It stays registered, so the shutdown
+   * kill still finds it, and stops counting its owner's busy signal. From now on its close only
+   * re-checks this entry's own pid (never its profile, which a later launch may have taken):
+   * a kill, then done() once that process is confirmed gone. An entry with no pid stays until
+   * the shutdown kill.
+   */
+  unconfirmed(): void;
 }
 
 interface Tracked {
@@ -439,6 +447,13 @@ export function trackBrowser(opts: TrackOptions): BrowserHandle {
   tracked.set(entry.id, t);
   writeRegistry();
   void makeRoom(entry.id);
+  const release = () => {
+    if (!tracked.delete(entry.id)) return;
+    writeRegistry();
+    // A clean close already removed it; a Chrome that was killed did not. Never under a live root.
+    const dir = t.singletonDir;
+    if (dir && fs.existsSync(dir) && !(entry.pid && sameProcess(procTable(), entry.pid, entry.start))) removeSingletonDir(dir);
+  };
   return {
     id: entry.id,
     touch: () => {
@@ -457,12 +472,15 @@ export function trackBrowser(opts: TrackOptions): BrowserHandle {
         writeSoon();
       };
     },
-    done: () => {
-      if (!tracked.delete(entry.id)) return;
-      writeRegistry();
-      // A clean close already removed it; a Chrome that was killed did not. Never under a live root.
-      const dir = t.singletonDir;
-      if (dir && fs.existsSync(dir) && !(entry.pid && sameProcess(procTable(), entry.pid, entry.start))) removeSingletonDir(dir);
+    done: release,
+    unconfirmed: () => {
+      t.busy = undefined;
+      t.close = async () => {
+        const pid = entry.pid;
+        if (pid === undefined) return;
+        await killTree(pid, entry.start);
+        if (await goneWithin(pid, entry.start)) release();
+      };
     },
   };
 }
@@ -680,7 +698,7 @@ async function dropSingletonsOfKilled(list: Tracked[], boundMs = CLOSE_GRACE_MS)
 }
 
 /** True once `pid` (that start) is confirmed gone from a readable process table, within `boundMs`. */
-async function goneWithin(pid: number, start: number, boundMs = CLOSE_GRACE_MS): Promise<boolean> {
+async function goneWithin(pid: number, start: number | undefined, boundMs = CLOSE_GRACE_MS): Promise<boolean> {
   const deadline = Date.now() + boundMs;
   for (;;) {
     const { ok, table } = await loadTable();
