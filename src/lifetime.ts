@@ -1044,7 +1044,8 @@ async function discoverMissing(): Promise<void> {
     if (missing.length && PLATFORM !== 'other') {
       const { ok, table } = await loadTable();
       if (ok) {
-        for (const t of missing) discover(t.entry, table);
+        // Checked again after the await: one marked unconfirmed meanwhile is never matched (O12 L-R1).
+        for (const t of missing) if (!t.unconfirmed) discover(t.entry, table);
         writeSoon();
       }
     }

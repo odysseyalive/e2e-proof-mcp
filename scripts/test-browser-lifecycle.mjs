@@ -604,6 +604,22 @@ test('L1: the shutdown kill still reaches the Chrome of a pid-less unconfirmed e
   assert.equal(out.chrome1GoneAfterShutdown, true, 'closeAllBrowsers killed its Chrome');
 });
 
+// An entry marked unconfirmed while the tick's discovery waits on its snapshot was still in that
+// tick's list, so the same tick could give it a pid (off Linux, a later launch's Chrome) (O12 L-R1).
+// No browser: stand-in Chrome roots, matched by discovery as its own children.
+test('L-R1: an entry marked unconfirmed while discovery awaits its snapshot is never given a pid by that tick', { skip: process.platform !== 'linux' && 'the /proc table is Linux only' }, () => {
+  const r = spawnSync(process.execPath, [new URL('./fixtures/unconfirmed-midsnapshot-child.mjs', import.meta.url).pathname], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: { ...process.env, XDG_CACHE_HOME: tmp('lr1'), E2E_PROOF_MCP_BROWSER_REGISTRY: path.join(tmp('lr1reg'), 'browsers') },
+  });
+  assert.equal(r.status, 0, `child: ${r.stderr}`);
+  const out = JSON.parse(r.stdout.trim().split('\n').pop());
+  assert.equal(out.noPidsAtTrack && out.standinsUp && out.fired, true, `setup: two pid-less entries, their stand-ins up, the mark made mid-snapshot (${JSON.stringify(out)})`);
+  assert.equal(out.e2Pid, out.s2Pid, `control: that tick gave the unmarked entry its stand-in's pid (${JSON.stringify(out)})`);
+  assert.equal(out.e1Pid, null, `the entry marked mid-snapshot got no pid (${JSON.stringify(out)})`);
+});
+
 // eBay/Akamai, 2026-11-23: a session earned in headed Chrome was replayed by a
 // context whose Accept-Language, header order, time zone and plugin list each
 // differed from that same browser's own. The disguise must change none of them.
