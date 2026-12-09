@@ -507,6 +507,98 @@ test('citation: JSON-LD yields author + dateConfidence high', () => {
   assert.equal(c['container-title'], 'Coastal Review');
 });
 
+// A site served one JSON-LD block whose @graph was an object with numeric string
+// keys ("1".."6"), 2026-12-08: `for (const node of nodes)` threw "nodes is not
+// iterable" and web_fetch returned internal-error for a page it had read fine.
+const ld = (obj) => `<script type="application/ld+json">${JSON.stringify(obj)}</script>`;
+const page = (head) => `<html><head><title>Fallback Title</title>${head}</head><body><p>Body text.</p></body></html>`;
+const allStrings = (c, label) => {
+  assert.equal(typeof c.title, 'string', `${label}: title is a string`);
+  if (c['container-title'] !== undefined) assert.equal(typeof c['container-title'], 'string', `${label}: container-title`);
+  for (const a of c.author) {
+    assert.equal(typeof a.family, 'string', `${label}: author.family is a string`);
+    if (a.given !== undefined) assert.equal(typeof a.given, 'string', `${label}: author.given`);
+  }
+  for (const n of c.issued?.['date-parts']?.[0] ?? []) assert.ok(Number.isInteger(n), `${label}: date-parts`);
+};
+
+test('citation: a JSON-LD @graph keyed by numeric strings yields the Article node in it', () => {
+  const h = html('jsonld-graph-keyed.html');
+  const url = 'https://inkwell.test/writing-in-another-voice/';
+  let c;
+  assert.doesNotThrow(() => (c = extractCitation(h, url)));
+  assert.equal(c.title, 'Writing in Another Voice');
+  assert.equal(c.author[0]?.family, 'Vale');
+  assert.equal(c.author[0]?.given, 'Tamsin');
+  assert.deepEqual(c.issued?.['date-parts'], [[2026, 11, 30]]);
+  assert.equal(c.dateConfidence, 'high');
+  assert.equal(c['container-title'], 'Inkwell Weekly');
+  assert.ok(extractReadable(h, url).text.includes('speechwriter spends'), 'extraction succeeds with text');
+});
+
+test('citation: a scalar JSON-LD @graph yields nothing and the chain falls through', () => {
+  const h = html('jsonld-graph-scalar.html');
+  const url = 'https://saltmarsh.test/estuary-birds';
+  let c;
+  assert.doesNotThrow(() => (c = extractCitation(h, url)));
+  assert.equal(c.author[0]?.family, 'Ashdown', 'the visible byline won');
+  assert.equal(c.dateConfidence, 'low');
+  assert.ok(extractReadable(h, url).text.includes('dunlin arrive'), 'extraction succeeds with text');
+  for (const graph of [0, 7, true, false]) {
+    assert.doesNotThrow(() => extractCitation(page(ld({ '@graph': graph })), url), `@graph ${graph}`);
+  }
+});
+
+test('citation: a malformed JSON-LD block is skipped for the next block', () => {
+  const h = page(ld({ '@graph': 42 }) + ld({ '@type': 'Article', headline: 'Second Block', author: 'Ada Lark' }));
+  const c = extractCitation(h, 'https://x.test/a');
+  assert.equal(c.title, 'Second Block');
+  assert.equal(c.author[0]?.family, 'Lark');
+});
+
+test('citation: a JSON-LD @graph that is one typed node yields its citation', () => {
+  const node = { '@type': 'NewsArticle', headline: 'One Node', author: { name: 'Rhea Tolan' }, datePublished: '2026-05-01' };
+  const c = extractCitation(page(ld({ '@context': 'https://schema.org', '@graph': node })), 'https://x.test/b');
+  assert.equal(c.title, 'One Node');
+  assert.equal(c.author[0]?.family, 'Tolan');
+  assert.deepEqual(c.issued?.['date-parts'], [[2026, 5, 1]]);
+  assert.equal(c.type, 'article-newspaper');
+});
+
+test('citation: odd JSON-LD field types never throw and never leave a non-string in the citation', () => {
+  const cases = {
+    'author as object without a name': { author: { '@id': '#a' } },
+    'author as number': { author: 7 },
+    'author.name as object': { author: { name: { first: 'Ada' } } },
+    'author.name as number': { author: { name: 42 } },
+    'author list with odd entries': { author: [null, 3, { name: [] }, 'Ada Lark'] },
+    'headline as array': { headline: ['Kelp', 'Forests'] },
+    'headline as object': { headline: { en: 'Kelp' } },
+    'name as object': { name: { en: 'Kelp' } },
+    'datePublished as object': { datePublished: { year: 2026 } },
+    'publisher.name as object': { publisher: { name: { en: 'Marsh' } } },
+    'publisher as number': { publisher: 9 },
+  };
+  const blocks = Object.entries(cases).map(([label, fields]) => [label, { '@type': 'Article', ...fields }]);
+  blocks.push(['null entry in @graph', { '@graph': [null, { '@type': 'Article', headline: 'After Null' }] }]);
+  for (const [label, block] of blocks) {
+    let c;
+    assert.doesNotThrow(() => (c = extractCitation(page(ld(block)), 'https://x.test/c')), label);
+    allStrings(c, label);
+  }
+  const cite = (block) => extractCitation(page(ld(block)), 'https://x.test/c');
+  assert.equal(cite({ '@type': 'Article', headline: ['Kelp', 'Forests'] }).title, 'Kelp');
+  assert.equal(cite({ '@graph': [null, { '@type': 'Article', headline: 'After Null' }] }).title, 'After Null');
+  assert.equal(cite({ '@type': 'Article', author: [null, 3, { name: [] }, 'Ada Lark'] }).author[0]?.family, 'Lark');
+});
+
+// An epoch number read as text gives year 1710 for 1710374400; no date beats a wrong one.
+test('citation: a numeric JSON-LD datePublished gives no date rather than a wrong year', () => {
+  const c = extractCitation(page(ld({ '@type': 'Article', headline: 'E', datePublished: 1710374400 })), 'https://x.test/d');
+  assert.equal(c.issued, undefined);
+  assert.equal(c.dateConfidence, 'low');
+});
+
 test('citation: visible byline yields dateConfidence low', () => {
   const c = extractCitation(html('article-byline.html'), 'https://marsh.test/notes');
   assert.equal(c.dateConfidence, 'low');

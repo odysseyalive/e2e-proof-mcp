@@ -625,34 +625,59 @@ function leadImage(doc: Document, url: string): string | undefined {
 
 const ARTICLE_TYPES = /Article|NewsArticle|BlogPosting|ScholarlyArticle|Report|WebPage/;
 
+/**
+ * The candidate nodes of one parsed JSON-LD block, always an array. A site served
+ * its `@graph` as an object keyed "1".."6" (an array serialised as an object),
+ * 2026-12-08, and `for...of` over it failed the whole fetch. A `@graph` that is
+ * one typed node is that node; a scalar `@graph` holds none.
+ */
+function ldNodes(data: unknown): unknown[] {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== 'object') return [];
+  const graph = (data as Record<string, unknown>)['@graph'];
+  if (graph == null) return [data];
+  if (Array.isArray(graph)) return graph;
+  if (typeof graph !== 'object') return [];
+  return '@type' in graph ? [graph] : Object.values(graph);
+}
+
+/** A JSON-LD text value: a non-empty string, or the first one in an array. Anything else is absent. */
+function ldText(v: unknown): string | undefined {
+  if (Array.isArray(v)) v = v.find((x) => typeof x === 'string' && x.trim());
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+}
+
+/** The `name` of a JSON-LD person or organisation given as a string or as an object. */
+function ldName(v: unknown): string | undefined {
+  return v && typeof v === 'object' && !Array.isArray(v) ? ldText((v as Record<string, unknown>).name) : ldText(v);
+}
+
 function fromJsonLd(doc: Document): Partial<Citation> | undefined {
   const scripts = [...doc.querySelectorAll('script[type="application/ld+json"]')];
   for (const s of scripts) {
-    let data: unknown;
+    // The block is page data: any shape it takes costs it its citation, never the fetch.
     try {
-      data = JSON.parse(s.textContent ?? '');
+      const data: unknown = JSON.parse(s.textContent ?? '');
+      for (const node of ldNodes(data) as any[]) {
+        const type = Array.isArray(node?.['@type']) ? node['@type'].join(' ') : String(node?.['@type'] ?? '');
+        if (!ARTICLE_TYPES.test(type)) continue;
+        const authorRaw: unknown = node.author;
+        const authors = (Array.isArray(authorRaw) ? authorRaw : [authorRaw])
+          .map(ldName)
+          .filter((n): n is string => !!n)
+          .map(splitName);
+        const publisher: unknown = Array.isArray(node.publisher) ? node.publisher[0] : node.publisher;
+        const issued = parseDateParts(ldText(node.datePublished));
+        return {
+          type: /News/.test(type) ? 'article-newspaper' : /Scholarly/.test(type) ? 'article-journal' : 'webpage',
+          title: ldText(node.headline) ?? ldText(node.name),
+          author: authors,
+          'container-title': ldName(publisher),
+          issued: issued ? { 'date-parts': issued } : undefined,
+        };
+      }
     } catch {
       continue;
-    }
-    const nodes: any[] = Array.isArray(data) ? data : (data as any)?.['@graph'] ?? [data];
-    for (const node of nodes) {
-      const type = Array.isArray(node?.['@type']) ? node['@type'].join(' ') : String(node?.['@type'] ?? '');
-      if (!ARTICLE_TYPES.test(type)) continue;
-      const authorRaw = node.author;
-      const authors: CslAuthor[] = [];
-      const pushAuthor = (a: any) => {
-        const n = typeof a === 'string' ? a : a?.name;
-        if (n) authors.push(splitName(n));
-      };
-      if (Array.isArray(authorRaw)) authorRaw.forEach(pushAuthor);
-      else if (authorRaw) pushAuthor(authorRaw);
-      return {
-        type: /News/.test(type) ? 'article-newspaper' : /Scholarly/.test(type) ? 'article-journal' : 'webpage',
-        title: node.headline || node.name,
-        author: authors,
-        'container-title': typeof node.publisher === 'object' ? node.publisher?.name : node.publisher,
-        issued: parseDateParts(node.datePublished) ? { 'date-parts': parseDateParts(node.datePublished)! } : undefined,
-      };
     }
   }
   return undefined;
