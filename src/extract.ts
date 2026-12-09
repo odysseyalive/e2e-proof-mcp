@@ -514,12 +514,42 @@ export interface Readable {
   listing?: number;
 }
 
+/**
+ * Past this many UTF-16 units, Readability's title-vs-text comparison scores the pair as
+ * not similar, without comparing. Its `_textSimilarity` checks every token of one side
+ * against every token of the other, so a page with a 60 KB title (og:title, <title> or a
+ * lone h1) and a 60 KB or many-times-repeated h1/h2 held the stdio server 3-11 s (P2).
+ * Real titles and headings are a few hundred characters at most; over the cap the
+ * heading Readability would have dropped as a repeat of the title stays in the text.
+ */
+const SIMILARITY_TEXT_MAX = 500;
+
+/**
+ * Readability, bounded for page content. Its title comparison is capped as above. Its
+ * JSON-LD read stays on, since a JSON-LD headline is often the cleanest title, but a
+ * block over LD_BLOCK_MAX is taken out first, as fromJsonLd skips it; Readability drops
+ * every script before reading the text, so the readable text is unchanged.
+ */
+function readability(doc: Document): Readability {
+  for (const block of doc.querySelectorAll('script[type="application/ld+json"]')) {
+    if ((block.textContent ?? '').length > LD_BLOCK_MAX) block.remove();
+  }
+  const reader = new Readability(doc);
+  const r = reader as unknown as { _textSimilarity?: (a: string, b: string) => number };
+  const similarity = r._textSimilarity;
+  if (typeof similarity === 'function') {
+    r._textSimilarity = (a, b) =>
+      a.length > SIMILARITY_TEXT_MAX || b.length > SIMILARITY_TEXT_MAX ? 0 : similarity.call(reader, a, b);
+  }
+  return reader;
+}
+
 /** Run Mozilla Readability over the rendered DOM; fall back to body text. */
 export function extractReadable(html: string, url: string): Readable {
   const doc = parseHtml(html, url);
   const title = doc.title || '';
   try {
-    const article = new Readability(doc.cloneNode(true) as Document).parse();
+    const article = readability(doc.cloneNode(true) as Document).parse();
     if (article && article.textContent && article.textContent.trim().length > 0) {
       const text = article.textContent.trim();
       // A short result on a page with data tables is a header Readability kept in

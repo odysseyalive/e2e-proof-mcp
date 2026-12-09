@@ -675,6 +675,67 @@ test('readable: a long article keeps its full text when its JSON-LD block is ove
   assert.equal(c.author[0]?.family, 'Lark');
 });
 
+// engineering-security, 2026-12-08 (P2): Readability compares the title with the JSON-LD
+// name/headline and with every h1/h2 token by token, so a 235 KB page held the stdio
+// server 10-21 s. Over SIMILARITY_TEXT_MAX (500) the pair is not compared.
+// Readability reads a JSON-LD block only with a schema.org @context.
+const ldOrg = (obj) => ld({ '@context': 'https://schema.org', ...obj });
+const timedReadable = (h, url) => {
+  let r;
+  const t0 = Date.now();
+  assert.doesNotThrow(() => (r = extractReadable(h, url)));
+  return { r, ms: Date.now() - t0 };
+};
+const P2_BODY = `<article><p>${'Some readable body text here. '.repeat(20)}</p></article>`;
+
+test('readable: a JSON-LD name tens of KB long is not compared with the title token by token (P2)', () => {
+  const n = 60_000;
+  const block = ldOrg({ '@type': 'Article', name: 'a '.repeat(n), headline: 'x' });
+  const h = `<html><head><title>${'b '.repeat(n)}</title>${block}</head><body>${P2_BODY}</body></html>`;
+  const { r, ms } = timedReadable(h, 'https://x.test/p2');
+  assert.ok(r.text.includes('Some readable body text here.'), 'body text kept');
+  assert.ok(ms < 5000, `took ${ms} ms`);
+});
+
+test('readable: an og:title and an h1 tens of KB long are not compared token by token (P2)', () => {
+  const n = 60_000;
+  const h = `<html><head><title>t</title><meta property="og:title" content="${'b '.repeat(n)}"></head>` +
+    `<body><h1>${'a '.repeat(n)}</h1>${P2_BODY}</body></html>`;
+  const { r, ms } = timedReadable(h, 'https://x.test/p2h');
+  assert.ok(r.text.includes('Some readable body text here.'), 'body text kept');
+  assert.ok(ms < 5000, `took ${ms} ms`);
+});
+
+test('readable: a heading repeating a title over 500 chars stays in the text; a short one is dropped', () => {
+  // Pins the cap itself, so a Readability upgrade that renames _textSimilarity fails here, not silently.
+  const doc = (t) => `<html><head><title>t</title><meta property="og:title" content="${t}"></head>` +
+    `<body><article><h1>${t}</h1><p>${'The tide line moved past the marker again this week. '.repeat(12)}</p></article></body></html>`;
+  const long = Array.from({ length: 120 }, (_, i) => `word${i}`).join(' ');
+  assert.ok(long.length > 500, `title is ${long.length} chars`);
+  assert.ok(extractReadable(doc(long), 'https://x.test/l').text.includes('word119'), 'over the cap: heading kept');
+  assert.ok(!extractReadable(doc('King tide floods the lower harbour'), 'https://x.test/s').text.includes('King tide'), 'under the cap: heading dropped');
+});
+
+test('readable: the JSON-LD headline is the readable title, and the h1 repeating it is dropped', () => {
+  // Locks Readability's JSON-LD read on: without it the title is "Harbour news | Coast Daily".
+  const para = `<p>${'Tide gauges along the coast recorded the highest water in a decade. '.repeat(8)}</p>`;
+  const h = `<html><head><title>Harbour news | Coast Daily</title>` +
+    `${ldOrg({ '@type': 'NewsArticle', headline: 'King tide floods the lower harbour' })}</head>` +
+    `<body><article><h1>King tide floods the lower harbour</h1>${para}${para}</article></body></html>`;
+  const r = extractReadable(h, 'https://coastdaily.test/a');
+  assert.equal(r.title, 'King tide floods the lower harbour');
+  assert.ok(r.text.startsWith('Tide gauges'), 'h1 dropped as a repeat of the title');
+  assert.equal(extractReadable(html('article-jsonld.html'), 'https://coastalreview.test/tides').title, 'The Tide Tables of Cascadia');
+});
+
+test('readable: a JSON-LD block over the size cap is not read for the readable title either', () => {
+  const url = 'https://x.test/bigtitle';
+  const h = `<html><head><title>Long Survey</title>${ldOrg({ '@type': 'Article', headline: 'Long', articleBody: 'w'.repeat(1_100_000) })}` +
+    `</head><body><article><p>${'The tide line moved past the marker again this week. '.repeat(12)}</p></article></body></html>`;
+  assert.equal(extractReadable(h, url).title, 'Long Survey', 'the page title, as the citation falls through');
+  assert.equal(extractCitation(h, url).title, 'Long Survey');
+});
+
 test('citation: visible byline yields dateConfidence low', () => {
   const c = extractCitation(html('article-byline.html'), 'https://marsh.test/notes');
   assert.equal(c.dateConfidence, 'low');
