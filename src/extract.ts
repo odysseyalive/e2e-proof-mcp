@@ -652,14 +652,46 @@ function ldName(v: unknown): string | undefined {
   return v && typeof v === 'object' && !Array.isArray(v) ? ldText((v as Record<string, unknown>).name) : ldText(v);
 }
 
+/**
+ * Past this many UTF-16 units a JSON-LD block is skipped unparsed, for the next block
+ * or the meta. The citation reads a handful of short fields; a block this size already
+ * inlines a whole article body or catalogue, and the text the agent reads comes from
+ * Readability over the page, never from here.
+ */
+const LD_BLOCK_MAX = 1024 * 1024;
+/** Schema.org lists a node's types in a short array; past this many, the rest are not read. */
+const LD_TYPES_MAX = 8;
+/** A type name or IRI is tens of characters; a longer one is dropped, not cut, as no type. */
+const LD_TYPE_NAME_MAX = 200;
+
+/**
+ * A node's `@type` as one string to test: its first few top-level strings, joined.
+ * Nested arrays and objects are dropped unread. `Array.join` recursed into nested
+ * arrays and rebuilt the inner string at every level, so a page nesting `@type` 3000
+ * deep around 4 MB held the server 8.7 s and 3 GB (engineering-security, 2026-12-08).
+ */
+function ldType(v: unknown): string {
+  return (Array.isArray(v) ? v.slice(0, LD_TYPES_MAX) : [v])
+    .filter((t): t is string => typeof t === 'string' && t.length <= LD_TYPE_NAME_MAX)
+    .join(' ');
+}
+
 function fromJsonLd(doc: Document): Partial<Citation> | undefined {
   const scripts = [...doc.querySelectorAll('script[type="application/ld+json"]')];
   for (const s of scripts) {
     // The block is page data: any shape it takes costs it its citation, never the fetch.
+    const raw = s.textContent ?? '';
+    if (raw.length > LD_BLOCK_MAX) continue;
+    let nodes: unknown[];
     try {
-      const data: unknown = JSON.parse(s.textContent ?? '');
-      for (const node of ldNodes(data) as any[]) {
-        const type = Array.isArray(node?.['@type']) ? node['@type'].join(' ') : String(node?.['@type'] ?? '');
+      nodes = ldNodes(JSON.parse(raw));
+    } catch {
+      continue;
+    }
+    for (const node of nodes as any[]) {
+      // One node's shape costs that node, never a valid Article later in the same @graph.
+      try {
+        const type = ldType(node?.['@type']);
         if (!ARTICLE_TYPES.test(type)) continue;
         const authorRaw: unknown = node.author;
         const authors = (Array.isArray(authorRaw) ? authorRaw : [authorRaw])
@@ -675,9 +707,9 @@ function fromJsonLd(doc: Document): Partial<Citation> | undefined {
           'container-title': ldName(publisher),
           issued: issued ? { 'date-parts': issued } : undefined,
         };
+      } catch {
+        continue;
       }
-    } catch {
-      continue;
     }
   }
   return undefined;

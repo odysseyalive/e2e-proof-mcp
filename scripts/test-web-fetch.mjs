@@ -599,6 +599,82 @@ test('citation: a numeric JSON-LD datePublished gives no date rather than a wron
   assert.equal(c.dateConfidence, 'low');
 });
 
+// engineering-security, 2026-12-08 (P1): `@type` nested 3000 arrays deep around a 4 MB
+// string held the stdio server for 8.7 s and 3 GB, because `.join(' ')` rebuilt the
+// inner string at every level. Built as text: the depth is the page's, not ours.
+// 3000 stays under V8's stack limit, so the base does the costly join instead of
+// throwing a RangeError that would look fast.
+const ldRaw = (raw) => `<script type="application/ld+json">${raw}</script>`;
+const nestedType = (depth, inner) => {
+  let t = JSON.stringify(inner);
+  for (let i = 0; i < depth; i++) t = `["Thing",${t}]`;
+  return t;
+};
+const timed = (h, url) => {
+  let c;
+  const t0 = Date.now();
+  assert.doesNotThrow(() => (c = extractCitation(h, url)));
+  return { c, ms: Date.now() - t0 };
+};
+
+test('citation: a nested-array JSON-LD @type is never joined, under the block cap', () => {
+  // ~0.9 MB: under the per-block cap, so only the @type bound stands between this page and the join.
+  const h = page(ldRaw(`{"@type":${nestedType(3000, 'Article ' + 'Z'.repeat(900_000))},"headline":"Nested"}`));
+  const { c, ms } = timed(h, 'https://x.test/nested');
+  assert.equal(c.title, 'Fallback Title', 'a type found only inside a nested array is no type');
+  assert.equal(c.dateConfidence, 'low');
+  assert.ok(ms < 5000, `took ${ms} ms`);
+});
+
+test('citation: the measured P1 page (@type nested 3000 deep around 4 MB) degrades quickly', () => {
+  const h = page(ldRaw(`{"@type":${nestedType(3000, 'Article ' + 'Z'.repeat(4 * 1024 * 1024))},"headline":"Nested"}`));
+  const { c, ms } = timed(h, 'https://x.test/p1');
+  assert.equal(c.title, 'Fallback Title');
+  assert.ok(ms < 6000, `took ${ms} ms`);
+});
+
+test('citation: @type takes only its first few top-level strings, each of a type name\'s length', () => {
+  const cite = (type) => extractCitation(page(ld({ '@type': type, headline: 'Typed' })), 'https://x.test/t');
+  assert.equal(cite(['NewsArticle', 'Thing']).type, 'article-newspaper');
+  assert.equal(cite(['Thing', ['x'], 5, null, { a: 1 }, 'NewsArticle']).type, 'article-newspaper');
+  assert.equal(cite('ScholarlyArticle').type, 'article-journal');
+  assert.equal(cite('https://schema.org/BlogPosting').title, 'Typed');
+  assert.equal(cite([...Array(8).fill('Thing'), 'Article']).title, 'Fallback Title', 'past the eighth element');
+  assert.equal(cite('Article' + 'x'.repeat(300)).title, 'Fallback Title', 'over-long plain string dropped');
+  assert.equal(cite(['Article' + 'x'.repeat(300)]).title, 'Fallback Title', 'over-long element dropped');
+  assert.equal(cite({ toString: 'Article' }).title, 'Fallback Title', 'an object is no type');
+  // security O1: one node whose @type is an object no longer costs a valid Article later in the @graph.
+  const g = ld({ '@graph': [{ '@type': { toString: 1 } }, { '@type': 'Article', headline: 'Later' }] });
+  assert.equal(extractCitation(page(g), 'https://x.test/g').title, 'Later');
+});
+
+test('citation: a JSON-LD block over the size cap is skipped for the next block, then for the meta', () => {
+  const url = 'https://x.test/big';
+  const block = (n) => ld({ '@type': 'Article', headline: 'Big', articleBody: 'w'.repeat(n) });
+  assert.equal(extractCitation(page(block(1_000_000)), url).title, 'Big', 'a block just under 1 MiB is read');
+  const big = block(1_100_000);
+  let r = timed(page(big + ld({ '@type': 'Article', headline: 'Small', author: 'Ada Lark' })), url);
+  assert.equal(r.c.title, 'Small', 'the next block won');
+  assert.equal(r.c.author[0]?.family, 'Lark');
+  r = timed(page('<meta property="og:site_name" content="Marsh Notes">' + big), url);
+  assert.equal(r.c.title, 'Fallback Title', 'the over-cap block gave nothing');
+  assert.equal(r.c['container-title'], 'Marsh Notes', 'the OG meta won');
+  assert.ok(r.ms < 5000, `took ${r.ms} ms`);
+});
+
+test('readable: a long article keeps its full text when its JSON-LD block is over the cap', () => {
+  const url = 'https://x.test/long';
+  const paras = Array.from({ length: 8_000 }, (_, i) => `<p>Survey note ${i}: the tide line moved past the marker again this week.</p>`);
+  const h = `<html><head><title>Long Survey</title>${ld({ '@type': 'Article', headline: 'Long', articleBody: 'w'.repeat(1_100_000) })}` +
+    `<meta name="author" content="Ada Lark"></head><body><article><h1>Long Survey</h1>${paras.join('')}</article></body></html>`;
+  assert.ok(h.length > 1_600_000, `page is ${h.length} chars`);
+  const { text } = extractReadable(h, url);
+  assert.ok(text.includes('Survey note 0:') && text.includes('Survey note 7999:'), 'first and last paragraph kept');
+  const c = extractCitation(h, url);
+  assert.equal(c.title, 'Long Survey', 'citation fell through the over-cap block');
+  assert.equal(c.author[0]?.family, 'Lark');
+});
+
 test('citation: visible byline yields dateConfidence low', () => {
   const c = extractCitation(html('article-byline.html'), 'https://marsh.test/notes');
   assert.equal(c.dateConfidence, 'low');
