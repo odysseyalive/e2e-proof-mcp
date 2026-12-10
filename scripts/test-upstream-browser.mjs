@@ -804,3 +804,43 @@ test('browser_* navigation to a key web_fetch has stopped for (O9): exhausted an
   assert.deepEqual(store(), before, 'the walls store is byte-identical: a refusal writes nothing');
   await client.close();
 });
+
+// ── the host GPU on the real browser_* launch (opt-in, run browser-gpu-20261210) ─
+
+// The permanent form of the 2026-12-10 measurement: on the REAL browser_* path (BROWSER_CHANNEL,
+// upstreamLaunch's sandbox and stealth args, the pooled profile, @playwright/mcp driving it),
+// E2E_PROOF_MCP_GPU=1 gives WebGL the host GPU, not SwiftShader, and browser_status says so,
+// inside its envelope. Measured on Chrome 159 / Intel UHD: "ANGLE (Intel, Mesa Intel(R) UHD
+// Graphics (CML GT2), OpenGL ES 3.2)". Skips with no usable GPU: the flags would give no WebGL.
+test('E2E_PROOF_MCP_GPU=1 on this host: the real browser_* launch renders WebGL on the hardware GPU, and browser_status reports it inside its envelope', {
+  skip: (!BROWSER_TESTS && 'opt-in: needs a real chrome (E2E_PROOF_MCP_TEST_BROWSER=1)') || (!detectUsableGpu() && 'no usable GPU on this host'),
+}, async () => {
+  freshCache();
+  chromium.launchPersistentContext = realPersistent;
+  chromium.launch = realLaunch;
+  const cwd = process.cwd();
+  process.chdir(fixtures[fixtures.length - 1]); // upstream's snapshot files stay out of the tree
+  const { initUpstream, getUpstream, closeUpstream, upstreamRenderer } = await import('../dist/upstream.js');
+  const { browserStatusTool } = await import('../dist/tools/browsers.js');
+  try {
+    await withGpuEnv('1', {}, async () => {
+      await initUpstream();
+      try {
+        const r = await getUpstream().callTool({ name: 'browser_navigate', arguments: { url: 'about:blank' } });
+        assert.ok(!r.isError, r.content?.[0]?.text);
+        const res = await browserStatusTool.handler();
+        const { gpu } = JSON.parse(res.content[0].text);
+        assert.deepEqual([gpu.requested, gpu.granted], [true, true]);
+        const { webglRenderer } = JSON.parse(unfence(res.content[2].text));
+        assert.ok(!/SwiftShader|llvmpipe|softpipe/i.test(webglRenderer), `a hardware renderer, got: ${webglRenderer}`);
+        assert.ok(!['unknown', 'no WebGL'].includes(webglRenderer), `read at launch, got: ${webglRenderer}`);
+        assert.ok(!res.content[0].text.includes(webglRenderer), 'never in the server JSON');
+      } finally {
+        await closeUpstream();
+      }
+      assert.equal(upstreamRenderer(), 'unknown', 'closed with its browser');
+    });
+  } finally {
+    process.chdir(cwd);
+  }
+});
