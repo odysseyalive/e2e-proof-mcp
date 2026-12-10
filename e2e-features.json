@@ -730,7 +730,8 @@
       "templates/suite/tests/helpers/error-capture.ts",
       "templates/suite/tests/helpers/page-integrity.ts",
       "templates/suite/tests/helpers/session-state.ts",
-      "templates/suite/tests/helpers/suite-config.ts"
+      "templates/suite/tests/helpers/suite-config.ts",
+      "templates/suite/tests/helpers/webgl.ts"
     ],
     "sources": [
       ":(glob)docs/**",
