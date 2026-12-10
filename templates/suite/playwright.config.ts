@@ -38,6 +38,21 @@ function sessionsDirs(): string[] {
 /** Session name baked at scaffold time; override per-run with E2E_PROOF_MCP_SESSION_NAME (or the old PLAYWRIGHT_MCP_SESSION_NAME). */
 export const SESSION_NAME = process.env.E2E_PROOF_MCP_SESSION_NAME ?? process.env.PLAYWRIGHT_MCP_SESSION_NAME ?? '__SESSION_NAME__';
 
+/**
+ * The host GPU for WebGL, OPT-IN, the same switch e2e-proof-mcp's own browsers read:
+ * E2E_PROOF_MCP_GPU=1 (or the old PLAYWRIGHT_MCP_GPU=1; the new name wins when set).
+ * Unset, headless Chromium renders WebGL on SwiftShader, as it always has, and a
+ * GPU-only rendering bug never shows. GPU_ARGS mirrors e2e-proof-mcp src/stealth.ts
+ * GPU_ARGS — keep in step.
+ *
+ * The flags need a usable GPU: a render node under /dev/dri this user can open, with a
+ * 3D driver behind it. WITHOUT one they give NO WebGL at all (no SwiftShader fallback),
+ * and this config cannot check for one (the server's detectUsableGpu is not importable
+ * here). tests/helpers/webgl.ts tells the two apart in a spec.
+ */
+export const GPU = (process.env.E2E_PROOF_MCP_GPU !== undefined ? process.env.E2E_PROOF_MCP_GPU : process.env.PLAYWRIGHT_MCP_GPU) === '1';
+export const GPU_ARGS = ['--enable-gpu', '--use-angle=gl'];
+
 /** The first sessions dir that holds this session's file, as src/secrets.ts sessionFilePath() picks it. */
 function sessionFile(): string {
   const file = `${SESSION_NAME}.json`;
@@ -90,7 +105,8 @@ export default defineConfig({
       //   test.use({ storageState })   (import { storageState } from '../playwright.config')
       // Session-mutating specs (carts, checkouts, login flows, negative-auth)
       // must stay on fresh per-test sessions — see tests/helpers/session-state.ts.
-      use: { ...devices['Desktop Chrome'] },
+      // GPU: launchOptions only when opted in, so the default launch is exactly as before.
+      use: { ...devices['Desktop Chrome'], ...(GPU ? { launchOptions: { args: GPU_ARGS } } : {}) },
       dependencies: ['setup'],
     },
   ],

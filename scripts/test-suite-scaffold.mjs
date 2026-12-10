@@ -6,7 +6,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { scaffold, SUITE_TEMPLATE_DIR } from '../dist/scaffold.js';
 import { loadConfig } from '../dist/proof.js';
@@ -111,6 +111,67 @@ test('suite config path precedence stays in lockstep with src/secrets.ts', () =>
       assert.ok(secrets.includes(tok), `precedence drift on ${tok}`);
     }
     assert.ok(!/\/home\/|\/Users\//.test(config), 'suite config hard-codes a home path');
+  });
+});
+
+// The host GPU (run browser-gpu-20261210): a suite runs in its own Playwright process, so the
+// server's E2E_PROOF_MCP_GPU does not reach it; the generated config reads the same switch.
+// Loaded for real (tsx) against a stub @playwright/test planted in the scaffold, since the
+// package is the user project's dependency, not this repo's.
+async function loadSuiteConfig(gpuEnv) {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pwmcp-suite-gpu-'));
+  const saved = { E2E_PROOF_MCP_GPU: process.env.E2E_PROOF_MCP_GPU, PLAYWRIGHT_MCP_GPU: process.env.PLAYWRIGHT_MCP_GPU };
+  try {
+    suiteScaffold({ out });
+    const stub = path.join(out, 'node_modules', '@playwright', 'test');
+    fs.mkdirSync(stub, { recursive: true });
+    fs.writeFileSync(path.join(stub, 'package.json'), JSON.stringify({ name: '@playwright/test', type: 'module', main: 'index.js' }));
+    fs.writeFileSync(path.join(stub, 'index.js'), "export const defineConfig = (c) => c;\nexport const devices = { 'Desktop Chrome': { browserName: 'chromium', viewport: { width: 1280, height: 720 } } };\n");
+    for (const k of Object.keys(saved)) delete process.env[k];
+    Object.assign(process.env, gpuEnv);
+    const { tsImport } = await import('tsx/esm/api');
+    const loaded = await tsImport(pathToFileURL(path.join(out, 'playwright.config.ts')).href, import.meta.url);
+    // A scaffold with no "type": "module" loads as CommonJS: its exports sit under `default`.
+    const mod = loaded.default?.projects ? loaded : loaded.default;
+    return { mod, chromium: mod.default.projects.find((p) => p.name === 'chromium') };
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+}
+
+test('suite GPU opt-in: unset launches as before (no launchOptions); E2E_PROOF_MCP_GPU=1, or the old name, adds GPU_ARGS; the set new name wins', async () => {
+  const { GPU_ARGS } = await import('../dist/stealth.js');
+  const unset = await loadSuiteConfig({});
+  assert.deepEqual(unset.chromium.use, { browserName: 'chromium', viewport: { width: 1280, height: 720 } }, 'default: exactly the device, nothing added');
+  assert.equal(unset.mod.GPU, false);
+  assert.deepEqual(unset.mod.GPU_ARGS, GPU_ARGS, 'GPU_ARGS in lockstep with src/stealth.ts');
+  for (const [what, env] of [['new name', { E2E_PROOF_MCP_GPU: '1' }], ['old name', { PLAYWRIGHT_MCP_GPU: '1' }]]) {
+    const on = await loadSuiteConfig(env);
+    assert.deepEqual(on.chromium.use.launchOptions, { args: GPU_ARGS }, what);
+    assert.equal(on.chromium.use.viewport.width, 1280, `${what}: the device is kept`);
+  }
+  for (const env of [{ E2E_PROOF_MCP_GPU: '', PLAYWRIGHT_MCP_GPU: '1' }, { E2E_PROOF_MCP_GPU: 'true' }]) {
+    const off = await loadSuiteConfig(env);
+    assert.equal(off.chromium.use.launchOptions, undefined, JSON.stringify(env));
+  }
+  const setup = unset.mod.default.projects.find((p) => p.name === 'setup');
+  assert.equal(setup.use, undefined, 'the setup project is untouched');
+});
+
+test('suite GPU helper: tests/helpers/webgl.ts is written, tells no WebGL from a software renderer, and names the switch', () => {
+  withTmp((out) => {
+    const written = suiteScaffold({ out });
+    const rel = path.join('tests', 'helpers', 'webgl.ts');
+    assert.ok(written.includes(rel));
+    const helper = fs.readFileSync(path.join(out, rel), 'utf8');
+    for (const tok of ['export async function webglRenderer', 'export function isSoftwareRenderer', 'export async function expectHardwareWebGL', 'UNMASKED_RENDERER_WEBGL', 'SwiftShader|llvmpipe|softpipe', 'no WebGL', 'E2E_PROOF_MCP_GPU=1']) {
+      assert.ok(helper.includes(tok), `webgl.ts missing ${tok}`);
+    }
+    assert.ok(!written.some((f) => /webgl.*\.spec\.ts$/i.test(f)), 'no spec that would fail by default on SwiftShader');
   });
 });
 

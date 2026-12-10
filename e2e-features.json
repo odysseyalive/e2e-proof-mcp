@@ -516,6 +516,17 @@
               "file": "scripts/test-scaffold.mjs"
             }
           ]
+        },
+        {
+          "id": "template.suite-config",
+          "title": "Suite Playwright config and helpers (GPU opt-in, WebGL renderer helper)",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-suite-scaffold.mjs"
+            }
+          ]
         }
       ]
     },
