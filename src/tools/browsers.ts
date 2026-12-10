@@ -26,6 +26,23 @@ import { browserQueue } from '../queue.js';
 import { wrapUntrusted } from '../exfil.js';
 import { pendingWalls } from './web-fetch.js';
 import { wallHosts } from '../wall-ladder.js';
+import { env } from '../env.js';
+import { usableGpu } from '../stealth.js';
+import { upstreamRenderer } from '../upstream.js';
+
+/**
+ * Whether E2E_PROOF_MCP_GPU asked for the real GPU and whether this host can give it (the same
+ * probe hostGpu uses). This server's own configuration, so it goes in the server JSON. Not
+ * hostGpu itself: that one says its no-GPU line on stderr, and a status read says nothing.
+ */
+export function gpuState(): { requested: boolean; granted: boolean; note?: string } {
+  const requested = env('GPU') === '1';
+  const granted = requested && usableGpu();
+  if (!requested) return { requested, granted, note: 'E2E_PROOF_MCP_GPU is not 1: WebGL renders on SwiftShader' };
+  if (!granted)
+    return { requested, granted, note: 'E2E_PROOF_MCP_GPU=1, but no usable GPU was found, so WebGL stays on SwiftShader' };
+  return { requested, granted };
+}
 
 /** One bot-wall row for browser_status: a host, a path shape, a state in force and until when. */
 export interface WallStatusRow {
@@ -66,7 +83,9 @@ const definition: Tool = {
     'recorded turns and their waits (turns, waited 1s+, unslotted, wait p50/p95/max/total in seconds). ' +
     'Renders never wait for a suite. queue is THIS server\'s browser_* queue only ' +
     '(serverPid): the running call and its age, waiter count and oldest wait, and the lease holder with idle and ' +
-    'max time left.',
+    'max time left. gpu says whether E2E_PROOF_MCP_GPU=1 asked for the real GPU (requested) and whether this host ' +
+    'has one the browser can use (granted). A third block, also inside the envelope, gives webglRenderer: what ' +
+    'WebGL reported in this server\'s browser_* browser at its launch ("unknown" when none is open).',
   inputSchema: { type: 'object', properties: {} },
   annotations: { readOnlyHint: true },
 };
@@ -99,6 +118,8 @@ async function handler(): Promise<CallToolResult> {
             renderLane,
             // In memory, so only the server answering this call: its pid ties it to the browsers rows.
             queue: { serverPid: process.pid, ...browserQueue.snapshot() },
+            // This server's E2E_PROOF_MCP_GPU and its host, as the next browser_* launch reads them.
+            gpu: { serverPid: process.pid, ...gpuState() },
             note: rows.length
               ? 'serverAlive:false marks an owner that is gone; its browsers are reaped on the next pass.'
               : 'no e2e-proof-mcp browser is running',
@@ -110,6 +131,9 @@ async function handler(): Promise<CallToolResult> {
       // Host names and path shapes from URLs callers asked web_fetch for (a page can steer
       // those): data, inside the envelope, never this server's own text (O8).
       { type: 'text', text: wrapUntrusted(JSON.stringify({ pendingWalls: walls, walls: wallStatusRows(), wallBrowsers }, null, 1), 'browser_status walls') },
+      // What WebGL reported in this server's browser_* browser, read at its launch (src/upstream.ts):
+      // a page can override getParameter, so it is page data, in an envelope of its own.
+      { type: 'text', text: wrapUntrusted(JSON.stringify({ webglRenderer: upstreamRenderer() }, null, 1), 'browser_status webgl') },
     ],
   };
 }

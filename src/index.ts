@@ -374,7 +374,10 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
     'and numbers (turn counts, waits), no session, tool or URL. queue is browserQueue.snapshot() (src/queue.ts), ' +
     'this server only: its pid, ages and counts, the running call’s label (the client’s tool name, or ' +
     'rebind-to-<session name>) as a slug of at most 64, and the lease holder slug — never the lease token, a URL ' +
-    'or any other call argument. No browser is touched and no page is read.',
+    'or any other call argument. gpu is gpuState() (src/tools/browsers.ts): two booleans and a fixed note from ' +
+    'this server\'s own environment and /dev/dri. webglRenderer is upstreamRenderer() (src/upstream.ts), read in ' +
+    'the browser_* browser at launch; a page can steer it, so it is a third block inside its own wrapUntrusted ' +
+    'fence, never in the server JSON. No browser is touched and no page is read.',
   browser_lease_release:
     'releaseHandler (src/tools/lease.ts) returns BrowserQueue.release’s fixed notes (src/queue.ts) ' +
     'about the caller’s own token. No browser is touched.',

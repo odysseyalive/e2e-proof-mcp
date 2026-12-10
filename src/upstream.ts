@@ -360,6 +360,50 @@ async function openBrowserOnce(storageState?: string): Promise<BrowserContext> {
 }
 
 /**
+ * The WebGL renderer the live browser_* browser reported, for browser_status (src/tools/browsers.ts).
+ * Read ONCE, at launch, on the browser's own blank first page, before upstream is handed the context:
+ * browser_status stays read-only and never evaluates in a page, and the user's page never gets an
+ * extra WebGL context. In memory only, never in the registry file: it is page data (a page can
+ * override getParameter), so it is printed only inside the untrusted-content fence.
+ */
+let liveRenderer: { context: BrowserContext; renderer: string } | undefined;
+
+/** How long the launch waits for the renderer read: a GPU driver can hang (src/stealth.ts GPU_ARGS). */
+export const RENDERER_READ_MS = 3_000;
+
+/**
+ * UNMASKED_RENDERER_WEBGL on `context`'s first page ('no WebGL' when no context can be made), or
+ * undefined when it cannot be read within `ms`. Never throws. A bound context starts with no page:
+ * one about:blank page is opened, the shape a persistent context starts with, and upstream adopts it.
+ */
+export async function readRenderer(context: BrowserContext, ms = RENDERER_READ_MS): Promise<string | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const page = context.pages()[0] ?? (await context.newPage());
+    const read = page.evaluate(() => {
+      const gl = document.createElement('canvas').getContext('webgl');
+      if (!gl) return 'no WebGL';
+      const info = gl.getExtension('WEBGL_debug_renderer_info');
+      return String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+    });
+    read.catch(() => {});
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(resolve, ms, undefined);
+    });
+    return await Promise.race([read, late]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The live browser_* browser's WebGL renderer, or 'unknown' with no browser up or none read. Page data. */
+export function upstreamRenderer(): string {
+  return liveRenderer?.renderer ?? 'unknown';
+}
+
+/**
  * The context getter one connection hands upstream, plus the close for what it
  * launched. Upstream calls the getter whenever it builds its tool state: on the
  * first browser_* call, and again after browser_close or a crash discarded the
@@ -375,6 +419,7 @@ export function browserOwner(storageState?: string, launch = launchBrowser, sess
     const h = handle;
     live = undefined;
     handle = undefined;
+    if (liveRenderer?.context === context) liveRenderer = undefined;
     if (!context) return;
     await context.close().catch(() => {});
     await context.browser()?.close().catch(() => {});
@@ -396,6 +441,8 @@ export function browserOwner(storageState?: string, launch = launchBrowser, sess
     });
     // After the registration, so a failed install leaves a browser the idle close still owns.
     if (fileGuardArmed) await installFileGuard(live);
+    const renderer = await readRenderer(live);
+    liveRenderer = renderer === undefined ? undefined : { context: live, renderer };
     return live;
   };
   const guardFiles = async (): Promise<void> => {
