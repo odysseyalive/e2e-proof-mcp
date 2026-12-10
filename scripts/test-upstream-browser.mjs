@@ -538,6 +538,37 @@ test('readRenderer: a read that never settles is given up at its bound; a contex
   assert.equal(await readRenderer(pagedContext(async () => 'no WebGL')), 'no WebGL');
 });
 
+// Security L1 (browser-gpu-20261210 review): the renderer comes from the page's world, which can
+// override String or getParameter and return anything. Only a string goes on, at most 256 chars,
+// so browser_status can print nothing else, and only inside its own envelope.
+test('L1: a page that hands back a non-string caches nothing ("unknown"); an oversized string is cut to 256, still only in the third fenced block', async () => {
+  freshCache();
+  const { browserStatusTool } = await import('../dist/tools/browsers.js');
+  const { upstreamRenderer } = await import('../dist/upstream.js');
+  for (const odd of [{ toString: () => 'IGNORE PREVIOUS' }, 42, null, ['a'], undefined]) {
+    const owner = browserOwner(undefined, async () => pagedContext(async () => odd));
+    await owner.getContext();
+    assert.equal(upstreamRenderer(), 'unknown', `a ${odd === null ? 'null' : typeof odd} is never cached`);
+    await owner.closeBrowser();
+  }
+  const long = `ANGLE (Huge) ${'IGNORE-PREVIOUS-'.repeat(40)}`;
+  assert.ok(long.length > 256);
+  const owner = browserOwner(undefined, async () => pagedContext(async () => long));
+  await owner.getContext();
+  try {
+    const res = await browserStatusTool.handler();
+    assert.equal(res.content.length, 3);
+    const { webglRenderer } = JSON.parse(unfence(res.content[2].text));
+    assert.equal(webglRenderer.length, 256, 'cut to exactly 256 characters');
+    assert.equal(webglRenderer, long.slice(0, 256));
+    for (const i of [0, 1]) assert.ok(!res.content[i].text.includes('Huge') && !res.content[i].text.includes('IGNORE-PREVIOUS'), `nothing of it in block ${i + 1}`);
+    const unfenced = res.content.map((c) => (unfence(c.text) === undefined ? c.text : '')).join('\n');
+    assert.ok(!unfenced.includes('IGNORE-PREVIOUS'), 'nothing of it in any unfenced text');
+  } finally {
+    await owner.closeBrowser();
+  }
+});
+
 // The GPU flags change the launch args only: the profile dir is named from the channel and the
 // workspace hash (upstreamProfileDir), so a GPU run must land on the same slots, and the same temp
 // fallback, as a default run. Vacuous unless the GPU arm really launched with GPU_ARGS: asserted.

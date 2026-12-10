@@ -371,10 +371,15 @@ let liveRenderer: { context: BrowserContext; renderer: string } | undefined;
 /** How long the launch waits for the renderer read: a GPU driver can hang (src/stealth.ts GPU_ARGS). */
 export const RENDERER_READ_MS = 3_000;
 
+/** The longest renderer string kept: real ones are under 150 characters. */
+export const RENDERER_MAX_CHARS = 256;
+
 /**
- * UNMASKED_RENDERER_WEBGL on `context`'s first page ('no WebGL' when no context can be made), or
- * undefined when it cannot be read within `ms`. Never throws. A bound context starts with no page:
- * one about:blank page is opened, the shape a persistent context starts with, and upstream adopts it.
+ * UNMASKED_RENDERER_WEBGL on `context`'s first page ('no WebGL' when no context can be made), at
+ * most RENDERER_MAX_CHARS long, or undefined when the read gives no string or does not settle within
+ * `ms`. Never throws. A bound context starts with no page: one about:blank page is opened, the shape
+ * a persistent context starts with, and upstream adopts it. Only the read is bounded by `ms`: that
+ * newPage runs before the timer, unbounded, as the same call in upstream's own ensureTab is.
  */
 export async function readRenderer(context: BrowserContext, ms = RENDERER_READ_MS): Promise<string | undefined> {
   let timer: NodeJS.Timeout | undefined;
@@ -390,7 +395,10 @@ export async function readRenderer(context: BrowserContext, ms = RENDERER_READ_M
     const late = new Promise<undefined>((resolve) => {
       timer = setTimeout(resolve, ms, undefined);
     });
-    return await Promise.race([read, late]);
+    // Checked here, in Node, where the page cannot reach: a page that overrode String or
+    // getParameter can hand back anything, so only a string goes on, and at most 256 characters.
+    const r: unknown = await Promise.race([read, late]);
+    return typeof r === 'string' ? r.slice(0, RENDERER_MAX_CHARS) : undefined;
   } catch {
     return undefined;
   } finally {
