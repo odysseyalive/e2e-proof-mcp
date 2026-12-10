@@ -377,11 +377,13 @@ The cleanup never touches sessions saved for reuse (`session_login`, `session_so
 
 ### WebGL and the host GPU
 
-By default every browser this server launches renders WebGL on SwiftShader, the software rasterizer headless Chrome ships with. Set `E2E_PROOF_MCP_GPU=1` to use the host's real GPU instead. The flags are added only when the variable is exactly `1` AND `detectUsableGpu` confirms a usable GPU (a Linux host, outside the legacy-glibc userland, with a DRM render node under `/dev/dri` this user can open read-write and whose driver has a 3D engine). When `=1` but no usable GPU is found, the launch stays on SwiftShader and one line on stderr explains why; the flags without a GPU give no WebGL at all, so the server never guesses.
+By default every browser this server launches renders WebGL on SwiftShader, the software rasterizer headless Chrome ships with. Set `E2E_PROOF_MCP_GPU=1` to use the host's real GPU instead. The variable applies to all browsers the server manages: `web_fetch`, the shared `browser_*` Chrome, and `suite_scaffold`-generated Playwright suites. The flags (`--enable-gpu --use-angle=gl`) are added only when the variable is exactly `1` AND `detectUsableGpu` confirms a usable GPU (a Linux host, outside the legacy-glibc userland, with a DRM render node under `/dev/dri` this user can open read-write and whose driver has a 3D engine). When `=1` but no usable GPU is found, the launch stays on SwiftShader and one line on stderr explains why; the flags without a GPU give no WebGL at all, so the server never guesses.
 
 With the GPU opted in, an untrusted page's WebGL reaches the host's real GPU driver, the same exposure a desktop Chrome has. Some GPU drivers, integrated Intel among them, can hang under headless WebGL workloads. This is why the option is opt-in and off by default.
 
 When `E2E_PROOF_MCP_GPU` is unset, `PLAYWRIGHT_MCP_GPU=1` is honoured as the opt-in, following the same rename-compatibility path every other `PLAYWRIGHT_MCP_*` variable uses (`env()` in `src/env.ts`).
+
+**Checking the renderer.** `browser_status` reports the GPU opt-in state (`gpu.requested`, `gpu.granted`, and a `gpu.note` when not granted) and the active WebGL renderer string (`webglRenderer`, inside the untrusted-content fence because a page can override `getParameter`). The renderer is read once at launch from `UNMASKED_RENDERER_WEBGL`; if Chrome's GPU process later crashes to software, `browser_status` keeps showing the launch-time value. When no `browser_*` browser is open, `webglRenderer` reads `"unknown"`. Scaffolded suites get a `tests/helpers/webgl.ts` helper with `expectHardwareWebGL(page)`, `webglRenderer(page)` and `isSoftwareRenderer(renderer)` for specs that must assert they are on the real GPU.
 
 [&#8593; Back to contents](#contents)
 

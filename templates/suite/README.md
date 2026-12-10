@@ -72,3 +72,39 @@ To triage the last run instead, pass `reportPath: "test-results/last-run.json"`.
 The rule that keeps the suite honest: failures are classified as either
 TEST-DEFECT (fix the script) or PRODUCT-BUG (report and hand off, because the spec
 is never relaxed to go green). Full workflow: `references/audit-workflow.md` in either skill copy.
+
+## Host GPU for WebGL
+
+By default the suite renders WebGL on SwiftShader, the software rasterizer headless
+Chrome ships with. Set `E2E_PROOF_MCP_GPU=1` to render on the host's real GPU instead
+(the same switch e2e-proof-mcp's own `browser_*` Chrome reads). The old name
+`PLAYWRIGHT_MCP_GPU=1` is honoured when the new one is unset.
+
+The opt-in requires a usable GPU: a DRM render node under `/dev/dri` this user can
+open read-write, with a 3D driver behind it. Without one the flags give no WebGL at
+all (no SwiftShader fallback), and `playwright.config.ts` cannot detect this at config
+time. Use `tests/helpers/webgl.ts` to fail a spec early instead of debugging a blank
+canvas.
+
+### WebGL assertion helper (`tests/helpers/webgl.ts`)
+
+| Export | Signature | Purpose |
+|--------|-----------|---------|
+| `webglRenderer` | `(page: Page) => Promise<string \| null>` | Returns the `UNMASKED_RENDERER_WEBGL` string, or `null` when the page cannot make a WebGL context. |
+| `isSoftwareRenderer` | `(renderer: string) => boolean` | `true` when the renderer names SwiftShader, llvmpipe or softpipe. |
+| `expectHardwareWebGL` | `(page: Page) => Promise<string>` | Fails the test if WebGL is absent (GPU flags on with no usable GPU) or software-rendered (GPU flags off). Returns the renderer string. |
+
+Guard a GPU spec to run only when `E2E_PROOF_MCP_GPU=1` is set (the `GPU`
+export from `playwright.config.ts`), so the spec is skipped on hosts without a
+GPU rather than failing on a missing WebGL context. Example:
+
+```ts
+import { test } from '../fixture';
+import { expectHardwareWebGL } from './helpers/webgl';
+
+test('the WebGL view draws on the real GPU', async ({ page }) => {
+  await page.goto('/');
+  await expectHardwareWebGL(page);
+  // ...assert what the WebGL view draws
+});
+```
