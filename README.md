@@ -67,7 +67,7 @@ irm https://raw.githubusercontent.com/odysseyalive/e2e-proof-mcp/main/install.ps
 
 The installer checks Node (fetching a current one if needed), downloads the source, installs dependencies, builds, downloads Chromium and checks it launches, then registers the server at user scope. It prints a diff of what it changes so you can see exactly what happened. Details in [Install in depth](#install-in-depth).
 
-**Verify it worked.** Restart Claude Code, run `/mcp` in any project, and look for the `mcp__e2e-proof-mcp__*` tools. In OpenCode run `/mcps` (or `opencode mcp list`) and look for `e2e-proof-mcp` connected; its tools are `e2e_proof_mcp_*`. To check the server on its own:
+**Verify it worked.** Restart Claude Code, run `/mcp` in any project, and look for the `mcp__e2e-proof-mcp__*` tools. In Codex, `/mcp` shows the same connection. In OpenCode run `/mcps` (or `opencode mcp list`) and look for `e2e-proof-mcp` connected; its tools are `e2e_proof_mcp_*`. To check the server on its own:
 
 ```bash
 npm run smoke
@@ -224,7 +224,7 @@ The generated config resolves the storageState from the same path `session_login
 
 Beyond the basic scaffold, four `suite_*` tools carry a full, project-agnostic e2e methodology. It was distilled from running a large production regression suite, so an AI assistant can build, maintain, and audit test suites the same disciplined way in any project. All project specifics (fixtures, selectors, credentials, what "test mode" means) stay in the target repo; the server ships only templates, playbook text, and a report parser.
 
-- **`suite_scaffold`** writes the pack into a project. `driver` picks what the suite drives: `browser` (the default), `terminal` or `cli`. Every driver gets an environment guard and the `test-suite` skill; `terminal` and `cli` get the sandbox (`lib/sandbox.sh`), the shell library (`lib/goldens.sh`, `lib/cli-goldens.sh`, `lib/mask.py`, `lib/box.py`), and CLI goldens; their MCP driver is the five `term_*` tools (stdio only). The shell library and CLI goldens require python3. For `browser` the pack is: Playwright config with captured-session reuse, an environment guard driven by `e2e-suite.config.json` (your test-mode up/down commands, with took-effect verification), an ENFORCING page-integrity gate (rendered server errors, leaked template tokens, `undefined`/`NaN` text fail the test), report-only error capture, session-isolation rules, plus a generated `test-suite` skill that teaches the AI the run/author/audit discipline for that project. The skill is written twice, to `.claude/skills/test-suite/` for Claude Code and `.agents/skills/test-suite/` for Codex, because neither reads the other's folder. Crush reads both and lists the skill once. Keep the two copies the same when you edit one.
+- **`suite_scaffold`** writes the pack into a project. `driver` picks what the suite drives: `browser` (the default), `terminal` or `cli`. Every driver gets an environment guard and the `test-suite` skill; `terminal` and `cli` get the sandbox (`lib/sandbox.sh`), the shell library (`lib/goldens.sh`, `lib/cli-goldens.sh`, `lib/mask.py`, `lib/box.py`), and CLI goldens; their MCP driver is the five `term_*` tools (stdio only). The shell library and CLI goldens require python3. For `browser` the pack is: Playwright config with captured-session reuse, an environment guard driven by `e2e-suite.config.json` (your test-mode up/down commands, with took-effect verification), an ENFORCING page-integrity gate (rendered server errors, leaked template tokens, `undefined`/`NaN` text fail the test), report-only error capture, session-isolation rules, plus a generated `test-suite` skill that teaches the AI the run/author/audit discipline for that project. The skill is written twice, to `.claude/skills/test-suite/` for Claude Code and `.agents/skills/test-suite/` for Codex, because neither reads the other's folder. Crush and OpenCode read both (OpenCode also searches `.opencode/skills`, and it looks upward from the working directory), and each lists the skill once. Keep the two copies the same when you edit one.
 - **`suite_audit`** runs a project's Playwright suite (`run: true`) or parses an existing report (`reportPath`) in any of the three supported formats (Playwright JSON, TAP, or a check()-style pass/FAIL log), and returns per-failure dossiers plus the adjudication rubric. Every failure is classified TEST-DEFECT (fix the script), PRODUCT-BUG (report and hand off; never relax an assertion to go green), or UPSTREAM-DRIFT (a program the product parses but does not own changed its output; fix the parser and refresh the fixture from a real capture, never weaken the live check). It also names any `e2e-features.json` feature marked `foreignInput` that has tests but no live check, even on a clean run. The judgment stays with the model; the tool makes the evidence cheap and structured.
 - **`suite_select`** picks which of a project's existing tests to run after a code change and which to review, from a committed feature inventory (`e2e-features.json` at the project root: a map of working features by area to the tests that cover them). It returns the run set grouped by runner, the review set, the changed paths no area claims, and for Playwright a ready `specs` list for `suite_audit`. It runs no test, writes nothing, and needs nothing installed (the server runs its own helper copy). A selected run is fast feedback, not proof: the full suite stays the proof.
 - **`suite_methodology`** is the playbook on demand (`overview` / `methodology` / `web` / `authoring` / `audit` / `inventory`), served from the same files the scaffolder installs, so there is exactly one source of truth. The `methodology` topic includes "Inputs you don't own" (live checks for programs the product parses but does not own).
@@ -469,6 +469,8 @@ Claude Code may ask for confirmation, or in auto mode deny, before `session_logi
 }
 ```
 
+The three rules above are Claude Code's names. Other clients prompt through their own permission settings, and there the same three tools are `e2e_proof_mcp_session_solve_challenge`, `e2e_proof_mcp_session_login` and `e2e_proof_mcp_session_attach`.
+
 The installer does this for you with `--allow-session-tools` (`install.ps1 -AllowSessionTools`; one-line install: `E2E_PROOF_MCP_ALLOW_SESSION_TOOLS=1`). A rule already in `deny` or `ask` is left there and reported. Without the flag, the installer prints the rules and where they go but does not add them.
 
 ### Requirements
@@ -638,7 +640,7 @@ cat ~/.local/share/e2e-proof-mcp/.install.json
 Get-Content $env:LOCALAPPDATA\e2e-proof-mcp\.install.json
 ```
 
-The server answers too. It reports the same version to Claude Code when it connects, and prints it with `--version`.
+The server answers too. It reports the same version to the client when it connects, and prints it with `--version`.
 
 ```bash
 node ~/.local/share/e2e-proof-mcp/dist/index.js --version
