@@ -3,8 +3,8 @@
 # install.sh — Linux/macOS installer for e2e-proof-mcp.
 #
 # Builds the server, downloads headless Chromium, registers the server at USER
-# scope with Claude Code (so every project gets it), with Codex and with Crush
-# when they are installed, routes Claude's page
+# scope with Claude Code (so every project gets it), and with Codex, Crush and
+# OpenCode when they are installed, routes Claude's page
 # fetching and browser work to it, and puts a steering note in
 # ~/.claude/CLAUDE.md. Idempotent + non-interactive: safe to re-run, never prompts.
 #
@@ -39,8 +39,8 @@
 #                older one (or set E2E_PROOF_MCP_FORCE=1, since the one-liner
 #                cannot easily take flags)
 #   --yes        accepted but no longer needed (back-compat no-op; nothing prompts)
-#   --dry-run    print what would change in your Claude Code, Codex and Crush
-#                config files, and write nothing: no build, no download, no
+#   --dry-run    print what would change in your Claude Code, Codex, Crush and
+#                OpenCode config files, and write nothing: no build, no download, no
 #                registration. Needs a clone and Node >=22.13 on PATH.
 #   --allow-session-tools
 #                also add mcp__e2e-proof-mcp__session_solve_challenge,
@@ -299,11 +299,13 @@ dry_preview() { # what, script, args… (the script gets --print appended)
 if [ "$DRY_RUN" = yes ]; then
   say "Dry run: nothing is built, downloaded or written. The install would register $HERE/dist/index.js."
   dry_preview "Claude Code accounts" merge-claude.mjs "$NODE_CMD" "$HERE/dist/index.js"
-  dry_preview "Skills (Claude Code accounts and ~/.agents/skills)" install-skills.mjs "$HERE/skills"
+  dry_preview "Skills (Claude Code accounts, ~/.agents/skills and OpenCode)" install-skills.mjs "$HERE/skills"
   if command -v codex >/dev/null 2>&1; then dry_preview "Codex" merge-codex.mjs "$NODE_CMD" "$HERE/dist/index.js"
   else say "Codex: 'codex' is not on PATH, so the install would not touch its config."; fi
   if command -v crush >/dev/null 2>&1; then dry_preview "Crush" merge-crush.mjs "$NODE_CMD" "$HERE/dist/index.js"
   else say "Crush: 'crush' is not on PATH, so the install would not touch its config."; fi
+  if command -v opencode >/dev/null 2>&1; then dry_preview "OpenCode" merge-opencode.mjs "$NODE_CMD" "$HERE/dist/index.js"
+  else say "OpenCode: 'opencode' is not on PATH, so the install would not touch its config."; fi
   dry_preview "Routing in $HOME/.claude/settings.json" merge-deny.mjs "$HOME/.claude/settings.json" $ALLOW_SESSION_TOOLS
   [ -n "$ALLOW_SESSION_TOOLS" ] || "$NODE_CMD" "$HERE/scripts/merge-deny.mjs" "$HOME/.claude/settings.json" --allow-hint || true
   say "Dry run done. Run ./install.sh without --dry-run to apply."
@@ -467,8 +469,9 @@ else
   warn "Some Claude Code account was left unchanged (see the message above); the rest were done."
 fi
 # The skills this package ships (skills/, e.g. playwright-mcp-migrate) go to every
-# account's skills folder and to ~/.agents/skills for Codex.
-say "Installing the packaged skills for Claude Code and Codex…"
+# account's skills folder, to ~/.agents/skills for Codex, and to OpenCode's global
+# skills folder.
+say "Installing the packaged skills for Claude Code, Codex and OpenCode…"
 "$NODE_CMD" "$HERE/scripts/install-skills.mjs" "$HERE/skills" --write ||
   warn "Some skill files were left unchanged (see the message above)."
 
@@ -517,6 +520,31 @@ else
   echo "    mcp add e2e-proof-mcp --type stdio --command '$NODE_CMD' --args '$HERE/dist/index.js' --timeout 300"
 fi
 
+# OpenCode reads its global config from $XDG_CONFIG_HOME/opencode (default
+# ~/.config/opencode). merge-opencode.mjs updates mcp.servers in place, renames a
+# legacy playwright-mcp entry, and adds the steering note to `instructions`.
+# A configured server is reloaded live; no restart is needed.
+if command -v opencode >/dev/null 2>&1; then
+  say "Registering e2e-proof-mcp with OpenCode…"
+  if OPENCODE_PREVIEW="$("$NODE_CMD" "$HERE/scripts/merge-opencode.mjs" "$NODE_CMD" "$HERE/dist/index.js" --print)"; then
+    if [ -z "$OPENCODE_PREVIEW" ]; then
+      say "Already registered with OpenCode — nothing to change."
+    else
+      echo "$OPENCODE_PREVIEW"
+      if "$NODE_CMD" "$HERE/scripts/merge-opencode.mjs" "$NODE_CMD" "$HERE/dist/index.js" --write; then
+        say "Registered with OpenCode. Check with: opencode mcp list (or /mcps)"
+      else
+        warn "Could not write the OpenCode config shown above; OpenCode registration skipped."
+      fi
+    fi
+  else
+    warn "Skipped OpenCode registration (see the message above)."
+  fi
+else
+  warn "Skipped OpenCode registration. Once 'opencode' is installed:"
+  echo "    opencode mcp add e2e-proof-mcp --global -- \"$NODE_CMD\" \"$HERE/dist/index.js\""
+fi
+
 # ── 5. Route fetching + browser work to e2e-proof-mcp ────────────────────────
 # Always applied. Adds only WebFetch and mcp__claude-in-chrome to
 # permissions.deny (and drops a stale WebSearch deny from older installs);
@@ -544,5 +572,6 @@ fi
 say "Done. e2e-proof-mcp $(read_version "$HERE/package.json") is installed at $HERE."
 say "Restart Claude Code, then run /mcp in any project to see mcp__e2e-proof-mcp__* tools."
 say "Restart Codex to load the same tools; /mcp shows the connection."
+say "OpenCode loads the change live; run /mcps to see e2e-proof-mcp connected."
 say "Quit every Claude Code session before running this: a running session rewrites"
 say ".claude.json and can undo the change. Re-run to verify: a clean re-run changes nothing."

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // install-skills.mjs — copy the skills this package ships (skills/<name>/) into
-// every Claude Code account's skills folder and into ~/.agents/skills for Codex.
-// Used by install.sh / install.ps1.
+// every Claude Code account's skills folder, into ~/.agents/skills for Codex,
+// and into OpenCode's global skills folder ($XDG_CONFIG_HOME/opencode/skills,
+// default ~/.config/opencode/skills). Used by install.sh / install.ps1.
 //
 //   node install-skills.mjs <skills-dir> --print   # preview (empty = no change)
 //   node install-skills.mjs <skills-dir> --write   # copy, printing each file written
@@ -41,7 +42,12 @@ function linkOnPath(base, rel) {
 }
 
 const home = os.homedir();
-const targets = [...claudeAccounts(home).map((a) => path.join(a.dir, 'skills')), path.join(home, '.agents', 'skills')];
+const opencodeSkills = path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode', 'skills');
+const targets = [
+  ...claudeAccounts(home).map((a) => path.join(a.dir, 'skills')),
+  path.join(home, '.agents', 'skills'),
+  opencodeSkills,
+];
 let failed = false;
 for (const skill of fs.readdirSync(source).sort()) {
   const from = path.join(source, skill);

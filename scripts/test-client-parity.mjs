@@ -42,16 +42,21 @@ async function connect(t, name) {
   return { client, calls };
 }
 
-test('Codex and Claude Code initialize with identical full tool schemas and truthful cross-client instructions', async (t) => {
+test('Codex, Claude Code and OpenCode initialize with identical full tool schemas and truthful cross-client instructions', async (t) => {
   const codex = await connect(t, 'codex-mcp-client');
   const claude = await connect(t, 'claude-code');
+  const opencode = await connect(t, 'opencode');
   const a = await codex.client.listTools();
   const b = await claude.client.listTools();
+  const c = await opencode.client.listTools();
   assert.deepEqual(a, b);
+  assert.deepEqual(a, c);
   assert.deepEqual(a.tools.map((tool) => tool.name).sort(), [...upstreamTools, ...customTools].map((tool) => tool.name).sort());
   assert.deepEqual(codex.client.getServerCapabilities(), claude.client.getServerCapabilities());
+  assert.deepEqual(codex.client.getServerCapabilities(), opencode.client.getServerCapabilities());
   const guidance = codex.client.getInstructions();
   assert.equal(guidance, claude.client.getInstructions());
+  assert.equal(guidance, opencode.client.getInstructions());
   assert.match(guidance, /native WebSearch tool in Claude Code/);
   assert.match(guidance, /native web-search tool in Codex\/other clients \(when enabled\)/);
   assert.match(guidance, /claude.ai Artifact/);
@@ -60,7 +65,7 @@ test('Codex and Claude Code initialize with identical full tool schemas and trut
   assert.match(guidance, /If web_fetch says a wall is exhausted, run your own web search on it first, then call wall_report\./);
 });
 
-for (const name of ['codex-mcp-client', 'claude-code']) {
+for (const name of ['codex-mcp-client', 'claude-code', 'opencode']) {
   test(`${name}: custom/upstream routing, image results, leases, progress and queued cancellation`, { timeout: 10_000 }, async (t) => {
     const { client, calls } = await connect(t, name);
     const methodology = await client.callTool({ name: 'suite_methodology', arguments: {} });
@@ -109,7 +114,7 @@ test('O6: the wall tools answer both clients through the outward server, exempte
     else process.env.E2E_PROOF_MCP_WALLS = prev;
     fs.rmSync(walls, { recursive: true, force: true });
   });
-  for (const name of ['codex-mcp-client', 'claude-code']) {
+  for (const name of ['codex-mcp-client', 'claude-code', 'opencode']) {
     const { client } = await connect(t, name);
     const list = await client.callTool({ name: 'wall_rules', arguments: { action: 'list' } });
     assert.equal(list.content.length, 2, 'the note and one envelope; no untrusted notice appended to it (O8)');

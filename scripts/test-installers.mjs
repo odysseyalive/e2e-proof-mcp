@@ -80,7 +80,7 @@ test('the dry-run exit comes before any build step, in both installers', () => {
   assert.ok(sh.indexOf('\n  exit 0\nfi', shExit) < sh.indexOf('npm ci'), 'install.sh exits before npm');
   assert.match(sh, /\[ "\$DRY_RUN" = no \] \|\| die "--dry-run downloads nothing[^\n]*\n {4}fetch_node\n/, 'a dry run never downloads Node');
   assert.ok(ps1.indexOf('\n  return\n}', psExit) < ps1.indexOf('npm ci'), 'install.ps1 returns before npm');
-  for (const script of ['merge-claude.mjs', 'install-skills.mjs', 'merge-codex.mjs', 'merge-crush.mjs', 'merge-deny.mjs']) {
+  for (const script of ['merge-claude.mjs', 'install-skills.mjs', 'merge-codex.mjs', 'merge-crush.mjs', 'merge-opencode.mjs', 'merge-deny.mjs']) {
     assert.ok(sh.slice(shExit, sh.indexOf('\n  exit 0\nfi', shExit)).includes(script), `install.sh previews ${script}`);
     assert.ok(ps1.slice(psExit, ps1.indexOf('\n  return\n}', psExit)).includes(script), `install.ps1 previews ${script}`);
   }
@@ -172,7 +172,7 @@ test('install.sh --dry-run previews every config change, runs no tool and change
   const ran = path.join(root, 'ran');
   fs.mkdirSync(shims);
   fs.mkdirSync(ran);
-  for (const tool of ['claude', 'codex', 'crush', 'npm', 'npx', 'curl', 'wget']) {
+  for (const tool of ['claude', 'codex', 'crush', 'opencode', 'npm', 'npx', 'curl', 'wget']) {
     fs.writeFileSync(path.join(shims, tool), `#!/bin/sh\ntouch "${ran}/${tool}"\nexit 0\n`, { mode: 0o755 });
   }
   // A fixture HOME before cut-over: a default and a second account, Codex, Crush.
@@ -188,6 +188,7 @@ test('install.sh --dry-run previews every config change, runs no tool and change
   put('.claude-alpha/settings.json', JSON.stringify({ permissions: { deny: ['mcp__playwright-mcp__browser_evaluate'] } }));
   put('.codex/config.toml', '[mcp_servers.playwright-mcp]\ncommand = "node"\nargs = ["/old/dist/index.js"]\n');
   put('.config/crush/crush.json', JSON.stringify({ mcp: { 'playwright-mcp': { type: 'stdio', command: 'node', args: ['/old/dist/index.js'] } } }));
+  put('.config/opencode/opencode.json', JSON.stringify({ theme: 'system', mcp: { 'playwright-mcp': { type: 'local', command: ['node', '/old/dist/index.js'] } } }, null, 2) + '\n');
   const before = treeHash(home);
   const env = { PATH: [shims, path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter), HOME: home, NO_COLOR: '1' };
   const r = spawnSync('bash', [path.join(checkout, 'install.sh'), '--dry-run'], { cwd: root, env, encoding: 'utf8', timeout: 30_000 });
@@ -195,7 +196,8 @@ test('install.sh --dry-run previews every config change, runs no tool and change
   assert.deepEqual(fs.readdirSync(ran), [], 'no external tool ran');
   assert.equal(treeHash(home), before, 'HOME is byte-for-byte unchanged');
   for (const want of ['Dry run:', 'mcpServers.playwright-mcp', '+ <!-- e2e-proof-mcp steering -->', '.claude-alpha',
-    'permissions.deny: mcp__e2e-proof-mcp__browser_evaluate', 'Rename mcp_servers.playwright-mcp to e2e-proof-mcp', 'mcp.playwright-mcp (removed)', 'skills/playwright-mcp-migrate/SKILL.md', 'Dry run done.'])
+    'permissions.deny: mcp__e2e-proof-mcp__browser_evaluate', 'Rename mcp_servers.playwright-mcp to e2e-proof-mcp', 'mcp.playwright-mcp (removed)',
+    'mcp.playwright-mcp (renamed; its options carry over)', 'mcp.servers.e2e-proof-mcp (after)', 'skills/playwright-mcp-migrate/SKILL.md', 'Dry run done.'])
     assert.ok(r.stdout.includes(want), `dry run shows: ${want}\n${r.stdout}`);
   assert.deepEqual(fs.readdirSync(checkout).sort(), ['install.sh', 'package.json', 'scripts', 'skills', 'src'], 'nothing built in the checkout');
 });
@@ -215,7 +217,7 @@ test('install.sh: --allow-session-tools (or its env twin) previews the allow rul
   fs.writeFileSync(path.join(checkout, 'package.json'), JSON.stringify({ name: '@francis/e2e-proof-mcp', version: '0.0.0' }, null, 2) + '\n');
   const shims = path.join(root, 'shims');
   fs.mkdirSync(shims);
-  for (const tool of ['claude', 'codex', 'crush', 'npm', 'npx', 'curl', 'wget']) fs.writeFileSync(path.join(shims, tool), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  for (const tool of ['claude', 'codex', 'crush', 'opencode', 'npm', 'npx', 'curl', 'wget']) fs.writeFileSync(path.join(shims, tool), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const home = path.join(root, 'home');
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['WebFetch', 'mcp__claude-in-chrome'] } }, null, 2) + '\n');

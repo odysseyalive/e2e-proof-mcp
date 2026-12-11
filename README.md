@@ -5,9 +5,9 @@
   <img alt="e2e-proof-mcp: a browser and a terminal feeding the run, audit, fix, rerun loop that ends in a proven check" src="docs/assets/hero-light.svg" width="1280">
 </picture>
 
-One install and every Claude Code or Codex project gets e2e testing: a real browser for web apps, a sandboxed terminal for CLIs and TUIs, a proof loop that runs your suite and classifies every failure, and page fetching with citations. Wire it up once at user scope and stop thinking about it.
+One install and every Claude Code, Codex, Crush or OpenCode project gets e2e testing: a real browser for web apps, a sandboxed terminal for CLIs and TUIs, a proof loop that runs your suite and classifies every failure, and page fetching with citations. Wire it up once at user scope and stop thinking about it.
 
-MCP (Model Context Protocol) lets an AI assistant call tools provided by an external server. Claude Code (Anthropic) and Codex (OpenAI) are AI coding assistants that run in your terminal. This server is an MCP server: install it once and every project Claude works in gets a browser, page fetcher, test runner and more.
+MCP (Model Context Protocol) lets an AI assistant call tools provided by an external server. Claude Code (Anthropic), Codex (OpenAI), Crush and OpenCode are AI coding assistants that run in your terminal. This server is an MCP server: install it once and every project they work in gets a browser, page fetcher, test runner and more.
 
 ## Contents
 
@@ -51,7 +51,7 @@ MCP (Model Context Protocol) lets an AI assistant call tools provided by an exte
 
 ## Quick start
 
-You need Claude Code, Codex or Crush installed, and about 170 MB free for the browser it downloads. The installer takes care of Node.js. The full list is in [Requirements](#requirements).
+You need Claude Code, Codex, Crush or OpenCode installed, and about 170 MB free for the browser it downloads. The installer takes care of Node.js. The full list is in [Requirements](#requirements).
 
 **Linux / macOS**
 
@@ -67,7 +67,7 @@ irm https://raw.githubusercontent.com/odysseyalive/e2e-proof-mcp/main/install.ps
 
 The installer checks Node (fetching a current one if needed), downloads the source, installs dependencies, builds, downloads Chromium and checks it launches, then registers the server at user scope. It prints a diff of what it changes so you can see exactly what happened. Details in [Install in depth](#install-in-depth).
 
-**Verify it worked.** Restart Claude Code, run `/mcp` in any project, and look for the `mcp__e2e-proof-mcp__*` tools. To check the server on its own:
+**Verify it worked.** Restart Claude Code, run `/mcp` in any project, and look for the `mcp__e2e-proof-mcp__*` tools. In OpenCode run `/mcps` (or `opencode mcp list`) and look for `e2e-proof-mcp` connected; its tools are `e2e_proof_mcp_*`. To check the server on its own:
 
 ```bash
 npm run smoke
@@ -109,13 +109,13 @@ Forty-eight tools total. Twenty-three are the wrapped `browser_*` set (navigate,
 
 ### How it layers in
 
-Claude's built-in WebFetch returns page text. That's it.
+Claude's built-in WebFetch returns page text. That's it. OpenCode's built-in `webfetch` is the same shape: text only, no rendering and no citation metadata.
 
 When this server takes over that job, every fetch also comes back with structured citation metadata (author, date, publisher in CSL-JSON, plus the page's lead image from `og:image` or `twitter:image` when it has one, so a product listing comes back with its photo), a page-health classification (paywall, soft-404, parked, login-wall, error-page when the site answered with its own error page or the page carried almost no readable text, internal-error when `web_fetch` itself failed rather than the site refusing anything, blocked, awaiting-human when a bot-check window is waiting for you to solve it, and unreachable when the network, DNS or host failed before any site answered, which is never reported as a wall), and CMS detection. Claude doesn't ask for any of that. It's just sitting there when Claude summarizes a page or pulls a quote.
 
 The other thing the built-in can't do is render. Single-page apps, JavaScript-heavy dashboards, pages behind consent walls. `web_fetch` runs a real headless Chromium with a stealth context, so it sees what a person would see.
 
-This server has nothing to do with web search. Claude runs its own native WebSearch on Anthropic's infrastructure. The steering directive the installer adds to `~/.claude/CLAUDE.md` tells Claude to follow up search results by visiting the top URLs with `web_fetch`, so the citations and page-health data are there when it summarizes. The server handles that page-visit part. Claude does the searching.
+This server has nothing to do with web search. Claude runs its own native WebSearch on Anthropic's infrastructure. Codex and OpenCode use their own search tools. The steering directive the installer adds to `~/.claude/CLAUDE.md` (and, for OpenCode, the note listed in its `instructions`) tells the agent to follow up search results by visiting the top URLs with `web_fetch`, so the citations and page-health data are there when it summarizes. The server handles that page-visit part. The client does the searching.
 
 ### Page fetching with web\_fetch
 
@@ -347,7 +347,7 @@ This section covers the internals: browser lifecycle, the machine-wide scheduler
 
 ### When browsers close
 
-Every MCP server is a long-lived process, one per Claude Code or Codex session, and a browser it launched used to stay up for as long as that session did. On 2026-11-24 that added up to four idle headless Chromes, 45 processes and 4.4 GB of memory. Three of them had been idle for over 11 hours. Now every browser a server launches belongs to that server and closes when it's no longer needed:
+Every MCP server is a long-lived process, one per client session, and a browser it launched used to stay up for as long as that session did. On 2026-11-24 that added up to four idle headless Chromes, 45 processes and 4.4 GB of memory. Three of them had been idle for over 11 hours. Now every browser a server launches belongs to that server and closes when it's no longer needed:
 
 - **When idle.** `web_fetch`'s shared browser and the `browser_*` browser close after 10 minutes with nothing using them, and the next call starts them again on the same profile. A fetch in progress, a running `browser_*` call, a held lease or a queued caller all count as use, so nothing closes under you. A lease keeps the browser up until it ends, then the 10 minutes start. A `session_attach` binding survives the close. The next `browser_*` call comes back up with the same saved session. What doesn't survive is what lived only in the browser: open tabs, and when bound, cookies the site set after the capture. Set `E2E_PROOF_MCP_BROWSER_IDLE_MS` to change the 10 minutes.
 - **After each call.** `web_fetch({session})`, `session_status` probes and `movie_record` launch a browser for one call and close it when the call ends.
@@ -447,9 +447,11 @@ One line does the whole thing. It checks Node (fetching a current one if needed)
 
 On Linux and macOS the server goes in `~/.local/share/e2e-proof-mcp`, or `$XDG_DATA_HOME/e2e-proof-mcp` if you set that. On Windows it goes in `%LOCALAPPDATA%\e2e-proof-mcp`. Set `E2E_PROOF_MCP_HOME` to an absolute path to put it somewhere else. The new copy is built and checked in a folder right next to that one, and it only replaces the old one after the browser launches. A run that fails partway leaves your existing install as it was. On Linux and macOS it needs curl or wget, plus tar.
 
-It registers the server with every client it finds on your PATH: Claude Code (at user scope), Codex, and Crush. For Crush it updates an existing `e2e-proof-mcp` entry in your global `crush.json` if you already have one, and otherwise adds a marked block to your global `crushrc` with a 300-second timeout (Crush's default is 10). Both files live in `$CRUSH_GLOBAL_CONFIG` if you set it, or `~/.config/crush` otherwise. A client that isn't installed yet is skipped, and the installer prints the command to run later.
+It registers the server with every client it finds on your PATH: Claude Code (at user scope), Codex, Crush, and OpenCode. For Crush it updates an existing `e2e-proof-mcp` entry in your global `crush.json` if you already have one, and otherwise adds a marked block to your global `crushrc` with a 300-second timeout (Crush's default is 10). Both files live in `$CRUSH_GLOBAL_CONFIG` if you set it, or `~/.config/crush` otherwise. A client that isn't installed yet is skipped, and the installer prints the command to run later.
 
 For Codex, it merges the local server into `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`). Existing environment variables, enabled/disabled tools, approval settings and explicit timeouts survive a reinstall. A missing tool timeout gets 1860 seconds, enough for `suite_audit`'s maximum 30-minute run plus setup/reporting. A changed config is rewritten as TOML, so comments and formatting are lost; an exact original is saved beside it as a unique `config.toml.e2e-proof-mcp-*.bak` file. An unchanged registration writes nothing. A malformed config or an existing HTTP entry is left alone and the installer reports the problem.
+
+For OpenCode, it merges the local server into `mcp.servers` in `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`; `opencode.jsonc` is used when that is the file present). Existing settings and other servers are kept, and a pre-rename `playwright-mcp` entry is renamed with its options. The entry uses OpenCode's `legacy` MCP protocol negotiation because this server speaks MCP up to 2025-11-25, so OpenCode does not spawn an extra probe process. A JSONC file is rewritten as plain JSON, so comments and formatting are lost; an exact original is saved beside it as a timestamped `.bak`. The installer also writes a steering note beside the config and lists it in `instructions`, and installs the packaged skill into `~/.config/opencode/skills`.
 
 The installer adds two entries to `permissions.deny` in `~/.claude/settings.json`: `WebFetch` and `mcp__claude-in-chrome`. They take the built-in fetcher and the Chrome extension out of Claude's way, so page fetches go to `web_fetch` and browser work goes to the `browser_*` tools. They don't block anything this server provides, and native WebSearch stays on. Everything else in the file is left alone, and re-running the installer changes nothing. It also adds a steering note to `~/.claude/CLAUDE.md` that tells Claude the same thing.
 
@@ -472,7 +474,7 @@ The installer does this for you with `--allow-session-tools` (`install.ps1 -Allo
 ### Requirements
 
 - Node 22.13 or newer. On Linux and macOS the installer takes care of this for you (see [Getting a current Node.js](#getting-a-current-nodejs)).
-- Claude Code (`claude`), Codex (`codex`), or Crush (`crush`) on your PATH
+- At least one of Claude Code (`claude`), Codex (`codex`), Crush (`crush`) or OpenCode (`opencode`) on your PATH
 - About 170 MB for a one-time Chromium download. On a bare Linux server the installer also fetches the system libraries Chromium needs. Nothing on the Linux/macOS side needs root.
 - An old x86_64 Linux distribution works too, and it carries two security trade-offs you should read before you install on one. See [Older Linux hosts](#older-linux-hosts-glibc-older-than-228).
 
@@ -577,9 +579,24 @@ node scripts/merge-codex.mjs node /ABSOLUTE/PATH/dist/index.js --print
 node scripts/merge-codex.mjs node /ABSOLUTE/PATH/dist/index.js --write
 ```
 
-Run these from the package directory; use an absolute Node executable path if Node is not on Codex's PATH. Restart Codex and check `/mcp`. The local stdio connection exposes the same tools and schemas to both clients: browser interaction and screenshots, fetches and citations, session capture/reuse, browser leases, test scaffolding/auditing, and GUI movies. The scaffolded test-suite skill is written to both `.claude/skills` and `.agents/skills`.
+Run these from the package directory; use an absolute Node executable path if Node is not on Codex's PATH. Restart Codex and check `/mcp`. The local stdio connection exposes the same tools and schemas to every client: browser interaction and screenshots, fetches and citations, session capture/reuse, browser leases, test scaffolding/auditing, and GUI movies. The scaffolded test-suite skill is written to `.claude/skills`, `.agents/skills` and `~/.config/opencode/skills`.
 
-Search and publishing belong to the client. Claude Code uses native WebSearch; Codex uses its native search when enabled. This server handles page fetching, not search. Claude's Artifact publishing workflow stays available; Codex can use a connected publishing tool or deliver durable local movie files, as described in [GUI demo videos](#gui-demo-videos). No publishing service is required to record a movie.
+For OpenCode, the merge script writes the global config and the steering note:
+
+```bash
+node scripts/merge-opencode.mjs node /ABSOLUTE/PATH/dist/index.js --print
+node scripts/merge-opencode.mjs node /ABSOLUTE/PATH/dist/index.js --write
+```
+
+If you only need the server entry, OpenCode's own CLI is enough (it does not add the steering note or the `legacy` protocol hint):
+
+```bash
+opencode mcp add e2e-proof-mcp --global -- node /ABSOLUTE/PATH/dist/index.js
+```
+
+OpenCode loads the change live; run `/mcps` (or `opencode mcp list`) and check `e2e-proof-mcp` is connected.
+
+Search and publishing belong to the client. Claude Code uses native WebSearch, Codex and OpenCode use their native search when enabled, and Crush uses whatever search it is configured with. This server handles page fetching, not search. Claude's Artifact publishing workflow stays available; other clients can use a connected publishing tool or deliver durable local movie files, as described in [GUI demo videos](#gui-demo-videos). No publishing service is required to record a movie.
 
 Codex enforces a total tool-call timeout, so progress heartbeats do not make a call unbounded. A lower timeout you explicitly configured remains in force; increase `tool_timeout_sec` in this server's config table if long audits or recordings need it. A human login continues on the server if a client call times out: poll `session_status({name})` to recover it. A cut-short recording is inspected with `movie_list({job})`.
 

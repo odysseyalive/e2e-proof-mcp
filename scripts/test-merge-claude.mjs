@@ -298,7 +298,7 @@ test('install-skills: the packaged skill lands in every account and ~/.agents/sk
   assert.equal(fs.existsSync(path.join(home, '.claude/skills')), false, 'preview writes nothing');
   const r = run(home, '--write', SKILLS, [SKILLS_DIR]);
   assert.equal(r.status, 0, r.stderr);
-  for (const base of ['.claude', '.claude-alpha', '.claude-beta', '.agents'])
+  for (const base of ['.claude', '.claude-alpha', '.claude-beta', '.agents', '.config/opencode'])
     assert.equal(read(path.join(home, base, 'skills/playwright-mcp-migrate/SKILL.md')), shipped, base);
   assert.equal(fs.existsSync(path.join(home, '.claude-nojson/skills')), false, 'not an account');
   const before = treeHash(home);
@@ -347,7 +347,7 @@ test('install-skills: the retired project-convert copy is removed (whole when it
   assert.match(r.stderr, /left alone: .*\.agents\/skills\/project-convert\/SKILL\.md does not name the retired project-convert skill/);
   assert.match(r.stderr, /left alone: .*\.claude-beta\/skills\/project-convert is a symlink/);
   assert.equal(read(path.join(dev, 'SKILL.md')), oldSkill, 'never removed through a link');
-  for (const base of ['.claude', '.claude-alpha', '.agents']) assert.ok(fs.existsSync(path.join(home, base, 'skills/playwright-mcp-migrate/SKILL.md')), base);
+  for (const base of ['.claude', '.claude-alpha', '.agents', '.config/opencode']) assert.ok(fs.existsSync(path.join(home, base, 'skills/playwright-mcp-migrate/SKILL.md')), base);
   const again = treeHash(home);
   assert.equal(run(home, '--write', SKILLS, [SKILLS_DIR]).status, 0);
   assert.equal(treeHash(home), again, 'a second run removes nothing more');

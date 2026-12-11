@@ -596,6 +596,10 @@
             },
             {
               "runner": "node",
+              "file": "scripts/test-merge-opencode.mjs"
+            },
+            {
+              "runner": "node",
               "file": "scripts/test-config-io.mjs"
             }
           ]

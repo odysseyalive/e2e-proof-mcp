@@ -1,8 +1,8 @@
 ﻿# install.ps1 — Windows installer for e2e-proof-mcp (PowerShell 5.1+).
 #
 # Builds the server, downloads Chromium, registers it at USER scope with Claude
-# Code, Codex and Crush, routes Claude's page fetching and browser work to it, and
-# puts a steering note in ~\.claude\CLAUDE.md. Idempotent + non-interactive: safe
+# Code, Codex, Crush and OpenCode, routes Claude's page fetching and browser work
+# to it, and puts a steering note in ~\.claude\CLAUDE.md. Idempotent + non-interactive: safe
 # to re-run, never prompts.
 #
 # Every Claude Code account in your home is covered: ~\.claude and each
@@ -28,8 +28,8 @@
 #                            an older one ($env:E2E_PROOF_MCP_FORCE='1' for irm | iex,
 #                            which cannot take parameters)
 #   .\install.ps1 -Yes       accepted but no longer needed (back-compat no-op)
-#   .\install.ps1 -DryRun    print what would change in your Claude Code, Codex and
-#                            Crush config files, and write nothing: no build, no
+#   .\install.ps1 -DryRun    print what would change in your Claude Code, Codex,
+#                            Crush and OpenCode config files, and write nothing: no build, no
 #                            download, no registration. Needs a clone and Node.
 #   .\install.ps1 -AllowSessionTools
 #                            also add mcp__e2e-proof-mcp__session_solve_challenge,
@@ -184,6 +184,8 @@ $hasCodex = [bool](Get-Command codex -ErrorAction SilentlyContinue)
 if (-not $hasCodex) { Warn "Codex CLI 'codex' not found — registration step will be skipped." }
 $hasCrush = [bool](Get-Command crush -ErrorAction SilentlyContinue)
 if (-not $hasCrush) { Warn "Crush CLI 'crush' not found — registration step will be skipped." }
+$hasOpenCode = [bool](Get-Command opencode -ErrorAction SilentlyContinue)
+if (-not $hasOpenCode) { Warn "OpenCode CLI 'opencode' not found — registration step will be skipped." }
 Say "Node $(node -v) OK"
 
 # ── 1c. Dry run: show every config change, write nothing ──────────────────────
@@ -200,9 +202,10 @@ if ($DryRun) {
   $dryEntry = Join-Path $Here "dist\index.js"
   Say "Dry run: nothing is built, downloaded or written. The install would register $dryEntry."
   Show-DryPreview "Claude Code accounts" "merge-claude.mjs" @('node', $dryEntry)
-  Show-DryPreview "Skills (Claude Code accounts and ~\.agents\skills)" "install-skills.mjs" @((Join-Path $Here 'skills'))
+  Show-DryPreview "Skills (Claude Code accounts, ~\.agents\skills and OpenCode)" "install-skills.mjs" @((Join-Path $Here 'skills'))
   if ($hasCodex) { Show-DryPreview "Codex" "merge-codex.mjs" @('node', $dryEntry) } else { Say "Codex: 'codex' is not on PATH, so the install would not touch its config." }
   if ($hasCrush) { Show-DryPreview "Crush" "merge-crush.mjs" @('node', $dryEntry) } else { Say "Crush: 'crush' is not on PATH, so the install would not touch its config." }
+  if ($hasOpenCode) { Show-DryPreview "OpenCode" "merge-opencode.mjs" @('node', $dryEntry) } else { Say "OpenCode: 'opencode' is not on PATH, so the install would not touch its config." }
   $drySettings = Join-Path $env:USERPROFILE ".claude\settings.json"
   Show-DryPreview "Routing in $drySettings" "merge-deny.mjs" (@($drySettings) + $allowArgs)
   if (-not $allowArgs) { node (Join-Path $Here "scripts\merge-deny.mjs") "$drySettings" --allow-hint | ForEach-Object { Write-Host $_ } }
@@ -351,8 +354,9 @@ node (Join-Path $Here "scripts\merge-claude.mjs") node "$entry" --write
 if ($LASTEXITCODE -eq 0) { Say "Claude Code accounts done. Check with: claude mcp list" }
 else { Warn "Some Claude Code account was left unchanged (see the message above); the rest were done." }
 # The skills this package ships (skills\, e.g. playwright-mcp-migrate) go to every
-# account's skills folder and to ~\.agents\skills for Codex. Twin of install.sh.
-Say "Installing the packaged skills for Claude Code and Codex…"
+# account's skills folder, to ~\.agents\skills for Codex, and to OpenCode's global
+# skills folder. Twin of install.sh.
+Say "Installing the packaged skills for Claude Code, Codex and OpenCode…"
 node (Join-Path $Here "scripts\install-skills.mjs") (Join-Path $Here 'skills') --write
 if ($LASTEXITCODE -ne 0) { Warn "Some skill files were left unchanged (see the message above)." }
 
@@ -400,6 +404,29 @@ if ($hasCrush) {
   Write-Host "    mcp add e2e-proof-mcp --type stdio --command node --args '$entry' --timeout 300"
 }
 
+# OpenCode reads its global config from $env:XDG_CONFIG_HOME\opencode (default
+# ~\.config\opencode). merge-opencode.mjs updates mcp.servers in place, renames a
+# legacy playwright-mcp entry, and adds the steering note to `instructions`.
+# A configured server is reloaded live; no restart is needed. Twin of install.sh.
+if ($hasOpenCode) {
+  Say "Registering e2e-proof-mcp with OpenCode…"
+  $mergeOpenCode = Join-Path $Here "scripts\merge-opencode.mjs"
+  $openCodePreview = node "$mergeOpenCode" node "$entry" --print
+  if ($LASTEXITCODE -ne 0) {
+    Warn "Skipped OpenCode registration (see the message above)."
+  } elseif (-not $openCodePreview) {
+    Say "Already registered with OpenCode — nothing to change."
+  } else {
+    $openCodePreview | ForEach-Object { Write-Host $_ }
+    node "$mergeOpenCode" node "$entry" --write
+    if ($LASTEXITCODE -eq 0) { Say "Registered with OpenCode. Check with: opencode mcp list (or /mcps)" }
+    else { Warn "Could not write the OpenCode config shown above; OpenCode registration skipped." }
+  }
+} else {
+  Warn "Skipped OpenCode registration. Once 'opencode' is installed:"
+  Write-Host "    opencode mcp add e2e-proof-mcp --global -- node `"$entry`""
+}
+
 # ── 5. Route fetching + browser work to e2e-proof-mcp ────────────────────────
 # Always applied. Adds only WebFetch and mcp__claude-in-chrome to
 # permissions.deny (and drops a stale WebSearch deny from older installs);
@@ -426,6 +453,7 @@ if (-not $allowArgs) { node (Join-Path $Here "scripts\merge-deny.mjs") "$setting
 Say "Done. e2e-proof-mcp $(Read-Version (Join-Path $Here 'package.json')) is installed at $Here."
 Say "Restart Claude Code, then run /mcp in any project to see mcp__e2e-proof-mcp__* tools."
 Say "Restart Codex to load the same tools; /mcp shows the connection."
+Say "OpenCode loads the change live; run /mcps to see e2e-proof-mcp connected."
 Say "Quit every Claude Code session before running this: a running session rewrites"
 Say ".claude.json and can undo the change. Re-run to verify: a clean re-run changes nothing."
 }
