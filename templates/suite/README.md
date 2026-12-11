@@ -69,9 +69,11 @@ suite_audit({ cwd: "<this project>", run: true })
 
 To triage the last run instead, pass `reportPath: "test-results/last-run.json"`.
 
-The rule that keeps the suite honest: failures are classified as either
-TEST-DEFECT (fix the script) or PRODUCT-BUG (report and hand off, because the spec
-is never relaxed to go green). Full workflow: `references/audit-workflow.md` in either skill copy.
+The rule that keeps the suite honest: failures are classified as
+TEST-DEFECT (fix the script), PRODUCT-BUG (report and hand off, because the spec
+is never relaxed to go green), or UPSTREAM-DRIFT (a program the product parses but
+does not own changed its output: the parser and a fixture refreshed from a real
+capture are fixed as a handed-off product change, never by weakening the live check). Full workflow: `references/audit-workflow.md` in either skill copy.
 
 ## Host GPU for WebGL
 

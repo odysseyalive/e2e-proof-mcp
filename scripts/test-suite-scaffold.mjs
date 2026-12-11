@@ -636,3 +636,37 @@ test('suite_scaffold force and description name the coexistence refusal', () => 
   assert.ok(!def.description.includes('UNVERIFIED'));
   assert.match(def.inputSchema.properties.force.description, /beside a non-Playwright suite/);
 });
+
+// i7 "Inputs you don't own": methodology § 11 is appended after § 10 (no renumbering, so the
+// neutral SKILL.md's "methodology.md § 8" still points at the clock), § 4 and both SKILL.md
+// audit rows name UPSTREAM-DRIFT as a handed-off product fix, and suite_methodology serves it.
+test('templates: § 11 inputs you do not own follows § 10; UPSTREAM-DRIFT is a third verdict in § 4, the audit workflow and both SKILL.md files', async () => {
+  const refs = path.join(SUITE_TEMPLATE_DIR, '.claude', 'skills', 'test-suite');
+  const methodology = fs.readFileSync(path.join(refs, 'references', 'methodology.md'), 'utf8');
+  assert.deepEqual(methodology.match(/^## \d+\./gm), ['## 1.', '## 3.', '## 4.', '## 5.', '## 6.', '## 7.', '## 8.', '## 9.', '## 10.', '## 11.']);
+  assert.match(methodology, /^## 8\. One clock for every run$/m);
+  assert.match(methodology, /^## 11\. Inputs you don't own$/m);
+  const s11 = methodology.slice(methodology.indexOf("## 11. Inputs you don't own"));
+  for (const tool of ['term_start', 'term_keys', 'term_settle', 'term_shot']) assert.ok(s11.includes(`\`${tool}\``), tool);
+  assert.match(s11, /SKIPPED: <check name> — <reason>`\. A skip is never a pass/);
+  assert.match(s11, /runs before every release/);
+  // The skip contract (tr-dev's worked example: a SKIPPED live check that exited 0 read as a pass).
+  assert.match(s11, /\*\*A skip is a distinct signal, never exit 0\.\*\*/);
+  assert.match(s11, /exits 0 is counted as a pass/);
+  assert.match(s11, /release check REFUSES to call a run green when the\s+live checks were all SKIPPED/);
+  assert.match(s11, /Fixtures are refreshed from real captures \(`term_shot`\), never typed by hand/);
+  assert.match(s11, /exit trap stops everything the check started/);
+  assert.match(s11, /records the upstream version it last saw/);
+  assert.match(s11, /never typed by hand/);
+  const s4 = methodology.slice(methodology.indexOf('## 4.'), methodology.indexOf('## 5.'));
+  assert.deepEqual(s4.match(/^- \*\*[A-Z-]+\*\*/gm), ['- **TEST-DEFECT**', '- **PRODUCT-BUG**', '- **UPSTREAM-DRIFT**', '- **AMBIGUOUS**']);
+  assert.match(fs.readFileSync(path.join(refs, 'references', 'audit-workflow.md'), 'utf8'), /^- UPSTREAM-DRIFT → /m);
+  for (const skill of [path.join(refs, 'SKILL.md'), path.join(REPO, 'templates', 'suite-neutral', '.claude', 'skills', 'test-suite', 'SKILL.md')]) {
+    const text = fs.readFileSync(skill, 'utf8');
+    assert.match(text, /adjudicate every failure TEST-DEFECT, PRODUCT-BUG or UPSTREAM-DRIFT/, skill);
+    assert.match(text, /an UPSTREAM-DRIFT fix is a deliberate change to product code \(the parser plus a fixture refreshed from a real capture\), never a quiet test edit/, skill);
+    assert.ok(!/TEST-DEFECT vs PRODUCT-BUG/.test(text), `${skill}: no stale two-verdict list`);
+  }
+  const served = (await suiteMethodologyTool.handler({ topic: 'methodology' })).content[0].text;
+  assert.match(served, /^## 11\. Inputs you don't own$/m);
+});

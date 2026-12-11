@@ -40,6 +40,10 @@ test('instructions fit the cap now, and still fit with one more single-tool pref
     assert.ok(names.includes('playwright_mcp_migrate'), 'measured with playwright_mcp_migrate registered');
     assert.ok(names.includes('wall_report') && names.includes('wall_rules'), 'measured with the wall tools registered (O6)');
     assert.ok(text.length <= CAP, `instructions are ${text.length} chars`);
+    // i7: the instructions point at the rubric generically, so a third verdict (UPSTREAM-DRIFT)
+    // leaves no stale two-verdict list behind and costs the cap nothing.
+    assert.match(text, /suite_audit returns per-failure dossiers plus the adjudication rubric\./);
+    assert.ok(!/TEST-DEFECT vs PRODUCT-BUG/.test(text), 'no stale two-verdict enumeration');
     const grown = text.replace(line, toolCountLine([...names, 'zzzz_next_tool']));
     assert.ok(grown.length <= CAP, `one more single-tool prefix: ${grown.length} chars`);
     assert.match(toolCountLine([...names, 'zzzz_next_tool']), new RegExp(`^Tools \\(${names.length + 1}\\): `));

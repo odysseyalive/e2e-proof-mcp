@@ -32,7 +32,7 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 |------|--------------|
 | `run [check\|filter]` | Run the suite (or a slice), with `env.up` first and `env.down` after. Always run from the PROJECT ROOT. |
 | `author <what to cover>` | Create or update a check. Observe the real program first (its output, exit code, the files it writes), then write the smallest check that pins the behaviour you mean to protect. |
-| `audit [check ...]` | Run all/named checks, adjudicate every failure TEST-DEFECT vs PRODUCT-BUG, fix **test scripts only**. Read [references/audit-workflow.md](references/audit-workflow.md) FIRST. Product bugs are reported + handed off, never papered over. |
+| `audit [check ...]` | Run all/named checks, adjudicate every failure TEST-DEFECT, PRODUCT-BUG or UPSTREAM-DRIFT, fix **test scripts only**. Read [references/audit-workflow.md](references/audit-workflow.md) FIRST. Product bugs and upstream drift are reported + handed off, never papered over: an UPSTREAM-DRIFT fix is a deliberate change to product code (the parser plus a fixture refreshed from a real capture), never a quiet test edit. |
 | `inventory [propose\|select\|check]` | Build or use `e2e-features.json`: the project's working features by area, each pointing at the tests that already cover it, in whatever runner. `select` names the tests to run and to review after a change. Read [references/inventory-workflow.md](references/inventory-workflow.md) FIRST; the file is written only after the human confirms the draft. |
 
 ## Non-negotiable rules (condensed — full rationale in references/methodology.md)
@@ -44,7 +44,9 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
    never bulk-fix.
 3. **Scripts-only audit boundary.** `audit` may edit checks, helpers, fixtures, and
    config — NEVER application code, and NEVER relax an assertion to make a product-bug
-   failure pass. A product bug gets a verdict and a handoff, byte-for-byte untouched check.
+   failure pass. A product bug gets a verdict and a handoff, byte-for-byte untouched check. So does
+   UPSTREAM-DRIFT: its fix is the parser plus a fixture refreshed from a real capture, never a
+   weakened live check.
 4. **Isolated runs.** A check never reads or writes the real home directory, the user's
    config, or a shared socket. Each run gets its own throwaway directory and cleans it up.
 5. **Evidence over error text.** Two different bugs can share one error message.

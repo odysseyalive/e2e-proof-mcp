@@ -275,6 +275,71 @@ test('check: clean inventory exits 0; a missing test, a dead pathspec, an untest
   ]);
 });
 
+// Inputs you don't own (methodology § 11): a feature that parses a program it does not own needs a
+// live check beside its typed fixtures; check and foreign name the gap, and an inventory that uses
+// neither new field checks and selects byte for byte as before.
+test('check: a foreignInput feature with tests but no live check is a no-live-check finding; foreign prints it alone', () => {
+  const dir = shop();
+  const inv = structuredClone(INV);
+  inv.areas[0].features[0].foreignInput = 'tmux status line';
+  inv.areas[0].features.push({ id: 'checkout.planned-parse', status: 'planned', foreignInput: 'git log', tests: [] });
+  write(dir, 'e2e-features.json', JSON.stringify(inv));
+  write(dir, 'tests/refund.spec.ts', "test('refunds', () => {});\n");
+  const finding = { kind: 'no-live-check', path: 'e2e-features.json', area: 'checkout', feature: 'checkout.pay-card', program: 'tmux status line' };
+  const r = inventory(dir, 'check');
+  assert.equal(r.status, 1, r.stderr);
+  assert.deepEqual(lines(r), [finding, { kind: 'unlisted-test', path: 'tests/refund.spec.ts' }], 'a feature with no test is not flagged');
+  const only = inventory(dir, 'foreign');
+  assert.equal(only.status, 1, only.stderr);
+  assert.deepEqual(lines(only), [finding], 'foreign prints the no-live-check findings alone');
+});
+
+test('check: a foreignInput feature whose tests include one marked live: true is clean; select carries the mark', () => {
+  const dir = shop();
+  const inv = structuredClone(INV);
+  inv.areas[0].features[0].foreignInput = 'tmux status line';
+  inv.areas[0].features[0].tests.push({ runner: 'playwright', file: 'tests/later.spec.ts', live: true });
+  write(dir, 'e2e-features.json', JSON.stringify(inv));
+  commit(dir);
+  const r = inventory(dir, 'check');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stdout, '');
+  assert.equal(inventory(dir, 'foreign').status, 0);
+  write(dir, 'src/checkout/pay.js', 'export const pay = 9;\n');
+  const s = json(inventory(dir, 'select', '--worktree', '--json'));
+  assert.deepEqual(s.run.map((e) => e.live ?? false), [false, true]);
+});
+
+test('check/select: an inventory that uses neither foreignInput nor live reads byte for byte as before', () => {
+  const dir = shop();
+  write(dir, 'src/checkout/pay.js', 'export const pay = 7;\n');
+  const plain = { check: inventory(dir, 'check').stdout, select: inventory(dir, 'select', '--worktree', '--json').stdout };
+  const inv = structuredClone(INV);
+  inv.areas[0].features[0].tests[0].live = false;
+  write(dir, 'e2e-features.json', JSON.stringify(inv));
+  assert.equal(inventory(dir, 'check').stdout, plain.check, 'live: false is the same as absent');
+  const sel = inventory(dir, 'select', '--worktree', '--json').stdout;
+  assert.deepEqual(json({ stdout: sel }).run, json({ stdout: plain.select }).run);
+  assert.equal(plain.check, '');
+  assert.ok(!plain.select.includes('live') && !plain.select.includes('foreignInput'));
+});
+
+test('exit 2: a foreignInput that is not a non-empty string, or a live that is not a boolean, is a parse error', () => {
+  const dir = shop();
+  for (const [mut, re] of [
+    [(v) => (v.areas[0].features[0].foreignInput = ''), /foreignInput must be a non-empty string/],
+    [(v) => (v.areas[0].features[0].foreignInput = true), /foreignInput must be a non-empty string/],
+    [(v) => (v.areas[0].features[0].tests[0].live = 'yes'), /live must be true or false/],
+  ]) {
+    const v = structuredClone(INV);
+    mut(v);
+    write(dir, 'e2e-features.json', JSON.stringify(v));
+    const r = inventory(dir, 'check');
+    assert.equal(r.status, 2, r.stdout);
+    assert.match(r.stderr, re);
+  }
+});
+
 // A project whose tests run under `node --test`: no runner config file names them, so only the
 // inventory's own `runner: "node"` entries say the project uses that runner.
 const NODE_TEST = "import test from 'node:test';\ntest('adds', () => {});\n";

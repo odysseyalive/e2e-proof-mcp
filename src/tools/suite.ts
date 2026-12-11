@@ -12,7 +12,9 @@
  *   suite_audit       — run a project's Playwright suite, or parse a report it
  *                       already has (Playwright JSON, TAP, or a check()-style
  *                       pass/FAIL log), and return per-failure dossiers + the
- *                       TEST-DEFECT vs PRODUCT-BUG adjudication rubric. The
+ *                       TEST-DEFECT / PRODUCT-BUG / UPSTREAM-DRIFT adjudication
+ *                       rubric, and any no-live-check feature from the
+ *                       project's e2e-features.json. The
  *                       judgment stays with the calling model.
  *   suite_methodology — return the shipped playbook (single source: the same
  *                       reference files suite_scaffold writes).
@@ -60,6 +62,13 @@ ADJUDICATION RUBRIC (apply per failure, ONE at a time, evidence first):
   missing records, 5xx) while the expectation matches intended behavior, reproduced under
   a correct freshly-verified setup. → Spec stays byte-for-byte untouched; report evidence +
   reproduction and hand off. NEVER relax an assertion or add a skip to go green.
+- UPSTREAM-DRIFT — a program the product parses but does not own (a CLI, a TUI, another
+  tool's output) changed its screen or output, and the product's parser no longer finds what
+  it needs: a real capture (term_shot) differs from the typed fixture while the parser is
+  unchanged, and/or the feature's live check fails. Not the app breaking its own contract
+  (PRODUCT-BUG), not a script error (TEST-DEFECT). → Fix the PARSER and refresh the fixture
+  from a real capture, as a deliberate, handed-off product change. NEVER weaken, skip or
+  delete the live check, and never hand-type the fixture to match.
 - AMBIGUOUS — evidence supports both. → Present both readings to a human; never default
   toward the side you are allowed to edit.
 Classify by EVIDENCE (attachments, server state, clean-condition repro), never by error
@@ -194,11 +203,13 @@ const auditDefinition: Tool = {
     "Audit a project's e2e suite: run its Playwright suite (run: true), or parse an existing " +
     'report (reportPath) — Playwright JSON, TAP (node --test, TAP 13/14), or a check()-style ' +
     'log of "pass"/"FAIL" lines ending "N passed, M failed" — and get back per-failure dossiers (test, location, error, ' +
-    'attachment paths) plus the TEST-DEFECT vs PRODUCT-BUG adjudication rubric. Use after a code ' +
-    'change to find out whether failures are caused by the change (PRODUCT-BUG) or by stale test ' +
-    'scripts (TEST-DEFECT), when tests fail and you need to decide whether to fix the script or ' +
+    'attachment paths) plus the adjudication rubric (TEST-DEFECT, PRODUCT-BUG, UPSTREAM-DRIFT). Use after a code ' +
+    'change to find out whether failures are caused by the change (PRODUCT-BUG), by stale test ' +
+    'scripts (TEST-DEFECT), or by a program the product parses but does not own changing its output ' +
+    '(UPSTREAM-DRIFT), when tests fail and you need to decide whether to fix the script or ' +
     'report a real bug. The audit discipline fixes e2e scripts only and never papers over product ' +
-    'bugs. Works alongside any existing test suite through reportPath (hand it the suite\'s own ' +
+    'bugs or upstream drift. It also names any e2e-features.json feature marked foreignInput that has ' +
+    'tests but no live check, even on a clean run. Works alongside any existing test suite through reportPath (hand it the suite\'s own ' +
     'report in any supported format). A run takes the ' +
     "machine-wide e2e slot first (one suite at a time across every session; the result says how long it waited) " +
     'and caps an explicit --workers in specs at the slot\'s workers cap. Do not run it while a run you started ' +
@@ -1016,12 +1027,16 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
       );
     }
 
+    // Inputs you don't own (methodology § 11): '' unless a marked feature lacks a live check, so
+    // the audit of a project with no such feature is byte-identical to before. Clean runs too.
+    const foreign = await foreignNote(cwd, ctx?.signal);
+
     if (failed === 0) {
       return {
         content: [
           {
             type: 'text',
-            text: `${ranNote}\n\n${counts ? `${counts}\n` : ''}AUDIT CLEAN: ${passed}/${total} tests passing. Nothing to adjudicate.`,
+            text: `${ranNote}\n\n${counts ? `${counts}\n` : ''}AUDIT CLEAN: ${passed}/${total} tests passing. Nothing to adjudicate.${foreign ? `\n\n${foreign}` : ''}`,
           },
         ],
       };
@@ -1066,7 +1081,7 @@ async function auditHandler(args: Record<string, unknown>, ctx?: ToolContext): P
       .join('\n\n');
 
     const summary = counts ?? `${passed}/${total} passing, ${failures.length} failing.`;
-    const text = `${ranNote}\n\n${summary}\n\n${dossiers ? `${dossiers}\n\n` : ''}${ADJUDICATION_RUBRIC}`;
+    const text = `${ranNote}\n\n${summary}\n\n${foreign ? `${foreign}\n\n` : ''}${dossiers ? `${dossiers}\n\n` : ''}${ADJUDICATION_RUBRIC}`;
     return { content: [{ type: 'text', text }] };
   } catch (err) {
     return {
@@ -1201,6 +1216,8 @@ interface SelectEntry {
   runner: string;
   file: string;
   grep?: string;
+  /** The feature's live check (inventory.mjs carries it only when true). */
+  live?: boolean;
 }
 interface SelectResult {
   changed: string[];
@@ -1246,6 +1263,67 @@ function runSelect(top: string, argv: string[], signal?: AbortSignal): Promise<S
             `suite_select: the inventory helper refused (exit ${String(code)}). Its message is quarantined below.\n` +
               wrapUntrusted(stripAnsi(stderr ?? '').slice(-2000), `inventory.mjs select (repository ${top})`),
           ),
+        );
+      },
+    );
+  });
+}
+
+/** suite_audit's no-live-check note: at most this many features are named, the rest counted. */
+const FOREIGN_MAX = 10;
+const FOREIGN_TIMEOUT_MS = 10_000;
+
+/**
+ * suite_audit's no-live-check note (methodology § 11), from the SERVER'S OWN inventory helper
+ * (`inventory.mjs foreign`, as suite_select runs its copy), never the project's. '' when cwd is
+ * not in a git work tree, there is no e2e-features.json, the helper fails, or nothing is found,
+ * so an audit of a project with no marked feature is byte-identical to one before.
+ *
+ * Every value printed comes from the project's e2e-features.json and sits OUTSIDE the fence,
+ * beside the server-authored rubric, so each passes through headerText() first, as parseReport's
+ * header values do: it cannot end its line, forge a marker or rubric line, or spell a fence
+ * delimiter. Every line starts with server text that proof.ts readAudit parses as nothing.
+ */
+function foreignNote(cwd: string, signal?: AbortSignal): Promise<string> {
+  const top = selectGit(cwd, ['rev-parse', '--show-toplevel'])?.trim();
+  if (!top || !fs.existsSync(path.join(top, 'e2e-features.json'))) return Promise.resolve('');
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [INVENTORY_HELPER, 'foreign'],
+      {
+        cwd: top,
+        shell: false,
+        windowsHide: true,
+        timeout: FOREIGN_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+        env: runEnv(SELECT_GIT_ENV),
+        signal,
+      },
+      (err, stdout) => {
+        // The helper's contract: exit 1 = findings. 0 (none), 2 (a parse error check reports
+        // itself), a timeout or a failed start all leave the audit as it was.
+        if (!err || (err as { code?: unknown }).code !== 1) return resolve('');
+        const found: Record<string, unknown>[] = [];
+        for (const line of String(stdout).split('\n')) {
+          try {
+            const x = JSON.parse(line);
+            if (x && x.kind === 'no-live-check') found.push(x);
+          } catch {
+            // not a finding line
+          }
+        }
+        if (!found.length) return resolve('');
+        const lines = found
+          .slice(0, FOREIGN_MAX)
+          .map((x) => `- feature ${headerText(x.feature)} (area ${headerText(x.area)}) parses output from ${headerText(x.program)}: it lists tests, none marked "live": true.`);
+        if (found.length > FOREIGN_MAX) lines.push(`- +${found.length - FOREIGN_MAX} more (inventory.mjs check lists them all).`);
+        resolve(
+          `NO LIVE CHECK (e2e-features.json): ${found.length} feature(s) parse a program the project does not own, ` +
+            'with typed fixtures and no live check.\n' +
+            `${lines.join('\n')}\n` +
+            'Typed fixtures pin the parser, not the program\'s output: add a check that drives the real installed program ' +
+            'and mark it "live": true (suite_methodology { topic: "methodology" }, § 11). A live-check failure is UPSTREAM-DRIFT.',
         );
       },
     );
@@ -1310,9 +1388,9 @@ const methodologyDefinition: Tool = {
   description:
     'Return the e2e test-suite playbook this server ships (single source: the same files ' +
     'suite_scaffold installs). Topics: "overview" (the suite skill front page), ' +
-    '"methodology" (the driver-neutral lessons), "web" (the browser-only lessons: session ' +
+    '"methodology" (the driver-neutral lessons, inputs you don\'t own included), "web" (the browser-only lessons: session ' +
     'reuse, the page-integrity gate, live-page evidence), "authoring" (create/edit a spec), ' +
-    '"audit" (classify failures, scripts-only fixes), "inventory" (build and keep ' +
+    '"audit" (classify failures TEST-DEFECT, PRODUCT-BUG or UPSTREAM-DRIFT; scripts-only fixes), "inventory" (build and keep ' +
     'e2e-features.json, the map of working features by area to the tests that cover them, ' +
     'alongside any existing suite), "all". Use BEFORE creating, editing, or ' +
     'auditing e2e tests in any project.',

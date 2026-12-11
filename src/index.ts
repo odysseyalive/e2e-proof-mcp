@@ -143,7 +143,7 @@ function buildInstructions(
     lines.push(
       '',
       'TEST-SUITE WORK: when tests fail after a code change, suite_audit returns per-failure dossiers ' +
-        'plus the TEST-DEFECT vs PRODUCT-BUG adjudication rubric. When a project has no e2e tests, ' +
+        'plus the adjudication rubric. When a project has no e2e tests, ' +
         'suite_scaffold builds a full suite (browser, terminal or CLI driver) + a project-local AI skill. ' +
         // The report formats are in suite_audit's own description.
         'Read suite_methodology FIRST. ' +
@@ -345,7 +345,8 @@ export const CUSTOM_TOOL_EXEMPTIONS: Record<string, string> = {
     'f.error inside its dossier, immediately ahead of ADJUDICATION_RUBRIC. The dossier fields left ' +
     'unfenced (test, location, status, attachments, hint) come from the Playwright reporter and the ' +
     'project’s own spec files, not from the site under test; hint is a fixed server sentence that ' +
-    'quotes nothing. The e2e slot line (src/e2e-slot.ts) is ' +
+    'quotes nothing. The no-live-check note lists area, feature and program values from the project’s own ' +
+    'e2e-features.json, each through headerText() (one line, no markup), ahead of the dossiers. The e2e slot line (src/e2e-slot.ts) is ' +
     'this server’s own sentence around ticket fields other local processes wrote (a session id, a cwd ' +
     'and command clamped to 200 printable characters), never page content.',
   suite_methodology:

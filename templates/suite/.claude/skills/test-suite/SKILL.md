@@ -1,7 +1,7 @@
 ---
 name: test-suite
 description: "E2E regression suite for __PROJECT_NAME__ (scaffolded by e2e-proof-mcp suite_scaffold). Modes: run [spec|grep], author <what to cover>, audit [spec] (run e2e + fix test scripts only), inventory [propose|select|check] (features by area -> tests to run after a change). Usage: /test-suite [mode] [args]"
-when_to_use: "After changing code, before claiming a fix works, when tests fail, when adding a feature with no test coverage, when a test failure needs TEST-DEFECT vs PRODUCT-BUG classification"
+when_to_use: "After changing code, before claiming a fix works, when tests fail, when adding a feature with no test coverage, when a test failure needs TEST-DEFECT, PRODUCT-BUG or UPSTREAM-DRIFT classification"
 ---
 
 # Test Suite — __PROJECT_NAME__
@@ -20,7 +20,7 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
 |------|--------------|
 | `run [spec\|--grep pattern]` | Run the suite (or a slice). Environment guard + session guard fire automatically. Always run from the PROJECT ROOT. |
 | `author <what to cover>` | Create or update a spec. Read [references/authoring-workflow.md](references/authoring-workflow.md) FIRST — live-page discovery before assertions, session opt-in decision, integrity default. |
-| `audit [spec ...]` | Run all/named specs, adjudicate every failure TEST-DEFECT vs PRODUCT-BUG, fix **e2e scripts only**. Read [references/audit-workflow.md](references/audit-workflow.md) FIRST. Product bugs are reported + handed off, never papered over. |
+| `audit [spec ...]` | Run all/named specs, adjudicate every failure TEST-DEFECT, PRODUCT-BUG or UPSTREAM-DRIFT, fix **e2e scripts only**. Read [references/audit-workflow.md](references/audit-workflow.md) FIRST. Product bugs and upstream drift are reported + handed off, never papered over: an UPSTREAM-DRIFT fix is a deliberate change to product code (the parser plus a fixture refreshed from a real capture), never a quiet test edit. |
 | `inventory [propose\|select\|check]` | Build or use `e2e-features.json`: the project's working features by area, each pointing at the tests that already cover it, in whatever runner. `select` names the tests to run and to review after a change. Read [references/inventory-workflow.md](references/inventory-workflow.md) FIRST; the file is written only after the human confirms the draft. |
 
 ## Non-negotiable rules (condensed — full rationale in references/methodology.md and references/web-driver.md)
@@ -33,7 +33,9 @@ This skill exists in two copies, `.claude/skills/test-suite/` (Claude Code) and
    Never bulk-skip, never bulk-fix.
 3. **Scripts-only audit boundary.** `audit` may edit specs, helpers, fixtures, and
    config — NEVER application code, and NEVER relax an assertion to make a product-bug
-   failure pass. A product bug gets a verdict and a handoff, byte-for-byte untouched spec.
+   failure pass. A product bug gets a verdict and a handoff, byte-for-byte untouched spec. So does
+   UPSTREAM-DRIFT: its fix is the parser plus a fixture refreshed from a real capture, never a
+   weakened live check.
 4. **Session isolation.** Shared storageState is opt-in per file and FORBIDDEN for
    session-mutating specs (carts/checkout/login/negative-auth) — see
    `tests/helpers/session-state.ts`. Anonymous tests inside opted-in files need an

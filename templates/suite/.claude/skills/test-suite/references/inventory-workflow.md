@@ -42,6 +42,11 @@ never required: a project with no `e2e-features.json` behaves exactly as before.
 - `tests[].runner` is the runner name `propose` prints, or `"node"` for `node --test` scripts
   (`propose` does not detect `node --test` because it has no config file; add those entries by
   hand). `grep` names one test inside the file and is optional.
+- `foreignInput` (optional, on a feature) names the program whose screen or output the feature
+  parses and does not own, such as `"tmux status line"` or `"git log --format"`. Typed fixtures pin
+  the parser, not that program's contract, so such a feature also needs a live check that drives
+  the real installed program (methodology § 11).
+- `tests[].live: true` (optional) marks a listed test as that feature's live check.
 - `status` is `working`, `broken` or `planned`. Only `working` features count as regression
   coverage.
 - `unmapped` holds what could not be placed yet, so a gap stays visible instead of dropped.
@@ -56,7 +61,8 @@ project root:
 | `node .claude/skills/test-suite/lib/inventory.mjs propose [--json]` | A draft inventory: the test files of each runner it detects (by the runner's own config file), and the top-level source folders. Reads file names and test titles only. |
 | `node .claude/skills/test-suite/lib/inventory.mjs select BASE HEAD [--json]` | For the change between two commits: the run set, the review set, and the changed paths no area covers. |
 | `node .claude/skills/test-suite/lib/inventory.mjs select --worktree [--json]` | The same for the uncommitted working tree, new files included. |
-| `node .claude/skills/test-suite/lib/inventory.mjs check` | A listed test file that no longer exists, a source pathspec that matches nothing, a `working` feature with no test, a test file the inventory does not mention. When the inventory lists any test with runner `"node"`, also reports a file named as `node --test` discovers by default (`test-*`, `*-test`, `*_test`, `*.test`, `test.*`, `test/**`; `.js`/`.cjs`/`.mjs` and TS forms) whose text imports `node:test`, that the inventory does not mention. Without a `"node"` runner, nothing new is read. |
+| `node .claude/skills/test-suite/lib/inventory.mjs check` | A listed test file that no longer exists, a source pathspec that matches nothing, a `working` feature with no test, a test file the inventory does not mention. When the inventory lists any test with runner `"node"`, also reports a file named as `node --test` discovers by default (`test-*`, `*-test`, `*_test`, `*.test`, `test.*`, `test/**`; `.js`/`.cjs`/`.mjs` and TS forms) whose text imports `node:test`, that the inventory does not mention. Without a `"node"` runner, nothing new is read. Also `no-live-check`: a feature marked `foreignInput` (any status) that lists at least one test and none marked `live: true`; the finding names the `program`. |
+| `node .claude/skills/test-suite/lib/inventory.mjs foreign` | Only the `no-live-check` findings, reading only `e2e-features.json`. The e2e-proof-mcp `suite_audit` tool runs the server's own copy of it. |
 
 Exit codes: 0 clean, 1 findings, 2 usage or parse error.
 

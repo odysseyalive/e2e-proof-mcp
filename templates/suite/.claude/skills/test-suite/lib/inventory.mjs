@@ -8,6 +8,7 @@
  *   node inventory.mjs select BASE HEAD [--json]        the tests a change between two trees selects
  *   node inventory.mjs select --worktree [--json]       the same, HEAD against the working tree
  *   node inventory.mjs check                            the inventory against the files on disk
+ *   node inventory.mjs foreign                          only check's no-live-check findings
  *
  * Runs at the git repository's top level, whatever the cwd. The inventory is e2e-features.json
  * there, read from disk in both select modes. Exit 0 = clean, 1 = findings, 2 = usage, parse or
@@ -28,7 +29,9 @@
  *   untested-feature (a working feature with no test), unlisted-test (a test propose would
  *   detect that the inventory does not mention; when the inventory lists a test with runner
  *   "node", also a node:test file named as `node --test` finds one by default, such as
- *   scripts/test-*.mjs, that it does not mention). Exit 1 when there is any.
+ *   scripts/test-*.mjs, that it does not mention), no-live-check (a feature marked `foreignInput`
+ *   that lists tests, none of them `live: true`; it also carries `program`). Exit 1 when there is any.
+ * foreign: the no-live-check findings alone, reading only the inventory (suite_audit runs it).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -58,12 +61,28 @@ function specs(v, where) {
   return v;
 }
 
+/**
+ * A listed test: { runner, file, grep?, live? }. `live: true` names the test as the feature's live
+ * check (it drives the real installed program a `foreignInput` feature parses). Like `grep`, it is
+ * carried only when set, so an inventory that does not use it reads exactly as before.
+ */
 function testRef(t, where) {
   if (typeof t === 'string') return { runner: 'unknown', file: relFile(t, where) };
-  if (!t || typeof t !== 'object') throw new InventoryError(`${where} must be { runner, file, grep? }`);
+  if (!t || typeof t !== 'object') throw new InventoryError(`${where} must be { runner, file, grep?, live? }`);
   if (typeof t.runner !== 'string' || !t.runner) throw new InventoryError(`${where}.runner must be a string`);
   if (t.grep !== undefined && typeof t.grep !== 'string') throw new InventoryError(`${where}.grep must be a string`);
-  return { runner: t.runner, file: relFile(t.file, `${where}.file`), ...(t.grep ? { grep: t.grep } : {}) };
+  if (t.live !== undefined && typeof t.live !== 'boolean') throw new InventoryError(`${where}.live must be true or false`);
+  return { runner: t.runner, file: relFile(t.file, `${where}.file`), ...(t.grep ? { grep: t.grep } : {}), ...(t.live ? { live: true } : {}) };
+}
+
+/**
+ * A feature's `foreignInput`: the program whose screen or output the feature parses and does not
+ * own (methodology § 11), as a non-empty string naming it. Carried only when present.
+ */
+function foreignInput(v, where) {
+  if (v === undefined) return {};
+  if (typeof v !== 'string' || !v.trim()) throw new InventoryError(`${where}.foreignInput must be a non-empty string naming the program`);
+  return { foreignInput: v };
 }
 
 /**
@@ -100,7 +119,12 @@ export function readInventory(file = INVENTORY_NAME) {
         if (!f || typeof f !== 'object' || typeof f.id !== 'string' || !f.id) throw new InventoryError(`${fw}.id must be a string`);
         if (!STATUSES.includes(f.status)) throw new InventoryError(`${fw}.status must be working, broken or planned`);
         if (!Array.isArray(f.tests ?? [])) throw new InventoryError(`${fw}.tests must be a list`);
-        return { id: f.id, status: f.status, tests: (f.tests ?? []).map((t, k) => testRef(t, `${fw}.tests[${k}]`)) };
+        return {
+          id: f.id,
+          status: f.status,
+          ...foreignInput(f.foreignInput, fw),
+          tests: (f.tests ?? []).map((t, k) => testRef(t, `${fw}.tests[${k}]`)),
+        };
       }),
     };
   });
@@ -320,9 +344,36 @@ function select(args, opts) {
 
 /* ---- check ------------------------------------------------------------ */
 
+export const NO_LIVE_CHECK = 'no-live-check';
+
+/**
+ * The no-live-check findings of an inventory: a feature marked `foreignInput` that lists at least
+ * one test, none of them `live: true`. Its tests pin the parser against typed fixtures; nothing
+ * drives the real program, so a change upstream passes them all (methodology § 11). Any status: a
+ * listed test is a fixture whatever the feature's status. `check` and `foreign` share this one rule.
+ */
+export function noLiveCheck(inv) {
+  const out = [];
+  for (const a of inv.areas) {
+    for (const ft of a.features) {
+      if (ft.foreignInput === undefined || !ft.tests.length || ft.tests.some((t) => t.live)) continue;
+      out.push({ kind: NO_LIVE_CHECK, path: INVENTORY_NAME, area: a.id, feature: ft.id, program: ft.foreignInput });
+    }
+  }
+  return out;
+}
+
+/** `foreign`: only the no-live-check findings. Reads the inventory and no other file. */
+function foreign() {
+  const f = noLiveCheck(readInventory());
+  for (const x of f) process.stdout.write(`${JSON.stringify(x)}\n`);
+  return f.length ? 1 : 0;
+}
+
 function check() {
   const inv = readInventory();
   const f = [];
+  const live = new Map(noLiveCheck(inv).map((x) => [JSON.stringify([x.area, x.feature]), x]));
   const mentioned = new Set(inv.unmapped.tests.map((t) => t.file));
   const exists = (p) => fs.existsSync(p);
   for (const t of inv.unmapped.tests) if (!exists(t.file)) f.push({ kind: 'missing-test', path: t.file });
@@ -332,6 +383,8 @@ function check() {
     }
     for (const ft of a.features) {
       if (ft.status === 'working' && !ft.tests.length) f.push({ kind: 'untested-feature', path: INVENTORY_NAME, area: a.id, feature: ft.id });
+      const nl = live.get(JSON.stringify([a.id, ft.id]));
+      if (nl) f.push(nl);
       for (const t of ft.tests) {
         mentioned.add(t.file);
         if (!exists(t.file)) f.push({ kind: 'missing-test', path: t.file, area: a.id, feature: ft.id });
@@ -356,7 +409,7 @@ function check() {
 
 /* ---- entry ------------------------------------------------------------ */
 
-const USAGE = 'usage: inventory.mjs propose [--json] | select BASE HEAD [--json] | select --worktree [--json] | check';
+const USAGE = 'usage: inventory.mjs propose [--json] | select BASE HEAD [--json] | select --worktree [--json] | check | foreign';
 
 export function main(argv) {
   const [sub, ...rest] = argv;
@@ -371,13 +424,14 @@ export function main(argv) {
   const ok =
     (sub === 'propose' && !pos.length && !opts.worktree) ||
     (sub === 'select' && (opts.worktree ? !pos.length : pos.length === 2)) ||
-    (sub === 'check' && !pos.length && !opts.worktree && !opts.json);
+    ((sub === 'check' || sub === 'foreign') && !pos.length && !opts.worktree && !opts.json);
   if (!ok) throw new InventoryError(USAGE);
   const top = git(['rev-parse', '--show-toplevel'], { allowFail: true });
   if (!top) throw new InventoryError('not inside a git repository');
   process.chdir(top.trim());
   if (sub === 'propose') return propose(opts);
   if (sub === 'select') return select(pos, opts);
+  if (sub === 'foreign') return foreign();
   return check();
 }
 

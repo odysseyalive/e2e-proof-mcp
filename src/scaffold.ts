@@ -235,7 +235,7 @@ export function foreignSuiteNote(out: string, found: ForeignSuite[]): string {
     (more > 0 ? `\n  +${more} more` : '') +
     `\nWork within it rather than beside it:\n` +
     `  - suite_audit({ cwd, reportPath }) reads that suite's own report (Playwright JSON, TAP, or a\n` +
-    `    check()-style pass/FAIL log) and returns per-failure dossiers for TEST-DEFECT vs PRODUCT-BUG.\n` +
+    `    check()-style pass/FAIL log) and returns per-failure dossiers and the adjudication rubric.\n` +
     `  - suite_select({ cwd, worktree: true }) picks the tests a change selects from the feature\n` +
     `    inventory, e2e-features.json, which maps tests in whatever runner they use\n` +
     `    (suite_methodology { topic: "inventory" } shows how to build it).`
