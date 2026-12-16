@@ -2048,8 +2048,13 @@ test('web_fetch: a PDF body with no content-length stops transferring at the cap
   const r = await fetchUrl({ url: `${wall.base}/pdf-endless/doc.pdf` });
   assert.equal(r.fetchStatus, 'blocked');
   assert.equal(r.error, 'no PDF text could be read: the PDF is larger than 50 MB, the most web_fetch reads');
+  t.diagnostic(`PDF body bytes written before the connection closed: ${wall.stats.endlessBytes}`);
   assert.ok(wall.stats.endlessBytes > 0, 'the in-page read ran');
   assert.ok(wall.stats.endlessBytes < 16 * 1024 * 1024, `stopped near the cap, not after 64 MB: ${wall.stats.endlessBytes}`);
+  // Stopped, not merely slow: a transfer still running would add ~64 KB a millisecond.
+  const atReturn = wall.stats.endlessBytes;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(wall.stats.endlessBytes, atReturn, 'no bytes after web_fetch returned');
 });
 
 // Fixture (iii), pdf-needs-chrome: the PDF's bytes only for a request carrying Chrome's

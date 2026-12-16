@@ -29,8 +29,14 @@
 //   /pdf-endless/doc.pdf
 //                    the navigation gets the sample PDF with no content-length; a fetch
 //                    from inside the page (sec-fetch-dest: empty) gets a PDF body with no
-//                    content-length that streams up to 64 MB. `stats.endlessBytes` is what
-//                    was actually written before the client stopped reading.
+//                    content-length that streams up to 64 MB, paced at one 64 KB chunk per
+//                    millisecond tick (at most 64 MB/s). `stats.endlessBytes` is what was
+//                    written before the client closed the connection. Paced because the
+//                    count is bytes handed to the kernel, not bytes the client read: at
+//                    loopback speed this host's autotuned TCP buffers (tcp_rmem max 32 MB,
+//                    tcp_wmem max 16 MB) took up to ~59 MB in the ~25 ms a loaded machine
+//                    kept Chrome's renderer from reaching its cancel, which came after
+//                    under 1 MB read in the page (MEASURED 2026-12-16, i4).
 //   /identity/...    the identity fixture (O4, DESIGN §12): a `cf-mitigated: challenge`
 //                    403 unless the request carries BOTH the human's clearance cookie
 //                    (cf_clearance=human) AND the per-profile marker (pm=profile), which
@@ -125,12 +131,12 @@ export async function startWallServer() {
       let stopped = false;
       res.on('close', () => (stopped = true));
       const pump = () => {
-        while (!stopped && sent < 64 * 1024 * 1024) {
-          sent += chunk.length;
-          stats.endlessBytes += chunk.length;
-          if (!res.write(chunk)) return res.once('drain', pump);
-        }
-        if (!stopped) res.end();
+        if (stopped) return;
+        if (sent >= 64 * 1024 * 1024) return res.end();
+        sent += chunk.length;
+        stats.endlessBytes += chunk.length;
+        if (!res.write(chunk)) return res.once('drain', () => setTimeout(pump, 1));
+        setTimeout(pump, 1);
       };
       return pump();
     }
