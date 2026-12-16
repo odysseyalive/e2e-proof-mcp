@@ -38,7 +38,8 @@ import { withRender } from '../render-lane.js';
 import { anyStopped, guardRender, stoppedNote, type StopGuard } from '../stop-guard.js';
 import { findXvfb } from '../xvfb.js';
 import { canonicalHost, isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
-import { effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, takeWindowMarker, windowOpenElsewhere, type WindowMarker, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
+import { bestLink, dropRemap, heldTry, noteTry, remapFor, sameAsStale, sameSite, saveRemap, searchTermOf, takeTry, type RediscoveredHow, type TryOutcome } from '../rediscover.js';
+import { DAY_MS, effectiveBudgets, effectiveRule, hostFileName, ladderOf, loadRuleSet, readHostState, takeWindowMarker, windowOpenElsewhere, type WindowMarker, type HeaderRule, type RungId, type AdviceId, type ExhaustReason, type Exhausted, type WallClass } from '../wall-rules.js';
 import {
   attemptsFreeAt,
   autoRungBudget,
@@ -137,6 +138,28 @@ export interface FetchResult {
   retryAt?: string;
   /** With `exhausted`, or a `fingerprint` wall returned `blocked`: the web search to run first, from enumerated labels and the host only. */
   searchQuery?: string;
+  /**
+   * Set when a session read of a non-root URL failed (HTTP 403/404/410 or a wall) and
+   * web_fetch found the page again from the site's home page (rediscover, below), or
+   * when a remembered rediscovery sent this fetch to the new URL (`remapped`). `url`
+   * was chosen by the site's own page, so frameFetchResult puts this field INSIDE the
+   * quarantine; the instruction about it is the server's `note`.
+   */
+  rediscovered?: Rediscovered;
+}
+
+export interface Rediscovered {
+  /** The URL the caller passed. */
+  staleUrl: string;
+  /** Where the site serves that page now (or, with sameAsStale, the same URL form again). */
+  url: string;
+  how: RediscoveredHow;
+  /** Rediscovery led back to the URL the caller had: the URL is right and the failure is a wall. */
+  sameAsStale: boolean;
+  /** What reading `url` came back as. */
+  fetchStatus: FetchStatus;
+  /** This fetch followed a remap a rediscovery saved earlier, without being asked. */
+  remapped?: true;
 }
 
 export interface FetchOptions {
@@ -169,6 +192,365 @@ const SOLVE_PERMISSION_HINT =
   'mcp__e2e-proof-mcp__session_solve_challenge (README § Session tool permissions).';
 
 /**
+ * web_fetch's entry point: fetchAsked (below) with the rediscovery around it.
+ *
+ * Before: a URL a rediscovery mapped elsewhere (src/rediscover.ts) is read at its new
+ * address, said in a note and in `rediscovered.remapped`; a remap whose new address
+ * fails too is dropped, so the next fetch reads the URL as asked.
+ *
+ * After: a session read of a non-root URL that came back 403, 404, 410 or walled
+ * gets one rediscovery from the site's home page (rediscover). Local (stdio) only, as
+ * the window is: the store is this machine's.
+ */
+export async function fetchUrl(
+  opts: FetchOptions,
+  ctx?: ToolContext,
+  openWindow?: (o: { identity?: string }) => Promise<LoginResult>,
+  seams: WallSeams = {},
+): Promise<FetchResult> {
+  const now = () => seams.now ?? Date.now();
+  const local = ctx?.trust === 'stdio';
+  const mapped = local ? remapFor(opts.url, now()) : undefined;
+  if (mapped) {
+    const r = await fetchAsked({ ...opts, url: mapped.url }, ctx, openWindow, seams);
+    const rediscovered: Rediscovered = {
+      staleUrl: opts.url,
+      url: mapped.url,
+      how: mapped.how,
+      sameAsStale: false,
+      fetchStatus: r.fetchStatus,
+      remapped: true,
+    };
+    if (failedForRediscovery(r)) {
+      dropRemap(mapped.key, now());
+      return withNote({ ...r, rediscovered }, REMAP_FAILED_NOTE);
+    }
+    return withNote({ ...r, rediscovered }, remapNote(mapped.at));
+  }
+  const r = await fetchAsked(opts, ctx, openWindow, seams);
+  if (!local || !failedForRediscovery(r)) return r;
+  const session = opts.session ?? savedClearance(opts.url);
+  return session ? rediscover(opts, session, r, ctx, seams) : r;
+}
+
+/** Said on a result read at a remapped address. Server text and a date only: the address itself is in `rediscovered`, inside the quarantine. */
+function remapNote(at: number): string {
+  return (
+    `the URL you passed was rediscovered from the site's home page on ${new Date(at).toISOString().slice(0, 10)}, ` +
+    'and this fetch read the page at its new address, rediscovered.url (inside the untrusted fence). Update wherever you ' +
+    'stored the old URL (a skill, an index, a data file) to rediscovered.url; web_fetch keeps mapping it until then.'
+  );
+}
+
+const REMAP_FAILED_NOTE =
+  'this fetch followed a remembered rediscovery of the URL you passed, and the new address failed too, so the remap ' +
+  'was dropped: the next fetch reads the URL as you passed it.';
+
+/**
+ * A result a rediscovery may follow: the site answered HTTP 403, 404 or 410, called it
+ * not found, or walled it. Never one the learned wall state decided (nothing was sent,
+ * and a held host stays held), a window waiting on the human, a login, or a host that
+ * did not answer.
+ */
+function failedForRediscovery(r: FetchResult): boolean {
+  if (r.wallState || r.fetchStatus === 'awaiting-human' || r.fetchStatus === 'login-wall' || r.fetchStatus === 'unreachable') return false;
+  const status = answered.get(r);
+  return walled.has(r) || r.fetchStatus === '404' || status === 403 || status === 404 || status === 410;
+}
+
+/** The saved `wall-<host>` clearance a plain fetch of this URL reads with, when there is one. */
+function savedClearance(url: string): string | undefined {
+  const wall = wallSessionName(url);
+  return wall && fs.existsSync(sessionFilePath(wall)) ? wall : undefined;
+}
+
+/**
+ * Inputs on a home page that take a search, tried in order after an input named for the
+ * stale URL's own search parameter (eBay's `_nkw`, Amazon's `k`): the ones a person sees.
+ */
+const SEARCH_INPUTS = [
+  'input[type="search"]',
+  '[role="searchbox"]',
+  'input[role="combobox"]',
+  '[role="combobox"] input',
+  'input[name="q"]',
+  'input[name*="search" i]',
+  'input[placeholder*="search" i]',
+  'input[aria-label*="search" i]',
+];
+
+/** How long a submitted search may take to leave the home page. */
+const SEARCH_SUBMIT_MS = 15_000;
+
+/** What a walk from the home page came to (walkFromHome). */
+type Walk =
+  | { kind: 'home-failed'; home: FetchResult }
+  | { kind: 'not-found' }
+  | { kind: 'stopped' }
+  | { kind: 'found'; url: string; how: RediscoveredHow; result?: FetchResult };
+
+/**
+ * One rediscovery (the user, 2026-12-16; src/rediscover.ts): a session read of a
+ * non-root URL failed, so open the site's home page in the same session and find the
+ * page again the way a person would. A search URL is typed into the home page's own
+ * search box and submitted; any other URL is the home page's same-site link whose path
+ * and text share the most of its words. The page found is read once, in that same tab.
+ *
+ * Bounded, and never around the wall budgets (DESIGN §7.1): one rediscovery per host
+ * and kind of path per hold (takeTry: the rules' cooldownMs, a day after a wall or the
+ * same URL found again); the home page passes gateFor, so a host or path web_fetch
+ * stopped or rests for gets nothing; a home page that walled before is rendered only
+ * inside its day's render budget (reserveRender), as fetchAsked renders one; every hop
+ * is watched (watchHops) and every request to a stopped key blocked (guardRender); and
+ * each render waits minIntervalMs after the last one. It records no wall: a session
+ * read keeps no learned state (D1), and the hold is its own.
+ */
+async function rediscover(opts: FetchOptions, session: string, stale: FetchResult, ctx: ToolContext | undefined, seams: WallSeams): Promise<FetchResult> {
+  const now = () => seams.now ?? Date.now();
+  let asked: URL;
+  try {
+    asked = new URL(canonicalUrl(opts.url));
+  } catch {
+    return stale;
+  }
+  const key = wallKeyOf(asked.href);
+  const home = `${asked.origin}/`;
+  const homeKey = wallKeyOf(home);
+  if (!key || !homeKey || (asked.pathname === '/' && !asked.search) || ctx?.signal?.aborted) return stale;
+  const tryKey = `${key.host} ${key.shape}`;
+  const held = heldTry(tryKey, now());
+  if (held) return withNote(stale, heldNote(held.at, held.until, held.outcome));
+  const rules = loadRuleSet();
+  const gate = gateFor(home, now(), rules, fingerprintKey(rules));
+  if (gate.kind !== 'open' || gate.corrupt) return withNote(stale, HOME_HELD_NOTE);
+  const budgets = effectiveBudgets(rules, effectiveRule(rules, home).minIntervalMs);
+  const takenAt = now();
+  if (!takeTry(tryKey, takenAt, budgets.cooldownMs)) return stale;
+  const done = (outcome: TryOutcome, r: FetchResult, note: string) => {
+    noteTry(tryKey, takenAt, outcome, outcome === 'home-walled' || outcome === 'same-as-stale' ? DAY_MS : budgets.cooldownMs);
+    return withNote(r, note);
+  };
+  const reservedAt = now();
+  if (gate.known && reserveRender(homeKey.host, homeKey.shape, reservedAt, budgets.attemptsPerKeyPerDay) !== 'ok') {
+    return done('home-walled', stale, HOME_HELD_NOTE);
+  }
+  const sleep = seams.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref()));
+  let walk: Walk;
+  try {
+    // The stale read was a render of this host a moment ago: the home page waits minIntervalMs after it.
+    await sleep(budgets.minIntervalMs);
+    if (ctx?.signal?.aborted) {
+      if (gate.known) releaseRender(homeKey.host, homeKey.shape, reservedAt, now());
+      return done('failed', stale, REDISCOVERY_FAILED_NOTE);
+    }
+    ({ value: walk } = await withRender('web_fetch', () => walkFromHome(opts, session, home, budgets.minIntervalMs, sleep), {
+      signal: ctx?.signal,
+      progress: ctx?.progress,
+    }));
+  } catch {
+    if (gate.known) releaseRender(homeKey.host, homeKey.shape, reservedAt, now());
+    return done('failed', stale, REDISCOVERY_FAILED_NOTE);
+  }
+  // A home page that read gives its render back (the day's budget counts walled renders only).
+  if (gate.known && walk.kind !== 'home-failed') releaseRender(homeKey.host, homeKey.shape, reservedAt, now());
+  if (walk.kind === 'stopped') return done('failed', stale, REDISCOVERY_FAILED_NOTE);
+  if (walk.kind === 'home-failed') return done('home-walled', stale, homeFailedNote(walk.home));
+  if (walk.kind === 'not-found') return done('not-found', stale, notFoundNote(Boolean(searchTermOf(asked.href))));
+  const found = walk.result;
+  const same = sameAsStale(opts.url, walk.url);
+  const rediscovered: Rediscovered = {
+    staleUrl: opts.url,
+    url: walk.url,
+    how: walk.how,
+    sameAsStale: same,
+    fetchStatus: found?.fetchStatus ?? stale.fetchStatus,
+  };
+  // A page found that walled is a render of its key like any other: counted against
+  // that key's day when it walled before (no new learned state is written for it).
+  if (found && walled.has(found)) {
+    const fk = wallKeyOf(walk.url);
+    const fg = fk ? gateFor(walk.url, now(), rules, fingerprintKey(rules)) : undefined;
+    if (fk && fg?.kind === 'open' && fg.known && !fg.corrupt) reserveRender(fk.host, fk.shape, now(), budgets.attemptsPerKeyPerDay);
+  }
+  const why = staleWhy(stale);
+  if (same) return done('same-as-stale', { ...stale, rediscovered }, sameAsStaleNote(walk.how, why));
+  if (!found || found.fetchStatus !== 'ok' || failedForRediscovery(found)) {
+    return done('found', { ...stale, rediscovered }, foundFailedNote(walk.how, why));
+  }
+  const kept = saveRemap(opts.url, walk.url, walk.how, now());
+  return done('found', { ...found, rediscovered }, foundNote(walk.how, why, kept));
+}
+
+/**
+ * The browser half of rediscover: the home page in the session's own read context (no
+ * jar write-back: nothing a rediscovery saw is kept), then the search box or the best
+ * link, in that one tab. Throws on a browser failure; rediscover turns that into a note.
+ */
+async function walkFromHome(opts: FetchOptions, session: string, home: string, pauseMs: number, sleep: (ms: number) => Promise<void>): Promise<Walk> {
+  const file = sessionFilePath(session);
+  const state: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+  // The same scoping a session read has (DEC-2026-07-29): never replayed off its own site.
+  if (!sessionAllowsUrl(state, home) || !guardOutbound(home, secretInventory()).ok) return { kind: 'not-found' };
+  const opened = await openSessionContext(session, file);
+  let stopGuard: StopGuard | undefined;
+  try {
+    const page = await opened.context.newPage();
+    const hops: HopStop = {
+      judge: (hop) => {
+        if (!wallKeyOf(hop.href)) return undefined;
+        const set = loadRuleSet();
+        const g = gateFor(hop.href, Date.now(), set, fingerprintKey(set));
+        return g.kind === 'open' ? undefined : redirectStoppedResult(opts, g);
+      },
+    };
+    const hopWatch = await watchHops(page, hops);
+    if (anyStopped(Date.now(), loadRuleSet())) stopGuard = await guardRender(page, home);
+    // The last main-frame document answer, for the page the search box leads to.
+    let nav: Response | undefined;
+    page.on('response', (resp) => {
+      if (resp.request().isNavigationRequest() && resp.frame() === page.mainFrame()) nav = resp;
+    });
+    const read = async (asked: string): Promise<FetchResult | undefined> => {
+      if (hopWatch.hit()) return undefined;
+      await page.waitForLoadState('domcontentloaded', { timeout: FETCH_TIMEOUT_MS }).catch(() => {});
+      await page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => {});
+      await dismissConsent(page);
+      const html = await page.content();
+      if (hopWatch.hit()) return undefined;
+      const at = canonicalUrl(page.url());
+      return pageResult(html, nav?.status() ?? 0, nav?.headers() ?? {}, asked, at, { ...opts, url: asked, session }, undefined, at).result;
+    };
+    await pace();
+    await page.goto(home, { waitUntil: 'commit', timeout: FETCH_TIMEOUT_MS });
+    const homeRead = await read(home);
+    if (!homeRead) return { kind: 'stopped' };
+    if (walled.has(homeRead) || homeRead.fetchStatus !== 'ok') return { kind: 'home-failed', home: homeRead };
+    const search = searchTermOf(opts.url);
+    await sleep(pauseMs);
+    if (search) {
+      const box = await findSearchBox(page, search.param);
+      if (!box) return { kind: 'not-found' };
+      await box.click({ timeout: 5_000 });
+      await box.fill('');
+      // Typed a key at a time, as a person types: a site's search box may listen for keys (autocomplete).
+      await box.pressSequentially(search.term.slice(0, 200), { delay: 40 });
+      const from = page.url();
+      const left = page.waitForURL((u) => u.href !== from, { waitUntil: 'commit', timeout: SEARCH_SUBMIT_MS }).then(() => true, () => false);
+      await box.press('Enter');
+      if (!(await left)) return { kind: 'not-found' };
+      const url = canonicalUrl(page.url());
+      if (hopWatch.hit()) return { kind: 'stopped' };
+      if (!sameSite(opts.url, url)) return { kind: 'not-found' };
+      const result = await read(url);
+      if (!result) return { kind: 'stopped' };
+      return { kind: 'found', url, how: 'search-box', result };
+    }
+    const links = await page.$$eval('a[href]', (as) =>
+      as.slice(0, 2000).map((a) => ({ href: (a as HTMLAnchorElement).href, text: (a.textContent ?? '').trim().slice(0, 200) })),
+    );
+    const best = bestLink(opts.url, home, links);
+    if (!best) return { kind: 'not-found' };
+    const url = canonicalUrl(best);
+    // The link IS the URL the caller had: that read just failed, so it is not sent again.
+    if (sameAsStale(opts.url, url)) return { kind: 'found', url, how: 'link' };
+    if (!guardOutbound(url, secretInventory()).ok) return { kind: 'not-found' };
+    await page.goto(url, { waitUntil: 'commit', timeout: FETCH_TIMEOUT_MS, referer: home });
+    const result = await read(url);
+    if (!result) return { kind: 'stopped' };
+    return { kind: 'found', url, how: 'link', result };
+  } finally {
+    await stopGuard?.quiet().catch(() => {});
+    await opened.close();
+  }
+}
+
+/** The home page's search input a person would use, or undefined. */
+async function findSearchBox(page: Page, param: string) {
+  const named = /^[\w.-]{1,40}$/.test(param) ? [`input[name="${param}"]`] : [];
+  for (const sel of [...named, ...SEARCH_INPUTS]) {
+    const box = page.locator(sel).filter({ visible: true }).first();
+    if ((await box.count().catch(() => 0)) > 0) return box;
+  }
+  return undefined;
+}
+
+/** What the stale read answered, in server words: an HTTP status or "a bot wall". */
+function staleWhy(r: FetchResult): string {
+  const status = answered.get(r);
+  if (walled.has(r)) return status ? `HTTP ${status} with a bot wall` : 'a bot wall';
+  return status && status !== 200 ? `HTTP ${status}` : 'a not-found page';
+}
+
+const HOW_TEXT: Record<RediscoveredHow, string> = {
+  'search-box': "typed the search term into the site's own search box",
+  link: "followed the home page's link that best matches the URL's words",
+};
+
+function foundNote(how: RediscoveredHow, why: string, kept: boolean): string {
+  return (
+    `the URL you passed answered ${why}. web_fetch started on the site's home page in the same session, ${HOW_TEXT[how]}, ` +
+    'and this is the page it found, at rediscovered.url (inside the untrusted fence). Update wherever you stored the old ' +
+    'URL (a skill, an index, a data file) to rediscovered.url.' +
+    (kept ? ' Until then web_fetch maps the old URL there itself.' : '')
+  );
+}
+
+function foundFailedNote(how: RediscoveredHow, why: string): string {
+  return (
+    `the URL you passed answered ${why}. web_fetch started on the site's home page in the same session and ${HOW_TEXT[how]}; ` +
+    'the page it found, rediscovered.url (inside the untrusted fence), did not read either (rediscovered.fetchStatus), so ' +
+    'nothing was remapped. Do not change the stored URL on this alone.'
+  );
+}
+
+function sameAsStaleNote(how: RediscoveredHow, why: string): string {
+  return (
+    `the URL you passed answered ${why}. web_fetch started on the site's home page in the same session and ${HOW_TEXT[how]}, ` +
+    'and that led back to the same URL form you passed. The URL is correct: the failure is the site turning this ' +
+    'session away (a wall), not a stale link. Do not change the stored URL; nothing was remapped, and this host and kind ' +
+    'of path get no further rediscovery for a day.'
+  );
+}
+
+function notFoundNote(search: boolean): string {
+  return search
+    ? "web_fetch opened the site's home page in the same session to find this page again, and found no search box it " +
+        'could use; nothing changed.'
+    : "web_fetch opened the site's home page in the same session to find this page again, and no link on it matched the " +
+        "URL's words closely enough; nothing changed.";
+}
+
+function homeFailedNote(home: FetchResult): string {
+  return (
+    `web_fetch opened the site's home page in the same session to find this page again, and the home page did not read ` +
+    `either (${walled.has(home) ? 'a bot wall' : home.fetchStatus}), so no rediscovery was tried: the whole site is turning ` +
+    'this session away, not one stale link. Do not change the stored URL; this host gets no further rediscovery for a day.'
+  );
+}
+
+const HOME_HELD_NOTE =
+  "no rediscovery from the site's home page was tried: web_fetch is holding that host's home page (a bot wall it " +
+  'stopped for, rests, or has spent the day\'s renders on), and rediscovery never goes around that.';
+
+const REDISCOVERY_FAILED_NOTE =
+  "web_fetch tried to find this page again from the site's home page and the walk did not finish (the browser failed, " +
+  'the call was cancelled, or the site sent it somewhere web_fetch stopped for); nothing changed.';
+
+function heldNote(at: number, until: number, outcome: TryOutcome): string {
+  const last: Record<TryOutcome, string> = {
+    found: 'found the page at another address',
+    'same-as-stale': 'led back to the same URL form, so the URL is correct and the failure is a wall',
+    'not-found': 'found nothing',
+    'home-walled': 'found the home page walled too',
+    failed: 'did not finish',
+  };
+  return (
+    `a rediscovery of this kind of URL from the site's home page ran at ${new Date(at).toISOString()} and ${last[outcome]}; ` +
+    `the next is allowed after ${new Date(until).toISOString()}.`
+  );
+}
+
+/**
  * Render + extract, getting past a bot wall with the human's help. Never throws
  * into the caller — failures come back as a FetchResult with an error and a
  * best-effort fetchStatus.
@@ -193,7 +575,7 @@ const SOLVE_PERMISSION_HINT =
  * most of all) dropped the source. 'blocked' is kept for a wall no window can open
  * for (no display) and for refusals.
  */
-export async function fetchUrl(
+async function fetchAsked(
   opts: FetchOptions,
   ctx?: ToolContext,
   // Replaces opening the window, so the solved-then-still-walled path is testable
@@ -872,6 +1254,8 @@ interface WallMeta {
   cfMitigated?: boolean;
 }
 const wallMeta = new WeakMap<FetchResult, WallMeta>();
+/** The main-frame HTTP status a rendered page answered with, beside the result as wallMeta is: rediscovery follows a 403, 404 or 410 (fetchUrl). */
+const answered = new WeakMap<FetchResult, number>();
 
 /** How long a fetch waits on a window it opened before returning "a window is waiting". */
 export const WALL_WAIT_MS = 90_000;
@@ -1154,6 +1538,8 @@ function withNote(r: FetchResult, note: string): FetchResult {
   if (walled.has(r)) walled.add(out);
   const meta = wallMeta.get(r);
   if (meta) wallMeta.set(out, meta);
+  const status = answered.get(r);
+  if (status !== undefined) answered.set(out, status);
   return out;
 }
 
@@ -1704,6 +2090,7 @@ function pageResult(
         : 'next to no readable text came back: a site error page, or a page that never filled in. ' +
           'Not a bot wall; retry later, or treat the source as unavailable';
   }
+  if (status) answered.set(result, status);
   // A 5xx that is no wall was renamed 'blocked' just above: classified as what it was.
   const cls = classifyWall({ status, headers, html, fetchStatus: serverError ? 'ok' : classified, url: readAt });
   if (cls) {
@@ -2158,7 +2545,12 @@ const definition: Tool = {
     'fetchStatus:"unreachable" means the network, DNS or host failed before any site answered: not a wall, retry later. ' +
     'fetchStatus:"error-page" means the site answered with an error (HTTP 4xx) or next to no readable text: not a wall; ' +
     'do not cite it as the page. fetchStatus:"internal-error" means web_fetch itself failed on a page the site ' +
-    'served: not a wall, the site refused nothing; report it.',
+    'served: not a wall, the site refused nothing; report it. ' +
+    'A session read of a non-root URL that answers 403/404/410 or a wall is looked for again from the site\'s home page ' +
+    '(its search box for a search URL, else its best-matching link; local only, at most once per host and kind of path per ' +
+    'cooldown): the result then carries `rediscovered` {staleUrl, url, how, sameAsStale, fetchStatus}. Update wherever you ' +
+    'stored the old URL (skill, index, data file) to rediscovered.url; until then web_fetch maps it there itself ' +
+    '(rediscovered.remapped). sameAsStale:true means the URL is correct and the failure is a wall: do not change it.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -2234,7 +2626,7 @@ const definition: Tool = {
  * Pure — no browser, no network — so the T1 tier exercises it directly.
  */
 export function frameFetchResult(result: FetchResult): string {
-  const { text, citation, cms, links, references, errorDetail, ...envelope } = result;
+  const { text, citation, cms, links, references, errorDetail, rediscovered, ...envelope } = result;
   const pageDerived: Record<string, unknown> = { cms, text, citation };
   // links/references are absent unless links:true was asked for; keep them that
   // way rather than inventing empty arrays the caller did not request.
@@ -2243,6 +2635,8 @@ export function frameFetchResult(result: FetchResult): string {
   // Same rule, same reason: absent on the success path, so a result that has no
   // captured failure text does not grow an empty field announcing one.
   if (errorDetail !== undefined) pageDerived.errorDetail = errorDetail;
+  // Its `url` was chosen by the site's own page (a search box's target, a link's href).
+  if (rediscovered !== undefined) pageDerived.rediscovered = rediscovered;
   return (
     `${JSON.stringify(envelope, null, 2)}\n` +
     wrapUntrusted(JSON.stringify(pageDerived, null, 2), result.url)
