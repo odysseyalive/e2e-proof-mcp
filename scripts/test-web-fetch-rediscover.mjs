@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // T1 acceptance — rediscovery (the user, 2026-12-16): a session read of a non-root URL
-// that comes back 403/404/410 or walled starts on the site's home page, finds the page
-// again (search box, or the best link), says so in the result, and remaps the stale URL.
+// that comes back 403/404/410, an error page or walled starts on the site's home page,
+// finds the page again (search box, or the best link), says so in the result, and remaps
+// the stale URL. A caller whose read loaded but is the wrong page asks for the same walk
+// with rediscover:true (i4).
 //
 // Every page here is a local 127.0.0.1 fixture: no live site is ever reached. The pure
 // parts run browser-free; the walks need a real chrome and run only with
@@ -251,6 +253,96 @@ test('rediscovery walks (local fixtures only)', { skip: !BROWSER_TESTS && 'set P
     assert.equal(r2.rediscovered, undefined);
     assert.match(r2.note, /rediscovery never goes around that/);
     assert.deepEqual(s2.hits, ['/old/thing'], 'nothing but the read that was asked');
+  });
+
+  // i4, Francis's eBay deal scouts, 2026-12-16: one session read came back 'ok' with
+  // no listings (the wrong page), the next 'error-page'; neither walked from the home page.
+  await t.test('an error page (next to no readable text) starts a rediscovery by itself', async (st) => {
+    const s = await site(st, (p) => {
+      if (p === '/') return [200, HOME('', '<a href="/about">About us</a> <a href="/guides/sprocket-guide">Sprocket guide</a>')];
+      if (p === '/guides/sprocket-guide') return [200, PAGE('Sprocket guide')];
+      if (p === '/old/sprocket-guide') return [200, '<html><head><title>Shop</title></head><body><div id="app"></div></body></html>'];
+      return [404, NOT_FOUND];
+    });
+    const r = await fetchUrl({ url: `${s.base}/old/sprocket-guide`, session: 'shop' }, ctx, undefined, seams);
+    assert.equal(r.fetchStatus, 'ok', r.note);
+    assert.equal(r.rediscovered.how, 'link');
+    assert.equal(r.rediscovered.url, `${s.base}/guides/sprocket-guide`);
+    assert.match(r.note, /answered a page with next to no readable text \(an error page\)/);
+    assert.match(r.text, /Sprocket guide ordinary page text/);
+    assert.equal(RD.remapFor(`${s.base}/old/sprocket-guide`, Date.now()).url, `${s.base}/guides/sprocket-guide`);
+  });
+
+  await t.test('rediscover:true on an ok page that is the wrong page: found by the best link, read, and remapped', async (st) => {
+    const s = await site(st, (p) => {
+      if (p === '/') return [200, HOME('', '<a href="/about">About us</a> <a href="/deals/gadget-deals">Gadget deals</a>')];
+      if (p === '/deals/gadget-deals') return [200, PAGE('Gadget deals listing')];
+      if (p.startsWith('/old/')) return [200, PAGE('Something else entirely')];
+      return [404, NOT_FOUND];
+    });
+    const stale = `${s.base}/old/gadget-deals`;
+    // Read as asked, it is 'ok': only the caller can tell it is the wrong page.
+    const plain = await fetchUrl({ url: stale, session: 'shop' }, ctx, undefined, seams);
+    assert.equal(plain.fetchStatus, 'ok');
+    assert.equal(plain.rediscovered, undefined);
+    assert.equal(s.hits.filter((h) => h === '/').length, 0, 'no walk without the flag');
+    const r = await fetchUrl({ url: stale, session: 'shop', rediscover: true }, ctx, undefined, seams);
+    assert.equal(r.fetchStatus, 'ok');
+    assert.equal(r.rediscovered.how, 'link');
+    assert.equal(r.rediscovered.sameAsStale, false);
+    assert.equal(r.rediscovered.url, `${s.base}/deals/gadget-deals`);
+    assert.match(r.text, /Gadget deals listing ordinary page text/);
+    assert.match(r.note, /a page you marked as not the one you wanted \(rediscover:true\)/);
+    assert.match(r.note, /Update wherever you stored the old URL/);
+    assert.equal(s.hits.filter((h) => h === '/').length, 1, 'one home page');
+    // Remapped: the next plain fetch of the old URL reads the new one.
+    const again = await fetchUrl({ url: stale, session: 'shop' }, ctx, undefined, seams);
+    assert.equal(again.rediscovered.remapped, true);
+    assert.match(again.text, /Gadget deals listing/);
+    // The hold: another forced walk of the same host and kind of path inside the cooldown walks nothing.
+    const homes = s.hits.filter((h) => h === '/').length;
+    const held = await fetchUrl({ url: `${s.base}/old/other-thing`, session: 'shop', rediscover: true }, ctx, undefined, seams);
+    assert.equal(held.rediscovered, undefined);
+    assert.match(held.note, /a rediscovery of this kind of URL from the site's home page ran at .* and found the page at another address/);
+    assert.equal(s.hits.filter((h) => h === '/').length, homes, 'no second home page');
+    // rediscover:true on a remapped URL: the remap led to the wrong page, so it goes.
+    assert.equal(RD.remapFor(stale, Date.now()).url, `${s.base}/deals/gadget-deals`);
+    const dropped = await fetchUrl({ url: stale, session: 'shop', rediscover: true }, ctx, undefined, seams);
+    assert.equal(dropped.rediscovered, undefined, 'held, so no walk');
+    assert.equal(RD.remapFor(stale, Date.now()), undefined, 'the remap is dropped');
+  });
+
+  await t.test('rediscover:true on a search page with no listings: found through the home page\'s search box', async (st) => {
+    const s = await site(st, (p, q) => {
+      if (p === '/') return [200, HOME('<form action="/results" method="get"><input type="search" name="q" aria-label="Search"><button>Go</button></form>')];
+      if (p === '/results') return [200, PAGE(`Listings for ${q.get('q')}`)];
+      if (p === '/browse') return [200, PAGE('Featured categories')];
+      return [404, NOT_FOUND];
+    });
+    const r = await fetchUrl({ url: `${s.base}/browse?kw=brass+lamp`, session: 'shop', rediscover: true }, ctx, undefined, seams);
+    assert.equal(r.fetchStatus, 'ok');
+    assert.equal(r.rediscovered.how, 'search-box');
+    assert.equal(r.rediscovered.url, `${s.base}/results?q=brass+lamp`);
+    assert.match(r.text, /Listings for brass lamp/);
+  });
+
+  await t.test('rediscover:true never goes around a hold: a held home page, no session, no stdio trust', async (st) => {
+    const s = await site(st, (p) => (p === '/' ? [200, HOME('', '<a href="/new/widget-list">Widget list</a>')] : [200, PAGE('Wrong page')]));
+    const host = new URL(s.base).host;
+    const rules = WR.loadRuleSet();
+    WL.setExhausted(host, '/', Date.now(), WL.fingerprintKey(rules), 'fingerprint', 'attempts-spent');
+    const r = await fetchUrl({ url: `${s.base}/old/widget-list`, session: 'shop', rediscover: true }, ctx, undefined, seams);
+    assert.equal(r.rediscovered, undefined);
+    assert.match(r.note, /rediscovery never goes around that/);
+    assert.deepEqual(s.hits, ['/old/widget-list'], 'nothing but the read that was asked');
+    const s2 = await site(st, (p) => (p === '/' ? [200, HOME('', '<a href="/new/widget-list">Widget list</a>')] : [200, PAGE('Wrong page')]));
+    const noSession = await fetchUrl({ url: `${s2.base}/old/widget-list`, rediscover: true }, ctx, undefined, seams);
+    assert.equal(noSession.rediscovered, undefined);
+    assert.match(noSession.note, /pass session:"name"/);
+    const cloud = await fetchUrl({ url: `${s2.base}/old/widget-list`, session: 'shop', rediscover: true }, { trust: 'cloud' }, undefined, seams);
+    assert.equal(cloud.rediscovered, undefined);
+    assert.match(cloud.note, /local \(stdio\) server only/);
+    assert.equal(s2.hits.filter((h) => h === '/').length, 0, 'no home page either time');
   });
 
   await t.test('no session and no saved clearance: no rediscovery; nor for a caller with no stdio trust', async (st) => {

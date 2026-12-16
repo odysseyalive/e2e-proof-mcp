@@ -171,7 +171,7 @@
         },
         {
           "id": "web-fetch.rediscover",
-          "title": "Rediscover a moved page from the home page; remap the stale URL",
+          "title": "Rediscover a moved or wrong page from the home page (a failed read, an error page, or rediscover:true); remap the stale URL",
           "status": "working",
           "tests": [
             {

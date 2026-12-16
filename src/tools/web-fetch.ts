@@ -180,6 +180,14 @@ export interface FetchOptions {
    * enumerate a site's own pages (archives, indexes, tables of contents).
    */
   linkScope?: LinkScope;
+  /**
+   * The caller read this URL and the page loaded but is not the page it wanted (only
+   * the caller can tell an 'ok' page with no listings from the right one): find it
+   * again from the site's home page, as a failed session read is (fetchUrl). The same
+   * rediscovery with the same holds, budgets, wall gate, session rule and local-only
+   * rule; it only widens what may start one to an 'ok' read.
+   */
+  rediscover?: boolean;
 }
 
 /**
@@ -198,9 +206,10 @@ const SOLVE_PERMISSION_HINT =
  * address, said in a note and in `rediscovered.remapped`; a remap whose new address
  * fails too is dropped, so the next fetch reads the URL as asked.
  *
- * After: a session read of a non-root URL that came back 403, 404, 410 or walled
- * gets one rediscovery from the site's home page (rediscover). Local (stdio) only, as
- * the window is: the store is this machine's.
+ * After: a session read of a non-root URL that came back 403, 404, 410, an error
+ * page or walled gets one rediscovery from the site's home page (rediscover); with
+ * `rediscover: true` an 'ok' read gets one too, the caller having said it is the wrong
+ * page. Local (stdio) only, as the window is: the store is this machine's.
  */
 export async function fetchUrl(
   opts: FetchOptions,
@@ -210,7 +219,14 @@ export async function fetchUrl(
 ): Promise<FetchResult> {
   const now = () => seams.now ?? Date.now();
   const local = ctx?.trust === 'stdio';
-  const mapped = local ? remapFor(opts.url, now()) : undefined;
+  const forced = opts.rediscover === true;
+  let mapped = local ? remapFor(opts.url, now()) : undefined;
+  // The caller says the page it got is the wrong one: a remap led it there, so the
+  // remap goes and the URL is read as passed, then rediscovered (below).
+  if (mapped && forced) {
+    dropRemap(mapped.key, now());
+    mapped = undefined;
+  }
   if (mapped) {
     const r = await fetchAsked({ ...opts, url: mapped.url }, ctx, openWindow, seams);
     const rediscovered: Rediscovered = {
@@ -228,10 +244,23 @@ export async function fetchUrl(
     return withNote({ ...r, rediscovered }, remapNote(mapped.at));
   }
   const r = await fetchAsked(opts, ctx, openWindow, seams);
-  if (!local || !failedForRediscovery(r)) return r;
+  const wanted = failedForRediscovery(r) || (forced && r.fetchStatus === 'ok' && !r.error);
+  if (!wanted) return forced ? withNote(r, FORCED_NOT_TRIED_NOTE) : r;
+  if (!local) return forced ? withNote(r, FORCED_LOCAL_ONLY_NOTE) : r;
   const session = opts.session ?? savedClearance(opts.url);
-  return session ? rediscover(opts, session, r, ctx, seams) : r;
+  if (!session) return forced ? withNote(r, FORCED_NO_SESSION_NOTE) : r;
+  return rediscover(opts, session, r, ctx, seams, forced && r.fetchStatus === 'ok');
 }
+
+const FORCED_NOT_TRIED_NOTE =
+  'rediscover:true was set, and no rediscovery was tried: it starts from a page that read (fetchStatus "ok") or a ' +
+  'failure rediscovery follows (403/404/410, an error page, a wall), and this read was neither (see fetchStatus): a held ' +
+  'wall, a window waiting on the human, a login, a rate limit, a server error and an unreachable host are never ' +
+  'gone around.';
+const FORCED_LOCAL_ONLY_NOTE = 'rediscover:true was set, and no rediscovery was tried: it runs on the local (stdio) server only.';
+const FORCED_NO_SESSION_NOTE =
+  'rediscover:true was set, and no rediscovery was tried: it walks the site in a saved session, so pass session:"name" ' +
+  '(a session_login capture) or have a saved wall-<host> clearance for this host.';
 
 /** Said on a result read at a remapped address. Server text and a date only: the address itself is in `rediscovered`, inside the quarantine. */
 function remapNote(at: number): string {
@@ -248,14 +277,17 @@ const REMAP_FAILED_NOTE =
 
 /**
  * A result a rediscovery may follow: the site answered HTTP 403, 404 or 410, called it
- * not found, or walled it. Never one the learned wall state decided (nothing was sent,
- * and a held host stays held), a window waiting on the human, a login, or a host that
- * did not answer.
+ * not found, served an error page ('error-page': a 4xx, or next to no readable text, as
+ * a wrong page left over from a moved one can be), or walled it. Never one the learned
+ * wall state decided (nothing was sent, and a held host stays held), a window waiting
+ * on the human, a login, a rate limit (more requests are the one thing it asks us not
+ * to send), or a host that did not answer.
  */
 function failedForRediscovery(r: FetchResult): boolean {
   if (r.wallState || r.fetchStatus === 'awaiting-human' || r.fetchStatus === 'login-wall' || r.fetchStatus === 'unreachable') return false;
   const status = answered.get(r);
-  return walled.has(r) || r.fetchStatus === '404' || status === 403 || status === 404 || status === 410;
+  if (status === 429 || wallMeta.get(r)?.cls === 'rate-limit') return false;
+  return walled.has(r) || r.fetchStatus === '404' || r.fetchStatus === 'error-page' || status === 403 || status === 404 || status === 410;
 }
 
 /** The saved `wall-<host>` clearance a plain fetch of this URL reads with, when there is one. */
@@ -304,8 +336,18 @@ type Walk =
  * is watched (watchHops) and every request to a stopped key blocked (guardRender); and
  * each render waits minIntervalMs after the last one. It records no wall: a session
  * read keeps no learned state (D1), and the hold is its own.
+ *
+ * `wrongPage`: the stale read was 'ok' and the caller said, with `rediscover: true`, it
+ * is not the page it wanted. Only the notes differ: everything above holds as it is.
  */
-async function rediscover(opts: FetchOptions, session: string, stale: FetchResult, ctx: ToolContext | undefined, seams: WallSeams): Promise<FetchResult> {
+async function rediscover(
+  opts: FetchOptions,
+  session: string,
+  stale: FetchResult,
+  ctx: ToolContext | undefined,
+  seams: WallSeams,
+  wrongPage = false,
+): Promise<FetchResult> {
   const now = () => seams.now ?? Date.now();
   let asked: URL;
   try {
@@ -372,8 +414,11 @@ async function rediscover(opts: FetchOptions, session: string, stale: FetchResul
     const fg = fk ? gateFor(walk.url, now(), rules, fingerprintKey(rules)) : undefined;
     if (fk && fg?.kind === 'open' && fg.known && !fg.corrupt) reserveRender(fk.host, fk.shape, now(), budgets.attemptsPerKeyPerDay);
   }
-  const why = staleWhy(stale);
-  if (same) return done('same-as-stale', { ...stale, rediscovered }, sameAsStaleNote(walk.how, why));
+  const why = wrongPage ? WRONG_PAGE_WHY : staleWhy(stale);
+  if (same) {
+    const note = wrongPage || !(walled.has(stale) || answered.get(stale) === 403) ? sameNotWallNote(walk.how, why) : sameAsStaleNote(walk.how, why);
+    return done('same-as-stale', { ...stale, rediscovered }, note);
+  }
   if (!found || found.fetchStatus !== 'ok' || failedForRediscovery(found)) {
     return done('found', { ...stale, rediscovered }, foundFailedNote(walk.how, why));
   }
@@ -478,7 +523,21 @@ async function findSearchBox(page: Page, param: string) {
 function staleWhy(r: FetchResult): string {
   const status = answered.get(r);
   if (walled.has(r)) return status ? `HTTP ${status} with a bot wall` : 'a bot wall';
-  return status && status !== 200 ? `HTTP ${status}` : 'a not-found page';
+  if (status && status !== 200) return `HTTP ${status}`;
+  return r.fetchStatus === 'error-page' ? 'a page with next to no readable text (an error page)' : 'a not-found page';
+}
+
+/** staleWhy for an 'ok' read the caller marked with rediscover:true. */
+const WRONG_PAGE_WHY = 'a page you marked as not the one you wanted (rediscover:true)';
+
+/** The walk led back to the URL passed, and the stale read was no wall: the site itself still sends a person there. */
+function sameNotWallNote(how: RediscoveredHow, why: string): string {
+  return (
+    `the URL you passed answered ${why}. web_fetch started on the site's home page in the same session and ${HOW_TEXT[how]}, ` +
+    'and that led back to the same URL form you passed: it is the address the site itself uses for this page. Do not ' +
+    'change the stored URL on this alone; nothing was remapped, and this host and kind of path get no further ' +
+    'rediscovery for a day.'
+  );
 }
 
 const HOW_TEXT: Record<RediscoveredHow, string> = {
@@ -2546,11 +2605,13 @@ const definition: Tool = {
     'fetchStatus:"error-page" means the site answered with an error (HTTP 4xx) or next to no readable text: not a wall; ' +
     'do not cite it as the page. fetchStatus:"internal-error" means web_fetch itself failed on a page the site ' +
     'served: not a wall, the site refused nothing; report it. ' +
-    'A session read of a non-root URL that answers 403/404/410 or a wall is looked for again from the site\'s home page ' +
+    'A session read of a non-root URL that answers 403/404/410, an error page or a wall is looked for again from the site\'s home page ' +
     '(its search box for a search URL, else its best-matching link; local only, at most once per host and kind of path per ' +
     'cooldown): the result then carries `rediscovered` {staleUrl, url, how, sameAsStale, fetchStatus}. Update wherever you ' +
     'stored the old URL (skill, index, data file) to rediscovered.url; until then web_fetch maps it there itself ' +
-    '(rediscovered.remapped). sameAsStale:true means the URL is correct and the failure is a wall: do not change it.',
+    '(rediscovered.remapped). sameAsStale:true means the URL is correct and the failure is a wall: do not change it. ' +
+    'When a page loads but is not the page you wanted (a search with no listings, a page about something else), ' +
+    'fetch it again with rediscover:true and the same session: the same rediscovery runs, with the same limits.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -2576,6 +2637,14 @@ const definition: Tool = {
         description:
           'Which links to return when links:true. "outbound" (default) = research leads leaving the host. ' +
           '"same-origin" = the site\'s own pages, for enumerating an archive, index or table of contents. "all" = both.',
+      },
+      rediscover: {
+        type: 'boolean',
+        description:
+          'Set true when this URL loaded but is not the page you wanted (only you can tell an ok page with no listings ' +
+          'from the right one). web_fetch then looks for the page again from the site\'s home page in the session, as it ' +
+          'does for a 403/404/410, error page or wall, with the same once-per-cooldown hold and wall limits; a remap the ' +
+          'URL had is dropped first. Needs session (or a saved wall-<host> clearance); local only. Default false.',
       },
     },
     required: ['url'],
@@ -2655,6 +2724,7 @@ async function handler(args: Record<string, unknown>, ctx?: ToolContext): Promis
     quality: args.quality === 'research' ? 'research' : 'fast',
     session: args.session ? String(args.session) : undefined,
     linkScope: scope === 'same-origin' || scope === 'all' ? scope : 'outbound',
+    rediscover: args.rediscover === true,
   }, ctx);
   // Provenance framing (DEC-2026-07-29): every page-derived field is quarantined
   // with its warning in the opening delimiter, adjacent to the content it is
