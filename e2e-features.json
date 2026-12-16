@@ -132,7 +132,8 @@
         "src/render-lane.ts",
         "src/cache.ts",
         "src/tools/walls.ts",
-        "src/walls-cli.ts"
+        "src/walls-cli.ts",
+        "src/rediscover.ts"
       ],
       "features": [
         {
@@ -165,6 +166,17 @@
             {
               "runner": "node",
               "file": "scripts/test-web-fetch-wall.mjs"
+            }
+          ]
+        },
+        {
+          "id": "web-fetch.rediscover",
+          "title": "Rediscover a moved page from the home page; remap the stale URL",
+          "status": "working",
+          "tests": [
+            {
+              "runner": "node",
+              "file": "scripts/test-web-fetch-rediscover.mjs"
             }
           ]
         },
