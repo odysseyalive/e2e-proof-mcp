@@ -62,6 +62,7 @@ import {
 } from '../lifetime.js';
 import { PLATFORM, snapshot, type ProcInfo } from '../proctable.js';
 import {
+  NO_FORCED_EXTENSIONS_ARG,
   STEALTH_LAUNCH,
   STEALTH_INIT,
   stealthContextOptions,
@@ -714,6 +715,8 @@ export function attachChromeArgs(profileDir: string, port: number, url: string, 
     `--remote-debugging-port=${port}`,
     '--no-first-run',
     '--no-default-browser-check',
+    // No policy-forced extension installs, so no onboarding tabs beside the login (stealth.ts).
+    NO_FORCED_EXTENSIONS_ARG,
     '--new-window',
     url,
     ...also,

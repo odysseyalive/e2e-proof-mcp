@@ -383,6 +383,30 @@ export const SCREEN = { width: 1920, height: 1080 };
 export const WINDOW = { width: 1920, height: 1050 };
 
 /**
+ * Stop a host's policy-forced Web Store extensions from installing in a profile
+ * this server starts. A host policy (ExtensionInstallForcelist) installs them
+ * into EVERY fresh profile, and each one's first run opens its own onboarding
+ * tab (Grammarly sign-up, Bing Rewards welcome, claude.ai/oauth/authorize) in
+ * front of the login window (reported 2026-12-15, ten login windows in a row).
+ * Policy outranks every switch that might turn that off, and the policy is the
+ * user's own to keep, so the install is stopped at its source: the Web Store
+ * update host does not resolve. Not web-visible, and no page loads from it.
+ *
+ * MEASURED 2026-12-15, google-chrome-stable --headless=new, fresh profile,
+ * 16 forced extensions, 25s: no flag → 20 installed, 3 onboarding pages;
+ * --apps-gallery-update-url=<dead> → 19 installed, 3 pages (no effect);
+ * this rule → 4 installed (the wrapper's unpacked --load-extension ones and a
+ * component), no onboarding page. Playwright's own default --disable-extensions
+ * already gives 0, so only the launches without it need this: the attach /
+ * solve_challenge spawn and browser_* (upstreamLaunch).
+ *
+ * An extension a profile already holds stays installed; it only stops updating.
+ * One --host-resolver-rules wins per launch, so a launch with rules of its own
+ * (the identity rung's MAP *) must not add this beside them.
+ */
+export const NO_FORCED_EXTENSIONS_ARG = '--host-resolver-rules=MAP clients2.google.com ~NOTFOUND';
+
+/**
  * Launch args reused by every launch: strip the automation tell, size the window
  * and screen (SCREEN above), and load mixed content (an https dev page pulling
  * http assets) the way a "Chrome (dev)" launcher with

@@ -23,6 +23,7 @@ import { upstreamConfig, upstreamLaunch } from '../dist/upstream.js';
 import {
   detectUsableGpu,
   GPU_ARGS,
+  NO_FORCED_EXTENSIONS_ARG,
   setGpuProbe,
   STEALTH_ARGS,
   STEALTH_INIT,
@@ -131,8 +132,14 @@ function withGpu(value, probe, fn, name = 'E2E_PROOF_MCP_GPU') {
 }
 
 /** The args each launch site would launch with right now. */
+// browser_* alone leads with NO_FORCED_EXTENSIONS_ARG (it keeps extensions on); the rest is the shared set.
+const upstreamArgs = () => {
+  const [first, ...rest] = upstreamLaunch().launchOptions.args;
+  assert.equal(first, NO_FORCED_EXTENSIONS_ARG, 'browser_* blocks policy-forced extension installs');
+  return rest;
+};
 const launchArgs = () => ({
-  'upstreamLaunch (browser_*)': upstreamLaunch().launchOptions.args,
+  'upstreamLaunch (browser_*)': upstreamArgs(),
   'STEALTH_LAUNCH spread (web_fetch, session_*, movie_*)': { ...STEALTH_LAUNCH }.args,
   'stealthArgs()': stealthArgs(),
 });

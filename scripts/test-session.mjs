@@ -576,6 +576,8 @@ test('attachChromeArgs: attach never launches Chrome with debugging port 0', asy
   assert.ok(args.includes('--remote-debugging-port=40123'));
   assert.ok(!args.includes('--remote-debugging-port=0'));
   assert.equal(args.at(-1), 'https://chatgpt.com/auth/login');
+  // A host's policy-forced extensions must not install and open onboarding tabs beside the login.
+  assert.ok(args.includes('--host-resolver-rules=MAP clients2.google.com ~NOTFOUND'));
   assert.throws(() => attachChromeArgs('/tmp/pwmcp-attach-x', 0, 'https://x.test/'), /port 0/);
 });
 

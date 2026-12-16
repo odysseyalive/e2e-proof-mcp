@@ -62,6 +62,7 @@ import {
   BROWSER_CHANNEL,
   browserGlibcEnv,
   legacyGlibc,
+  NO_FORCED_EXTENSIONS_ARG,
   OWN_SIGNALS,
   stealthArgs,
   STEALTH_INIT,
@@ -191,7 +192,8 @@ export function upstreamLaunch(storageState?: string) {
     ...OWN_SIGNALS,
     headless: true,
     channel: BROWSER_CHANNEL,
-    args: stealthArgs(),
+    // Extensions stay on as @playwright/mcp had them; a forced one never installs (stealth.ts).
+    args: [NO_FORCED_EXTENSIONS_ARG, ...stealthArgs()],
     chromiumSandbox: process.getuid?.() !== 0 && !legacyGlibc() && !sandboxRefused,
     env: browserGlibcEnv(),
     ignoreDefaultArgs: ['--disable-extensions'],
