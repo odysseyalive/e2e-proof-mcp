@@ -36,6 +36,7 @@ import { looksLikeSignIn } from '../login-done.js';
 import { watchSignInHops } from '../sign-in-hops.js';
 import { withRender } from '../render-lane.js';
 import { anyStopped, guardRender, stoppedNote, type StopGuard } from '../stop-guard.js';
+import { openQuietly, QUIET_GRACE_MS, type QuietWindow } from '../quiet-window.js';
 import { findXvfb } from '../xvfb.js';
 import { canonicalHost, isDataPath, REFUSAL_TTL_MS, refusalKey } from '../wall-refusals.js';
 import { bestLink, dropRemap, heldTry, noteTry, remapFor, sameAsStale, sameSite, saveRemap, searchTermOf, takeTry, type RediscoveredHow, type TryOutcome } from '../rediscover.js';
@@ -59,6 +60,7 @@ import {
   releaseRender,
   recordWall,
   reserveRender,
+  releaseWindow,
   reserveWindow,
   rungAvailable,
   searchQueryFor,
@@ -914,10 +916,11 @@ async function fetchAsked(
   // Across processes too (O5): another server's window for this host, marked on disk,
   // is joined the way this server's own is, with no window and no budget spent.
   let marker: WindowMarker | undefined;
+  const windowAt = now();
   if (!solving.has(wall)) {
     marker = takeWindowMarker(host, now(), WALL_WINDOW_MS);
     if (!marker.taken) return { ...first, fetchStatus: 'awaiting-human', error: awaitingHumanAdvice(host, wall, WALL_WINDOW_MS) };
-    if (!reserveWindow(host, now(), budgets.windowsPerHostPerDay)) {
+    if (!reserveWindow(host, windowAt, budgets.windowsPerHostPerDay)) {
       marker.release();
       return exhaust(cls, 'windows-spent', meta?.vendor);
     }
@@ -937,14 +940,20 @@ async function fetchAsked(
   // A host with its own identity (a rule, or learned after two walled fetches)
   // solves in its kept `wall-<host>` profile; any other host in a throwaway one.
   const identity = isIdentityHost(rules, opts.url, now()) ? wall : undefined;
-  const open = () =>
-    openWindow?.({ identity }) ??
-    (() => {
-      // The name, not the url: a query string can carry a token, and stderr is a log.
-      log(`${wall}: bot wall; opening a window for the human to clear it`);
-      notify(host, { force: true });
-      return solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS, undefined, { ...(identity ? { identity } : {}), harvest: true });
-    })();
+  const open = async () => {
+    if (openWindow) return openWindow({ identity });
+    // The name, not the url: a query string can carry a token, and stderr is a log.
+    log(`${wall}: bot wall; opening a window for the human to clear it`);
+    const quiet = await openQuietly();
+    const notice = new WallNotice(host, notify, quiet);
+    notices.set(wall, notice);
+    try {
+      return await solveChallenge(wall, opts.url, { trust: ctx.trust }, undefined, WALL_WINDOW_MS, undefined, { ...(identity ? { identity } : {}), harvest: true, quiet });
+    } finally {
+      notices.delete(wall);
+      notice.end();
+    }
+  };
   try {
     waited = await awaitWallSolve(
       wall,
@@ -959,6 +968,7 @@ async function fetchAsked(
           .then((r) => {
             if (r.refusedInRealBrowser === 'blocked') setPolicy(opts.url, now(), fp);
             else if (r.refusedInRealBrowser === 'rate-limited') windowRateLimit = rateLimited({ status: 429 });
+            else if (r.timedOut) releaseWindow(host, windowAt, now());
             return r;
           })
           .finally(releaseMarker),
@@ -970,7 +980,11 @@ async function fetchAsked(
   // A fetch that finds the window already up nudges the human again: the first
   // notice may have gone by while they were away. Throttled per host, so a
   // research run fanning out over one walled site does not stack them up.
-  if (waited.state === 'busy') notify(host, {});
+  if (waited.state === 'busy') {
+    const notice = notices.get(wall);
+    if (notice) notice.again();
+    else notify(host, {});
+  }
   // Got its page within the bound: not one of the fetches still waiting.
   if (waited.state === 'done') settledFetch(wall);
   if (waited.state !== 'done') {
@@ -1209,8 +1223,8 @@ export function awaitingHumanAdvice(host: string, wall: string, windowMs: number
       ? `${Number.isInteger(hours) ? hours : hours.toFixed(1)} hour${hours === 1 ? '' : 's'}`
       : `${Math.round(windowMs / 60_000)} minutes`;
   return (
-    `A bot check at ${host} is waiting for the user to solve it in a window on their screen (it stays open ` +
-    `up to ${open}). Do NOT drop this source: report this URL to your parent agent or the user, and retry ` +
+    `A bot check at ${host} is waiting for the user to solve it in a Chrome window on their computer (it may be off screen: the ` +
+    `desktop notice's "Show the window" brings it up; it stays open up to ${open}). Do NOT drop this source: report this URL to your parent agent or the user, and retry ` +
     'web_fetch later, or once the user says it is cleared. The clearance is saved as ' +
     `"${wall}" and the retry reads with it.`
   );
@@ -1323,20 +1337,22 @@ export const WALL_WAIT_MS = 90_000;
  * so the capture's cleanup closes Chrome and nothing else has to track it. The HTTP
  * surfaces keep their 300s cap (resolveHumanWait).
  *
- * Four hours, up from 30 minutes (2026-11-25): research runs unattended, and a
- * window that closed before the human came back lost the page all the same. Only
- * the window waits that long; each fetch still waits WALL_WAIT_MS. The window is a
- * 'solve' browser in src/lifetime.ts, so it is never idle-closed or made room for,
- * and it is closed with its server: it never outlives the session that opened it.
+ * One hour (the user, 2026-12-23: windows were left open for hours; each holds over
+ * 1 GB). It was four, so that unattended research kept its page (2026-11-25); that still
+ * holds, since a window that runs out unattended is given back to the day's budget
+ * (releaseWindow) and the next fetch opens another. Only the window waits that long;
+ * each fetch still waits WALL_WAIT_MS. The window is a 'solve' browser in
+ * src/lifetime.ts, so it is never idle-closed or made room for, and it is closed with
+ * its server: it never outlives the session that opened it.
  */
-export const WALL_WINDOW_MS = 4 * 3_600_000;
+export const WALL_WINDOW_MS = 3_600_000;
 
 /** Test seams for fetchUrl's wall handling. */
 export interface WallSeams {
   /** Replaces WALL_WAIT_MS. */
   boundMs?: number;
   /** Replaces notifyWallWindow. */
-  notify?: (host: string, opts: { force?: boolean }) => void;
+  notify?: Notify;
   /** Replaces Date.now() for the learned wall state (src/wall-ladder.ts). */
   now?: number;
   /** Replaces the pause between two renders of a walled host (minIntervalMs). */
@@ -1477,8 +1493,8 @@ export function awaitWallSolve(
 type ExecFileLike = (
   file: string,
   args: string[],
-  opts: { timeout: number },
-  done: (err: Error | null) => void,
+  opts: { timeout: number; signal?: AbortSignal; killSignal?: NodeJS.Signals },
+  done: (err: Error | null, stdout?: string) => void,
 ) => { on?(event: 'error', fn: () => void): unknown; unref?(): void };
 
 /**
@@ -1511,6 +1527,9 @@ export function notifyWallWindow(
     platform?: NodeJS.Platform;
     now?: number;
     force?: boolean;
+    /** Adds a "Show the window" action that runs this. The notice then stays until answered or `signal`. */
+    show?: () => void;
+    signal?: AbortSignal;
   } = {},
 ): boolean {
   const env = deps.env ?? process.env;
@@ -1526,13 +1545,19 @@ export function notifyWallWindow(
       [
         '--app-name=e2e-proof-mcp',
         '--urgency=critical',
+        // "default" is also what a click on the notice itself sends.
+        ...(deps.show ? ['--action=default=Show the window'] : []),
         // The host comes from a URL: never let one that starts with "-" read as an option.
         '--',
         `${host} needs you: a research fetch is waiting on a bot check`,
         'Solve it in the window e2e-proof-mcp opened. The fetch reuses the clearance once it is cleared.',
       ],
-      { timeout: 5_000 },
-      () => {}, // a missing notify-send or a failed send is not the fetch's business
+      // SIGINT makes a waiting notify-send take its notice down.
+      deps.show ? { timeout: WALL_WINDOW_MS, signal: deps.signal, killSignal: 'SIGINT' } : { timeout: 5_000 },
+      // A missing notify-send or a failed send is not the fetch's business.
+      (err, stdout) => {
+        if (!err && stdout?.trim() === 'default') deps.show?.();
+      },
     );
     child.on?.('error', () => {});
     child.unref?.();
@@ -1541,6 +1566,61 @@ export function notifyWallWindow(
   }
   return true;
 }
+
+type Notify = (host: string, opts: { force?: boolean; show?: () => void; signal?: AbortSignal }) => unknown;
+
+/**
+ * What the human is told about one open window: at once when it opened in view, and
+ * for a quiet one only if it has not cleared by itself within QUIET_GRACE_MS. A quiet
+ * window's notice is taken down when the window ends, so none is left asking for a
+ * wall that is gone.
+ */
+export class WallNotice {
+  private sent = false;
+  /** The quiet window's notice now on screen. */
+  private live?: AbortController;
+  private readonly timer?: NodeJS.Timeout;
+  private readonly onExit = () => this.live?.abort();
+
+  constructor(
+    private readonly host: string,
+    private readonly notify: Notify,
+    private readonly quiet: QuietWindow | undefined,
+    graceMs = QUIET_GRACE_MS,
+  ) {
+    if (!quiet) this.send(true);
+    else {
+      this.timer = setTimeout(() => this.send(true), graceMs);
+      this.timer.unref();
+      process.once('exit', this.onExit);
+    }
+  }
+
+  private send(force: boolean): void {
+    this.sent = true;
+    if (!this.quiet) {
+      this.notify(this.host, force ? { force } : {});
+      return;
+    }
+    // One notice per window: the new one replaces the old, unless the throttle held it back.
+    const next = new AbortController();
+    if (this.notify(this.host, { force, show: this.quiet.show, signal: next.signal }) === false) return;
+    this.live?.abort();
+    this.live = next;
+  }
+
+  /** Another fetch met the same window. Says nothing while a quiet one may still clear by itself. */
+  again(): void {
+    if (this.sent) this.send(false);
+  }
+
+  end(): void {
+    clearTimeout(this.timer);
+    process.off('exit', this.onExit);
+    this.live?.abort();
+  }
+}
+const notices = new Map<string, WallNotice>();
 
 /** The saved clearance for a host's wall. Per host, since that is what a clearance cookie covers. */
 export function wallSessionName(url: string): string | undefined {

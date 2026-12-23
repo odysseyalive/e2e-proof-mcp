@@ -36,6 +36,7 @@ const {
   wallSessionName,
   awaitWallSolve,
   notifyWallWindow,
+  WallNotice,
   sessionWallAdvice,
   solvedStillWalledAdvice,
   refusedRememberedAdvice,
@@ -57,6 +58,7 @@ const { refusalKey, isDataPath, refusalsPath, isKnownRefusal, legacyRefusalAt, R
   await import('../dist/wall-refusals.js');
 const WR = await import('../dist/wall-rules.js');
 const WL = await import('../dist/wall-ladder.js');
+const { openQuietly } = await import('../dist/quiet-window.js');
 const { classifyWall } = await import('../dist/extract.js');
 const { parseReadOut, READ_OUT_EXPR, sessionStatus } = await import('../dist/tools/session.js');
 
@@ -230,8 +232,8 @@ function deferredSolve() {
 test('wall wait: bounded, the window outlives it, and a second fetch never joins it', async () => {
   // atergolupi.com, 2026-11-08: an unattended fetch waited 3.5 hours on its window.
   assert.equal(WALL_WAIT_MS, 90_000);
-  // ...while the window itself waits 4 hours (2026-11-25): research runs unattended.
-  assert.equal(WALL_WINDOW_MS, 4 * 3_600_000);
+  // ...while the window itself waits an hour (2026-12-23; four before that).
+  assert.equal(WALL_WINDOW_MS, 3_600_000);
   const solve = deferredSolve();
   let opened = 0;
   const open = () => {
@@ -307,6 +309,66 @@ test('notify: argv only, host as its own argument, skipped without a display, ne
   );
 });
 
+test('a quiet window: no notice while it may clear by itself, then one that shows it and goes with it', async () => {
+  const sent = [];
+  const quiet = { args: [], show() {} };
+  const notify = (host, o) => (sent.push(o), true);
+  const clears = new WallNotice('a.test', notify, quiet, 30);
+  clears.again();
+  clears.end();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(sent.length, 0, 'cleared by itself: the human never hears of it');
+  const stays = new WallNotice('b.test', notify, quiet, 10);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].show, quiet.show);
+  stays.again();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].signal.aborted, true, 'replaced, never stacked');
+  assert.equal(sent[1].signal.aborted, false);
+  stays.end();
+  assert.equal(sent[1].signal.aborted, true, 'taken down with its window');
+  new WallNotice('c.test', notify, undefined).end();
+  assert.deepEqual(sent[2], { force: true }, 'a window in view is announced at once, as before');
+  // The action: argv carries it, and only its own answer shows the window.
+  let shown = 0;
+  for (const out of ['default\n', '']) {
+    notifyWallWindow('act.test', {
+      force: true,
+      show: () => shown++,
+      env: { DISPLAY: ':0' },
+      platform: 'linux',
+      execFile: (_f, a, _o, done) => (assert.ok(a.indexOf('--action=default=Show the window') < a.indexOf('--')), done(null, out), {}),
+    });
+  }
+  assert.equal(shown, 1);
+});
+
+test('openQuietly: Hyprland only, and in view when the compositor refuses the rule', async () => {
+  const env = { HYPRLAND_INSTANCE_SIGNATURE: 'x', WAYLAND_DISPLAY: 'wayland-1' };
+  const ran = [];
+  const run = async (lua) => (ran.push(lua), true);
+  assert.equal(await openQuietly({ env: {}, platform: 'linux', run }), undefined);
+  assert.equal(await openQuietly({ env, platform: 'darwin', run }), undefined);
+  assert.equal(await openQuietly({ env, platform: 'linux', run: async () => false }), undefined);
+  assert.equal(ran.length, 0);
+  const q = await openQuietly({ env, platform: 'linux', run });
+  assert.deepEqual(q.args, ['--class=e2e-proof-wall']);
+  q.show();
+  assert.equal(ran.length, 1, 'nothing to show before its Chrome is spawned');
+  q.pid = 42;
+  q.show();
+  assert.match(ran[1], /pid:42/);
+});
+
+test('releaseWindow: a window nobody answered is given back to the day\'s budget', () => {
+  const now = Date.now();
+  assert.equal(WL.reserveWindow('unanswered.test', now, 1), true);
+  assert.equal(WL.reserveWindow('unanswered.test', now, 1), false);
+  WL.releaseWindow('unanswered.test', now, now);
+  assert.equal(WL.reserveWindow('unanswered.test', now, 1), true);
+});
+
 test('notify: at most one per host every few minutes; a new window always notifies', () => {
   const sent = [];
   const fake = (file, args, opts, done) => {
@@ -333,8 +395,8 @@ test('notify: at most one per host every few minutes; a new window always notifi
 test('awaiting-human advice: says the human has a window, not to drop the source, and how to retry', () => {
   assert.equal(
     awaitingHumanAdvice('www.gs1uk.org', 'wall-www.gs1uk.org', WALL_WINDOW_MS),
-    'A bot check at www.gs1uk.org is waiting for the user to solve it in a window on their screen (it stays ' +
-      'open up to 4 hours). Do NOT drop this source: report this URL to your parent agent or the user, and ' +
+    'A bot check at www.gs1uk.org is waiting for the user to solve it in a Chrome window on their computer (it ' +
+      'may be off screen: the desktop notice\'s "Show the window" brings it up; it stays open up to 1 hour). Do NOT drop this source: report this URL to your parent agent or the user, and ' +
       'retry web_fetch later, or once the user says it is cleared. The clearance is saved as ' +
       '"wall-www.gs1uk.org" and the retry reads with it.',
   );

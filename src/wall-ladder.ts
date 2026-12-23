@@ -243,6 +243,23 @@ export function reserveWindow(host: string, now: number, cap: number): boolean {
   return r.ok && r.value;
 }
 
+/**
+ * Give back a window reserved at `at` that ran out with nobody having touched it. The
+ * budget bounds how often a person is asked, and a page nobody got to must not end up
+ * exhausted for a week. The key's own render budget still bounds the retries.
+ */
+export function releaseWindow(host: string, at: number, now: number): void {
+  updateHostState(
+    host,
+    now,
+    (s) => {
+      const i = s.windows.lastIndexOf(at);
+      if (i >= 0) s.windows.splice(i, 1);
+    },
+    WALL_VENDOR_LABELS,
+  );
+}
+
 /** Whether the host's window budget is spent (a read; reserves nothing). Fails closed. */
 export function windowsSpent(host: string, now: number, cap: number): boolean {
   const read = readHostState(host, now, WALL_VENDOR_LABELS);

@@ -30,7 +30,7 @@ fs.writeFileSync(
   'DEMO_USER=demo\nDEMO_PASS=secret\nDEMO_BADPASS=wrong\n',
 );
 
-const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, scopeToHost, challengeCleared, challengeVerdict, readOutVerdict, readOutDue, MIN_READOUT_GAP_MS, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
+const { sessionLogin, sessionStatus, leftLoginPage, scopeStorageState, scopeToHost, challengeCleared, challengeVerdict, flatRefusal, readOutVerdict, readOutDue, MIN_READOUT_GAP_MS, clearanceSummary, wallUp, newCookies, siteCookies, isInfraCookieName, resolveHumanWait, CAPPED_HUMAN_WAIT_MS, makeWindowClosedWatch, makeEndpointWatch, devtoolsUnreachable, LoginCancelledError, captureProgress, sessionLoginTool, sessionSolveChallengeTool, sessionAttach, CREDKEYS_RETIRED, NOT_HEADED, queueTurn } =
   await import('../dist/tools/session.js');
 const { parseReadOut, READ_OUT_EXPR } = await import('../dist/tools/session.js');
 const { ownerOnlyAclArgs, parseWhoamiSid, ownerOnlyFile, ownerOnlyDir, reassertOwnerOnly, OwnerOnlyError, sessionFilePath } =
@@ -640,6 +640,18 @@ test('DRIFT GUARD: wallUp() is the ONLY definition of a wall — no second inlin
   );
 });
 
+// discovery-pp.ucl.ac.uk, 2026-12-23: Cloudflare's block page kept a window open for hours.
+test('flatRefusal: a block page with nothing to solve, never a page that may be a challenge', () => {
+  const block = '<title>Attention Required! | Cloudflare</title><div id="cf-error-details"><h1>Sorry, you have been blocked</h1></div>';
+  assert.equal(flatRefusal(403, block), true);
+  assert.equal(flatRefusal(200, block), false);
+  assert.equal(flatRefusal(undefined, block), false);
+  assert.equal(flatRefusal(403, undefined), false);
+  assert.equal(flatRefusal(403, '<title>Access Denied</title>'), false, 'unsure: keep waiting');
+  for (const m of ['<script>window._cf_chl_opt={}</script>', '<div class="cf-turnstile"></div>', '<div class="g-recaptcha"></div>'])
+    assert.equal(flatRefusal(403, block + m), false, m);
+});
+
 test('DRIFT GUARD: both capture modes agree on every walled state (shared wallUp corpus)', () => {
   const loginUrl = 'https://docs.example.com/guide';
   for (const [url, title] of WALLED) {
@@ -787,6 +799,25 @@ test('challenge window: an odd-title 403 ends refusedInRealBrowser and saves not
   assert.equal(cleared.ok, true, cleared.error);
   assert.equal(cleared.refusedInRealBrowser, undefined);
   assert.ok(fs.existsSync(cleared.path));
+});
+
+// 2026-12-23: two windows that sat open for hours with nothing left to do in them.
+test('challenge window: an open PDF is cleared, and a vendor block page is a refusal', { skip: skipNoShebang }, async (t) => {
+  const pdf =
+    '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n' +
+    '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF';
+  const srv = http.createServer((q, r) => {
+    if (q.url === '/paper.pdf') r.writeHead(200, { 'content-type': 'application/pdf', 'set-cookie': 'cf_clearance=x; Path=/' }).end(pdf);
+    else r.writeHead(403, { 'content-type': 'text/html' }).end('<!doctype html><title>Attention Required! | Cloudflare</title><div id="cf-error-details"><h1>Sorry, you have been blocked</h1></div>');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const paper = await challengeCapture('wall-pdf.test', `${base}/paper.pdf`);
+  assert.equal(paper.ok, true, paper.error);
+  const blocked = await challengeCapture('wall-block.test', `${base}/blocked`);
+  assert.equal(blocked.refusedInRealBrowser, 'blocked', blocked.error);
+  assert.equal(fs.existsSync(blocked.path), false);
 });
 
 // engineering-security review of 62194de, F1: a site scope taken from the host's last two

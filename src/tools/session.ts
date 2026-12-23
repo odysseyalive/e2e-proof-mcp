@@ -24,12 +24,13 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import { chromium, type Browser, type BrowserContext } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import type { Tool, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 // Type-only, so nothing is imported at runtime and the registry that imports THIS
 // module is not part of a require cycle. ToolContext carries the surface trust
 // tier (and the progress channel) the tool handlers below need.
+import type { QuietWindow } from '../quiet-window.js';
 import type { ToolContext } from '../tools.js';
 import type { SurfaceTrust } from '../index.js';
 
@@ -123,6 +124,9 @@ export interface LoginOptions {
   // HTML from that window before it closes (harvestOf). Internal only: web_fetch sets
   // it; no tool argument reaches it, and session_solve_challenge never returns a page.
   harvest?: boolean;
+  // A window kept off the user's screen (src/quiet-window.ts). Internal only: web_fetch
+  // sets it for a wall it met by itself; a solve or a login someone asked for opens in view.
+  quiet?: QuietWindow;
   // An OPT-IN cap on the wait. Absent is the normal case for a human login: see
   // `wait` below and resolveHumanWait().
   timeoutMs?: number;
@@ -168,6 +172,8 @@ export interface LoginResult {
    * broke" without reading the sentence.
    */
   cancelled?: true;
+  /** The wait ran out with nobody having finished or closed the window. */
+  timedOut?: true;
   /**
    * The CAPTURED half of a failure diagnosis: the final URL after redirects and
    * the page's own `<title>`. Both are attacker-choosable on a hostile or
@@ -275,6 +281,9 @@ export class LoginCancelledError extends Error {
     this.name = 'LoginCancelledError';
   }
 }
+
+/** The human-present wait reached its deadline. */
+class HumanWaitTimeoutError extends Error {}
 
 const CANCELLED_DRIVEN =
   'login cancelled: the window was closed before the login finished — nothing was saved. The capture ' +
@@ -851,6 +860,28 @@ export function challengeVerdict(status: number, html: string, text: string, url
   return status === 429 ? 'rate-limited' : 'blocked';
 }
 
+/**
+ * Titles a flat refusal shares with an old-style challenge. wallUp() counts both as a
+ * wall, so a window on a page with nothing to solve used to sit there until its deadline
+ * (discovery-pp.ucl.ac.uk, 2026-12-23: Cloudflare's block page). These are read out once
+ * to tell the two apart; a "Just a moment..." page never is, since attaching to a live
+ * challenge makes it loop.
+ */
+const REFUSAL_TITLE = /^\s*(attention required|access denied)/i;
+const REFUSAL_MARKUP = /cf-error-details|errors\.edgesuite\.net/i;
+const SOLVABLE_MARKUP = /_cf_chl_opt|cf-chl-|cf-turnstile|challenges\.cloudflare\.com|captcha/i;
+
+/** A vendor's own refusal page, with no challenge on it for anyone to solve. Anything unsure is false: keep waiting. */
+export function flatRefusal(status: unknown, html: string | undefined): boolean {
+  return status === 403 && html !== undefined && REFUSAL_MARKUP.test(html) && !SOLVABLE_MARKUP.test(html);
+}
+
+/** Whether a page of the walled site itself carries a refusal's title. */
+function refusalTitled(currentUrl: string, targetUrl: string, title: string): boolean {
+  if (!REFUSAL_TITLE.test(title) || !URL.canParse(currentUrl) || !URL.canParse(targetUrl)) return false;
+  return sameSiteLine(new URL(currentUrl).hostname, new URL(targetUrl).hostname);
+}
+
 /** Server-authored only: nothing from the page or its URL. */
 const REFUSED_IN_REAL_BROWSER: Record<RealBrowserRefusal, string> = {
   blocked:
@@ -985,7 +1016,7 @@ async function pollAttached(
     }
     await sleep(1000);
   }
-  throw new Error(timeoutMessage);
+  throw new HumanWaitTimeoutError(timeoutMessage);
 }
 
 /** Wait for the human to clear the wall only — no login expected, same url throughout. */
@@ -998,7 +1029,7 @@ const pollAttachedChallenge = (
 ): Promise<void> =>
   pollAttached(
     port,
-    (p) => challengeCleared(p.url, url, p.title) && !seen(p),
+    (p) => (challengeCleared(p.url, url, p.title) || refusalTitled(p.url, url, p.title)) && !seen(p),
     w,
     'attach: the challenge was not cleared before the timeout — solve the CAPTCHA in the Chrome window ' +
       'that opened and stay on the page; it captures automatically once the real content loads',
@@ -1656,6 +1687,16 @@ export function parseReadOut(raw: unknown): { status: unknown; html: string | un
   return { status, html: typeof html === 'string' ? html : undefined };
 }
 
+/** A read of the window's page that decides nothing when it fails or never answers (an open dialog holds it), so the wait's deadline always applies. */
+async function readBounded<T>(read: Promise<T>): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<undefined>((r) => (timer = setTimeout(r, 10_000, undefined)));
+  return Promise.race([read.catch(() => undefined), late]).finally(() => clearTimeout(timer));
+}
+
+const isPdf = async (page: Page): Promise<boolean> =>
+  (await readBounded(page.evaluate('document.contentType'))) === 'application/pdf';
+
 /**
  * Wait until the challenge window shows the target page cleared by title and path
  * (the passive /json/list poll), then attach once and read what that page really is:
@@ -1677,13 +1718,19 @@ async function waitChallengeCleared(port: number, targetUrl: string, w: AttachWa
     try {
       for (const page of cdp.contexts().flatMap((c) => c.pages())) {
         const url = page.url();
-        const title = await page.title().catch(() => '');
-        if (!challengeCleared(url, targetUrl, title)) continue;
+        let title = (await readBounded(page.title())) ?? '';
+        // A PDF has no title of its own: /json/list shows its URL, this read an empty
+        // string, which means "still loading" to challengeCleared. A window on an open
+        // PDF was therefore never seen as cleared (degruyterbrill.com, 2026-12-23).
+        if (!title && (await isPdf(page))) title = url;
+        const refusal = refusalTitled(url, targetUrl, title);
+        if (!refusal && !challengeCleared(url, targetUrl, title)) continue;
         // ONE evaluate reads the status and the HTML of one document: two reads let a
         // solve's reload land between them, pairing the old challenge's 403 with the new
         // page's content (a false 'blocked'). A failed read decides nothing.
-        const { status, html } = parseReadOut(await page.evaluate(READ_OUT_EXPR).catch(() => undefined));
-        verdict = readOutVerdict(status, html, url);
+        const { status, html } = parseReadOut(await readBounded(page.evaluate(READ_OUT_EXPR)));
+        if (!refusal) verdict = readOutVerdict(status, html, url);
+        else if (flatRefusal(status, html)) verdict = 'blocked';
         key = `${url}\n${title}`;
         break;
       }
@@ -1752,7 +1799,8 @@ export function harvestable(pageUrl: string, targetUrl: string): boolean {
 async function harvestWindow(cdp: Browser | undefined, targetUrl: string): Promise<Harvest | undefined> {
   if (!cdp) return undefined;
   const page = cdp.contexts().flatMap((c) => c.pages()).find((p) => harvestable(p.url(), targetUrl));
-  if (!page) return undefined;
+  // A PDF's HTML is Chrome's empty viewer shell: the retry reads the file itself.
+  if (!page || (await isPdf(page))) return undefined;
   const { status, html } = parseReadOut(await page.evaluate(READ_OUT_EXPR).catch(() => undefined));
   if (readOutVerdict(status, html, page.url()) !== 'cleared' || typeof status !== 'number' || html === undefined) return undefined;
   return { status, html };
@@ -1822,7 +1870,9 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
     // on the desktop keyring would leave cookies the rung cannot decrypt. Not
     // web-visible. UNPROVEN LIVE (O4): no live wall is read in the gate.
     if (prof.identity) args.unshift('--password-store=basic', '--use-mock-keychain');
+    if (opts.quiet) args.unshift(...opts.quiet.args);
     child = spawn(chromePath, args, { stdio: 'ignore', detached: true }); // own process group → clean tree-kill
+    if (opts.quiet) opts.quiet.pid = child.pid;
     child.on('error', (e) => log(`attach: chrome spawn error: ${e.message}`));
     // The end signal for the unbounded wait, HINT half: the Chrome we spawned is
     // gone. Deliberately only a hint — the DevTools endpoint stays the authority,
@@ -1970,6 +2020,7 @@ export async function sessionAttach(opts: LoginOptions): Promise<LoginResult> {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
       ...(err instanceof LoginCancelledError ? { cancelled: true as const } : {}),
+      ...(err instanceof HumanWaitTimeoutError ? { timedOut: true as const } : {}),
       ...(err instanceof RefusedInRealBrowserError ? { refusedInRealBrowser: err.kind } : {}),
     };
   } finally {
@@ -2985,7 +3036,7 @@ export function solveChallenge(
   profileDirectory?: string,
   // web_fetch only (O4): the host's `wall-<host>` identity profile; never a tool argument.
   // and the human-harvest rung (O5): read the cleared page before the window closes.
-  internal: { identity?: string; harvest?: boolean } = {},
+  internal: { identity?: string; harvest?: boolean; quiet?: QuietWindow } = {},
 ): Promise<LoginResult> {
   return runCapture(
     {
@@ -2997,6 +3048,7 @@ export function solveChallenge(
       profileDirectory,
       ...(internal.identity ? { identity: internal.identity } : {}),
       ...(internal.harvest ? { harvest: true } : {}),
+      ...(internal.quiet ? { quiet: internal.quiet } : {}),
       timeoutMs,
       trust: ctx?.trust, // the engine refuses profile:'system' unless this is 'stdio'
       // Always human-present: the whole point is a person clearing the wall by hand.
