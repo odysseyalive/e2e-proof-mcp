@@ -900,7 +900,7 @@ class RefusedInRealBrowserError extends Error {
 }
 
 /** One host is the other, or a subdomain of it, on the same registrable domain (www ↔ apex). */
-function sameSiteLine(a: string, b: string): boolean {
+export function sameSiteLine(a: string, b: string): boolean {
   if (a === b) return true;
   if (siteDomain(`http://${a}`) !== siteDomain(`http://${b}`)) return false;
   return a.endsWith(`.${b}`) || b.endsWith(`.${a}`);

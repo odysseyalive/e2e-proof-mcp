@@ -30,6 +30,8 @@ import {
   wallProfileDir,
   WALL_SESSION_PREFIX,
   harvestOf,
+  sameSiteLine,
+  wallUp,
   type LoginResult,
 } from './session.js';
 import { looksLikeSignIn } from '../login-done.js';
@@ -647,6 +649,8 @@ async function fetchAsked(
   // learned-state paths are testable in milliseconds, without a real notification
   // on the user's screen, and across days.
   seams: WallSeams = {},
+  // Set on the one hand-over to the site a redirect landed on (landedElsewhere): never a second.
+  followed = false,
 ): Promise<FetchResult> {
   const trusted = ctx?.trust === 'stdio';
   const wall = wallSessionName(opts.url);
@@ -849,6 +853,23 @@ async function fetchAsked(
   const firstRung = order[0];
   const first = await renderRung(firstRung);
   const meta = wallMeta.get(first);
+  // The wall belongs to another site this link redirects to (doi.org, 2026-12-23: the
+  // window opened for doi.org sat on ScienceDirect's cleared article, waiting for doi.org
+  // to clear). The fetch is handed to that site, once, so its own gate, budgets, saved
+  // clearance and window decide, and nothing is held against the site asked for, which
+  // is not walled. A rate limit is not handed over: that would be a request straight after a 429.
+  const landed = followed || meta?.cls === 'rate-limit' || !walled.has(first) ? undefined : landedElsewhere(opts.url, meta?.at);
+  if (landed) {
+    if (reserved) releaseRender(keyHost, shape, reservedAt, now());
+    const at = now();
+    // This render reached the landed site, so it counts there (given back if the page then reads), and the next one is paced.
+    const counted = reserveRender(landed.key.host, landed.key.shape, at, budgets.attemptsPerKeyPerDay) === 'ok';
+    await sleep(effectiveBudgets(rules, effectiveRule(rules, landed.url).minIntervalMs).minIntervalMs);
+    if (ctx?.signal?.aborted) return cancelled();
+    const r = await fetchAsked({ ...opts, url: landed.url }, ctx, openWindow, seams, true);
+    if (counted && !['blocked', 'awaiting-human', 'unreachable'].includes(r.fetchStatus)) releaseRender(landed.key.host, landed.key.shape, at, now());
+    return r;
+  }
   // A rate limit: rested and counted (rateLimited), never a window.
   if (meta?.cls === 'rate-limit' && !gate.corrupt) return rateLimited(meta);
   // An unreachable read used no clearance: nothing answered to be shown one.
@@ -1213,8 +1234,9 @@ function cooldownResult(opts: FetchOptions, until: number, why: 'rate-limit' | '
  * plainly as what to do. gs1uk.org, 2026-11-25: a walled page reported as content
  * was dropped from a research run, and the user never saw the window.
  *
- * Server-authored only: `host` and `wall` come from the URL the caller asked for,
- * never the one the page redirected to, since this text lands outside the quarantine.
+ * Server-authored only: `host` and `wall` are a hostname, of the URL the caller asked
+ * for or of the site it redirected to (landedElsewhere), never a path or page text, since
+ * this lands outside the quarantine. The result's own `url` already names that host there.
  */
 export function awaitingHumanAdvice(host: string, wall: string, windowMs: number): string {
   const hours = windowMs / 3_600_000;
@@ -1309,6 +1331,23 @@ const LOGIN_ALTERNATIVE =
   'A logged-in session may get through: capture one with session_login({name, loginUrl}) and read with ' +
   'web_fetch({url, session: name}).';
 
+/**
+ * The page a wall was read on, when a redirect took the render to another site: neither
+ * the asked host nor a parent or child of it, which a window already follows
+ * (session.ts challengeCleared). Not a detour to a challenge vendor's own host, which
+ * sends the browser back once solved: that wall is the asked site's. Told by a challenge
+ * path, or by the asked host named in the landed URL's query as the way back.
+ */
+export function landedElsewhere(asked: string, at: string | undefined): { url: string; key: NonNullable<ReturnType<typeof wallKeyOf>> } | undefined {
+  if (!at || !URL.canParse(at) || !/^https?:$/.test(new URL(at).protocol)) return undefined;
+  if (sameSiteLine(canonicalHost(new URL(at).hostname), canonicalHost(new URL(asked).hostname))) return undefined;
+  if (wallUp(at, '') || namesHost(new URL(at).searchParams, new URL(asked).hostname)) return undefined;
+  const key = wallKeyOf(at);
+  return key && { url: at, key };
+}
+
+const namesHost = (params: URLSearchParams, host: string): boolean => [...params.values()].some((v) => v.toLowerCase().includes(host));
+
 /** Results that rendered a bot wall. A set, not a field: it never reaches the model. */
 const walled = new WeakSet<FetchResult>();
 
@@ -1325,6 +1364,8 @@ interface WallMeta {
   /** The main-frame HTTP status, and whether a `cf-mitigated` header came (never its value): for wall_report. */
   status?: number;
   cfMitigated?: boolean;
+  /** Where the walled HTML was read: another site than the asked one after a redirect (landedElsewhere). */
+  at?: string;
 }
 const wallMeta = new WeakMap<FetchResult, WallMeta>();
 /** The main-frame HTTP status a rendered page answered with, beside the result as wallMeta is: rediscovery follows a 403, 404 or 410 (fetchUrl). */
@@ -2235,6 +2276,7 @@ function pageResult(
   if (cls) {
     const vendor = wallVendor(html);
     wallMeta.set(result, {
+      at: readAt,
       cls,
       retryAfter: headers['retry-after'],
       status,

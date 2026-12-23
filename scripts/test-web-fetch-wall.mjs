@@ -37,6 +37,7 @@ const {
   awaitWallSolve,
   notifyWallWindow,
   WallNotice,
+  landedElsewhere,
   sessionWallAdvice,
   solvedStillWalledAdvice,
   refusedRememberedAdvice,
@@ -649,6 +650,86 @@ test('web_fetch wall handling (1/3): tiers, the window, a saved clearance', { sk
     assert.match(r.note, /saved bot-wall clearance/);
   });
 
+});
+
+test('landedElsewhere: another site only, never a challenge vendor\'s detour', () => {
+  const doi = 'https://doi.org/10.1016/j.x.2026.1';
+  assert.equal(landedElsewhere(doi, 'https://www.sciencedirect.com/science/article/pii/S1?via%3Dihub')?.key.host, 'www.sciencedirect.com');
+  for (const at of [undefined, 'about:blank', 'https://www.doi.org/x', doi]) assert.equal(landedElsewhere(doi, at), undefined, String(at));
+  const shop = 'https://www.shop.test/item/1';
+  for (const at of [
+    'https://validate.vendor.test/abc/captcha?ssa=1',
+    'https://validate.vendor.test/abc?ssc=https%3A%2F%2Fwww.shop.test%2Fitem%2F1',
+    'https://vendor.test/cdn-cgi/challenge-platform/x',
+  ]) assert.equal(landedElsewhere(shop, at), undefined, at);
+});
+
+// doi.org, 2026-12-23: the wall was ScienceDirect's, the window and every record were doi.org's.
+test('a wall on another site the link redirects to is handled as that site\'s, once', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const walls = freshWalls();
+  t.after(() => freshWalls());
+  process.env.DISPLAY = process.env.DISPLAY || ':0';
+  t.after(() => closeBrowser());
+  let port;
+  const hits = [];
+  const srv = http.createServer((q, r) => {
+    hits.push(`${q.headers.host.split(':')[0]}${q.url}`);
+    const html = (status, body, extra = {}) => r.writeHead(status, { 'content-type': 'text/html', ...extra }).end(`<!doctype html>${body}`);
+    if (q.url.startsWith('/10.1016/')) return r.writeHead(302, { location: `http://127.0.0.1:${port}/science/a` }).end();
+    // A script redirect, as linkinghub.elsevier.com does it.
+    if (q.url.startsWith('/js/')) return html(200, `<title>Redirecting</title><script>location.replace('http://127.0.0.1:${port}/science/a')</script>`);
+    if (q.url.startsWith('/loop/')) return r.writeHead(302, { location: `http://127.0.0.1:${port}/back/a` }).end();
+    if (q.url.startsWith('/back/') && hits.filter((h) => h.includes('/back/')).length > 1) return r.writeHead(302, { location: `http://localhost:${port}/wall/a` }).end();
+    if (q.url.startsWith('/science/') && /cleared=1/.test(q.headers.cookie ?? '')) return html(200, `<title>Timber</title><article><h1>Timber</h1><p>${'Wood studies of the medieval cog. '.repeat(30)}</p></article>`);
+    return html(403, '<title>Just a moment...</title><p>Verifying you are human. This may take a few seconds.</p><script>window._cf_chl_opt={}</script>', { 'cf-mitigated': 'challenge' });
+  });
+  await new Promise((r) => srv.listen(0, '0.0.0.0', r));
+  port = srv.address().port;
+  t.after(() => srv.close());
+  const clearance = path.join(sessions, 'wall-127.0.0.1.json');
+  fs.rmSync(clearance, { force: true });
+  t.after(() => fs.rmSync(clearance, { force: true }));
+  let opened = 0;
+  const solve = async () => {
+    opened++;
+    fs.writeFileSync(clearance, JSON.stringify({ cookies: [{ name: 'cleared', value: '1', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }], origins: [] }), { mode: 0o600 });
+    return { name: 'wall-127.0.0.1', path: clearance, capturedAt: '', mode: 'challenge', ok: true };
+  };
+  const seams = { notify: () => {}, sleep: async () => {} };
+  const recorded = () => fs.existsSync(path.join(walls, 'learned')) ? fs.readdirSync(path.join(walls, 'learned')).join(' ') : '';
+  const read = (p) => fetchUrl({ url: `http://localhost:${port}${p}` }, { trust: 'stdio' }, solve, seams);
+  const first = await read('/10.1016/x');
+  assert.equal(first.fetchStatus, 'ok', first.error);
+  assert.match(first.text, /medieval cog/);
+  assert.equal(opened, 1);
+  assert.match(recorded(), /127\.0\.0\.1/);
+  assert.doesNotMatch(recorded(), /localhost/, 'the site that only redirected is not walled');
+  // Later links read with that site's clearance: no window, however many, by either kind of redirect.
+  for (const p of ['/js/x', ...Array.from({ length: 14 }, (_, i) => `/10.1016/${i}`)]) {
+    const r = await read(p);
+    assert.equal(r.fetchStatus, 'ok', `${p}: ${r.wallState ?? ''} ${r.error ?? ''}`);
+  }
+  assert.equal(opened, 1);
+  // The landed site's render is given back only when the page reads: a window closed unsolved keeps both counted.
+  const attempts = () => WR.readHostState(`127.0.0.1:${port}`, Date.now()).state.keys['/science/']?.attempts.length ?? 0;
+  const spent = attempts();
+  assert.ok(spent <= 1, `good reads were given back (${spent})`);
+  fs.rmSync(clearance, { force: true });
+  await closeBrowser();
+  const unsolved = await fetchUrl({ url: `http://localhost:${port}/10.1016/unsolved` }, { trust: 'stdio' }, async () => ({ name: 'x', path: '', capturedAt: '', mode: 'challenge', ok: false, cancelled: true }), seams);
+  assert.equal(unsolved.fetchStatus, 'blocked');
+  assert.ok(attempts() >= spent + 2, `the hand-over's own render stays counted (${spent} -> ${attempts()})`);
+  // Cancelled while it waits to hand over: the landed site is asked nothing more.
+  const ctl = new AbortController();
+  const before = hits.length;
+  const gone = await fetchUrl({ url: `http://localhost:${port}/10.1016/gone` }, { trust: 'stdio', signal: ctl.signal }, solve, { ...seams, sleep: async () => ctl.abort() });
+  assert.equal(gone.fetchStatus, 'blocked');
+  assert.match(gone.error, /cancelled/);
+  assert.equal(hits.slice(before).filter((h) => h.includes('/science/')).length, 1);
+  // A site that sends the hand-over back is not followed again.
+  const loop = await fetchUrl({ url: `http://localhost:${port}/loop/x` }, { trust: 'stdio' }, async () => ({ name: 'x', path: '', capturedAt: '', mode: 'challenge', ok: false }), seams);
+  assert.notEqual(loop.fetchStatus, 'ok');
+  assert.ok(hits.filter((h) => h.includes('/back/')).length <= 6, 'bounded');
 });
 
 test('web_fetch wall handling (2/3): a key that walled once and now reads spends no wall budget', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
