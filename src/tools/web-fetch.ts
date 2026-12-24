@@ -696,10 +696,17 @@ async function fetchAsked(
   // Every rate-limit answer goes through here (recordRateLimit): the key rests for what
   // the site asked (at least a minute, at most a day) and no window opens, since there
   // is nothing for a human to solve; the RATE_LIMITS_TO_EXHAUST-th in a day exhausts it.
-  const rateLimited = (m: WallMeta | undefined): FetchResult => {
+  // It rests the site that said so: the one a redirect landed on, not the one that only
+  // redirected (a publisher's 429 behind doi.org), which gets back the render reserved
+  // for this answer at `renderAt`.
+  const rateLimited = (m: WallMeta | undefined, renderAt?: number): FetchResult => {
     const t = now();
-    const r = recordRateLimit(keyHost, shape, t, t + rateCooldownMs(m?.retryAfter, t), fp, m?.status);
-    return r.exhausted ? exhaustedResult(opts, r.exhausted) : cooldownResult(opts, r.until, 'rate-limit');
+    const landed = landedElsewhere(opts.url, m?.at);
+    const at = landed?.key ?? key;
+    if (landed && renderAt !== undefined) releaseRender(keyHost, shape, renderAt, t);
+    const o = landed ? { ...opts, url: landed.url } : opts;
+    const r = recordRateLimit(at.host, at.shape, t, t + rateCooldownMs(m?.retryAfter, t), fp, m?.status);
+    return r.exhausted ? exhaustedResult(o, r.exhausted) : cooldownResult(o, r.until, 'rate-limit');
   };
 
   // A key that walled before is rendered only within its day's budget, reserved
@@ -757,7 +764,7 @@ async function fetchAsked(
   if (plainOnly) {
     const r = await once(opts, undefined, ctx);
     const m = wallMeta.get(r);
-    if (m?.cls === 'rate-limit' && !gate.corrupt) return rateLimited(m);
+    if (m?.cls === 'rate-limit' && !gate.corrupt) return rateLimited(m, reserved ? reservedAt : undefined);
     if (!walled.has(r)) {
       if (reserved) releaseRender(keyHost, shape, reservedAt, now());
       if (r.fetchStatus === 'ok' && gate.known && !gate.corrupt) endRateStreak(keyHost, shape, now());
@@ -871,7 +878,7 @@ async function fetchAsked(
     return r;
   }
   // A rate limit: rested and counted (rateLimited), never a window.
-  if (meta?.cls === 'rate-limit' && !gate.corrupt) return rateLimited(meta);
+  if (meta?.cls === 'rate-limit' && !gate.corrupt) return rateLimited(meta, reserved ? reservedAt : undefined);
   // An unreachable read used no clearance: nothing answered to be shown one.
   if (!walled.has(first)) {
     if (reserved) releaseRender(keyHost, shape, reservedAt, now());
@@ -910,7 +917,7 @@ async function fetchAsked(
       if (r.fetchStatus === 'ok') recordSuccess(keyHost, shape, now(), id, fp);
       return withNote(r, rungNote(id));
     }
-    if (m?.cls === 'rate-limit') return rateLimited(m);
+    if (m?.cls === 'rate-limit') return rateLimited(m, at);
     recordWall(keyHost, shape, now(), cls, id, false, { status: m?.status, cfMitigated: m?.cfMitigated });
   }
 
@@ -2191,6 +2198,10 @@ function pageResult(
   let classified: FetchStatus;
   let readable = extractReadable(html, finalUrl);
   let fetchStatus = classifyHealth(html, status, readable.text, readAt);
+  // An object store's XML error (S3 answers 403 AccessDenied for a missing object too) is
+  // the file's own answer, not a bot check: no window can change it, and nothing is held
+  // against the bucket's other files.
+  if (status === 403 && /\bxml\b/i.test(headers['content-type'] ?? '') && /<Error\b[^>]*>\s*<Code>/i.test(html)) fetchStatus = 'error-page';
   // Sent somewhere that reads as a sign-in step: the page needs a login, or the
   // session's has lapsed. Checked before the wall test, since a login page that
   // carries a captcha widget is still a login page and must never open the

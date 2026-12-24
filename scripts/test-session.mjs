@@ -647,6 +647,10 @@ test('flatRefusal: a block page with nothing to solve, never a page that may be 
   assert.equal(flatRefusal(200, block), false);
   assert.equal(flatRefusal(undefined, block), false);
   assert.equal(flatRefusal(403, undefined), false);
+  // As served live: a comment names a captcha the page does not have (hls-dhs-dss.ch, 2026-12-23).
+  assert.equal(flatRefusal(403, `${block}<div class="cf-section cf-highlight"><span class="cf-no-screenshot error"></span></div><!-- /.captcha-container -->`), true);
+  assert.equal(flatRefusal(403, `<div class="cf-captcha-container"><div class="h-captcha"></div>${block}</div>`), false);
+  assert.equal(flatRefusal(403, `<div class="cf-captcha-container"><form id="challenge-form"></form>${block}</div>`), false);
   assert.equal(flatRefusal(403, '<title>Access Denied</title>'), false, 'unsure: keep waiting');
   for (const m of ['<script>window._cf_chl_opt={}</script>', '<div class="cf-turnstile"></div>', '<div class="g-recaptcha"></div>'])
     assert.equal(flatRefusal(403, block + m), false, m);
@@ -807,8 +811,13 @@ test('challenge window: an open PDF is cleared, and a vendor block page is a ref
     '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n' +
     '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF';
   const srv = http.createServer((q, r) => {
-    if (q.url === '/paper.pdf') r.writeHead(200, { 'content-type': 'application/pdf', 'set-cookie': 'cf_clearance=x; Path=/' }).end(pdf);
-    else r.writeHead(403, { 'content-type': 'text/html' }).end('<!doctype html><title>Attention Required! | Cloudflare</title><div id="cf-error-details"><h1>Sorry, you have been blocked</h1></div>');
+    const port = q.headers.host.split(':')[1];
+    if (q.url === '/moved') r.writeHead(302, { location: `http://files.site.localhost:${port}/paper.pdf`, 'set-cookie': 'cf_clearance=x; Path=/' }).end();
+    else if (q.url === '/elsewhere') r.writeHead(302, { location: `http://files.site.localhost:${port}/page` }).end();
+    else if (q.url === '/page') r.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'x=1' }).end('<!doctype html><title>Another page</title><p>hello</p>');
+    else if (q.url === '/denied.xml') r.writeHead(403, { 'content-type': 'application/xml' }).end('<?xml version="1.0"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>');
+    else if (q.url === '/paper.pdf') r.writeHead(200, { 'content-type': 'application/pdf', 'set-cookie': 'cf_clearance=x; Path=/' }).end(pdf);
+    else r.writeHead(403, { 'content-type': 'text/html' }).end('<!doctype html><title>Attention Required! | Cloudflare</title><div id="cf-error-details"><h1>Sorry, you have been blocked</h1></div><!-- /.captcha-container -->');
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   t.after(() => srv.close());
@@ -818,6 +827,19 @@ test('challenge window: an open PDF is cleared, and a vendor block page is a ref
   const blocked = await challengeCapture('wall-block.test', `${base}/blocked`);
   assert.equal(blocked.refusedInRealBrowser, 'blocked', blocked.error);
   assert.equal(fs.existsSync(blocked.path), false);
+  const denied = await challengeCapture('wall-denied.test', `${base}/denied.xml`);
+  assert.equal(denied.refusedInRealBrowser, 'blocked', denied.error);
+  // media.suub.uni-bremen.de, 2026-12-23: the PDF opened on media-api., a sister host.
+  const at = `http://www.site.localhost:${srv.address().port}`;
+  const moved = await challengeCapture('wall-moved.test', `${at}/moved`);
+  assert.equal(moved.ok, true, moved.error);
+  assert.deepEqual(JSON.parse(fs.readFileSync(moved.path, 'utf8')).cookies.map((c) => c.domain), ['www.site.localhost'], 'only the walled host\'s cookies');
+  // A web page there is not taken for the cleared one.
+  const elsewhere = await withHeadlessChrome(() =>
+    sessionAttach({ name: 'wall-elsewhere.test', loginUrl: `${at}/elsewhere`, attach: true, challenge: true, profile: 'temp', trust: 'stdio', timeoutMs: 9_000 }),
+  );
+  assert.equal(elsewhere.ok, false);
+  assert.equal(elsewhere.timedOut, true, elsewhere.error);
 });
 
 // engineering-security review of 62194de, F1: a site scope taken from the host's last two

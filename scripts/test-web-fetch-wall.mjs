@@ -732,6 +732,44 @@ test('a wall on another site the link redirects to is handled as that site\'s, o
   assert.ok(hits.filter((h) => h.includes('/back/')).length <= 6, 'bounded');
 });
 
+test('a 429 behind a redirect rests the site that sent it, and an S3 error is no wall', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
+  const walls = freshWalls();
+  t.after(() => freshWalls());
+  process.env.DISPLAY = process.env.DISPLAY || ':0';
+  let port;
+  let turns = 0;
+  const srv = http.createServer((q, r) => {
+    if (q.url.startsWith('/10.1016/')) return r.writeHead(302, { location: `http://127.0.0.1:${port}/limited/a` }).end();
+    if (q.url.startsWith('/turns/') && ++turns > 1) return r.writeHead(302, { location: `http://127.0.0.1:${port}/limited/b` }).end();
+    if (q.url.startsWith('/turns/')) return r.writeHead(403, { 'content-type': 'text/html' }).end('<!doctype html><title>Access denied</title><h1>Access denied</h1>');
+    if (q.url.startsWith('/limited/')) return r.writeHead(429, { 'content-type': 'text/html', 'retry-after': '120' }).end('<!doctype html><title>Too Many Requests</title><p>slow down</p>');
+    if (q.url.startsWith('/bucket/')) return r.writeHead(403, { 'content-type': 'application/xml' }).end('<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message><RequestId>X</RequestId></Error>');
+    return r.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><title>Fine</title><article><p>${'An ordinary page that reads. '.repeat(30)}</p></article>`);
+  });
+  await new Promise((r) => srv.listen(0, '0.0.0.0', r));
+  port = srv.address().port;
+  t.after(() => srv.close());
+  let opened = 0;
+  const read = (p) => fetchUrl({ url: `http://localhost:${port}${p}` }, { trust: 'stdio' }, async () => (opened++, { ok: false }), { notify: () => {}, sleep: async () => {} });
+  const learned = () => (fs.existsSync(path.join(walls, 'learned')) ? fs.readdirSync(path.join(walls, 'learned')) : []);
+  const denied = await read('/bucket/de/x');
+  assert.equal(denied.fetchStatus, 'error-page', denied.error);
+  assert.deepEqual(learned(), [], 'nothing is held against the bucket');
+  const limited = await read('/10.1016/a');
+  assert.equal(limited.wallState, 'cooldown', limited.error);
+  assert.match(learned().join(' '), /127\.0\.0\.1/);
+  assert.doesNotMatch(learned().join(' '), /localhost/, 'the site that only redirected does not rest');
+  // Walled here first, then sent there on the next rung: the wall stays counted here, the 429's render does not.
+  freshWalls();
+  const later = await fetchUrl({ url: `http://localhost:${port}/turns/a` }, { trust: 'stdio' }, async () => (opened++, { ok: false }), { notify: () => {}, sleep: async () => {}, rungAvailable: (id) => id === 'gpu' || id === 'baseline' });
+  assert.equal(later.wallState, 'cooldown', later.error);
+  assert.equal(turns, 2);
+  const asked = WR.readHostState(`localhost:${port}`, Date.now(), []).state.keys['/turns/'];
+  assert.equal(asked.attempts.length, 1);
+  assert.equal(asked.cooldownUntil, undefined, 'the asked site does not rest');
+  assert.equal(opened, 0);
+});
+
 test('web_fetch wall handling (2/3): a key that walled once and now reads spends no wall budget', { skip: !BROWSER_TESTS && 'set PLAYWRIGHT_MCP_TEST_BROWSER=1' }, async (t) => {
   const { base, hits, state } = await wallHandlingSite(t);
   await t.test('a key that walled once and now reads spends no wall budget: every read past the day cap is still ok', async (st) => {

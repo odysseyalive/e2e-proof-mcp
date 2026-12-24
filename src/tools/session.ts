@@ -869,17 +869,35 @@ export function challengeVerdict(status: number, html: string, text: string, url
  */
 const REFUSAL_TITLE = /^\s*(attention required|access denied)/i;
 const REFUSAL_MARKUP = /cf-error-details|errors\.edgesuite\.net/i;
-const SOLVABLE_MARKUP = /_cf_chl_opt|cf-chl-|cf-turnstile|challenges\.cloudflare\.com|captcha/i;
+const SOLVABLE_MARKUP = /_cf_chl_opt|cf-chl-|challenge-form|cf-turnstile|challenges\.cloudflare\.com|captcha/i;
 
-/** A vendor's own refusal page, with no challenge on it for anyone to solve. Anything unsure is false: keep waiting. */
+/**
+ * A vendor's own refusal page, with no challenge on it for anyone to solve. Anything
+ * unsure is false: keep waiting. Cloudflare's block page carries the comment
+ * `<!-- /.captcha-container -->` with no captcha on it (hls-dhs-dss.ch and
+ * discovery-pp.ucl.ac.uk, 2026-12-23), so that layout name says nothing.
+ */
 export function flatRefusal(status: unknown, html: string | undefined): boolean {
-  return status === 403 && html !== undefined && REFUSAL_MARKUP.test(html) && !SOLVABLE_MARKUP.test(html);
+  return status === 403 && html !== undefined && REFUSAL_MARKUP.test(html) && !SOLVABLE_MARKUP.test(html.replace(/captcha-container/gi, ''));
 }
 
 /** Whether a page of the walled site itself carries a refusal's title. */
 function refusalTitled(currentUrl: string, targetUrl: string, title: string): boolean {
   if (!REFUSAL_TITLE.test(title) || !URL.canParse(currentUrl) || !URL.canParse(targetUrl)) return false;
   return sameSiteLine(new URL(currentUrl).hostname, new URL(targetUrl).hostname);
+}
+
+/**
+ * Whether a page sits on a sister host of the walled one (media-api. beside media.),
+ * with no wall on it. Not cleared by itself, since it may be another tab or a detour:
+ * waitChallengeCleared takes it only when it is an open file, which no challenge is.
+ */
+export function onSisterHost(currentUrl: string, targetUrl: string, title: string): boolean {
+  if (!URL.canParse(currentUrl) || !URL.canParse(targetUrl) || !title.trim() || wallUp(currentUrl, title)) return false;
+  const cur = new URL(currentUrl);
+  const tgt = new URL(targetUrl);
+  const site = siteDomain(targetUrl);
+  return cur.port === tgt.port && !sameSiteLine(cur.hostname, tgt.hostname) && site !== '' && siteDomain(currentUrl) === site;
 }
 
 /** Server-authored only: nothing from the page or its URL. */
@@ -1029,7 +1047,7 @@ const pollAttachedChallenge = (
 ): Promise<void> =>
   pollAttached(
     port,
-    (p) => (challengeCleared(p.url, url, p.title) || refusalTitled(p.url, url, p.title)) && !seen(p),
+    (p) => (challengeCleared(p.url, url, p.title) || refusalTitled(p.url, url, p.title) || onSisterHost(p.url, url, p.title)) && !seen(p),
     w,
     'attach: the challenge was not cleared before the timeout — solve the CAPTCHA in the Chrome window ' +
       'that opened and stay on the page; it captures automatically once the real content loads',
@@ -1694,8 +1712,10 @@ async function readBounded<T>(read: Promise<T>): Promise<T | undefined> {
   return Promise.race([read.catch(() => undefined), late]).finally(() => clearTimeout(timer));
 }
 
-const isPdf = async (page: Page): Promise<boolean> =>
-  (await readBounded(page.evaluate('document.contentType'))) === 'application/pdf';
+const contentTypeOf = (page: Page): Promise<unknown> => readBounded(page.evaluate('document.contentType'));
+
+/** A document that is no web page (a PDF, XML, JSON, an image), so no challenge can be on it. False when unread. */
+const isFile = (type: unknown): boolean => typeof type === 'string' && type !== '' && !/html/i.test(type);
 
 /**
  * Wait until the challenge window shows the target page cleared by title and path
@@ -1719,17 +1739,24 @@ async function waitChallengeCleared(port: number, targetUrl: string, w: AttachWa
       for (const page of cdp.contexts().flatMap((c) => c.pages())) {
         const url = page.url();
         let title = (await readBounded(page.title())) ?? '';
-        // A PDF has no title of its own: /json/list shows its URL, this read an empty
+        // A file has no title of its own: /json/list shows its URL, this read an empty
         // string, which means "still loading" to challengeCleared. A window on an open
-        // PDF was therefore never seen as cleared (degruyterbrill.com, 2026-12-23).
-        if (!title && (await isPdf(page))) title = url;
+        // PDF was therefore never seen as cleared (degruyterbrill.com, 2026-12-23), nor
+        // one on an XML error (s3.amazonaws.com, the same day).
+        const file = isFile(await contentTypeOf(page));
+        if (!title && file) title = url;
         const refusal = refusalTitled(url, targetUrl, title);
-        if (!refusal && !challengeCleared(url, targetUrl, title)) continue;
+        const sister = onSisterHost(url, targetUrl, title);
+        // Paced as a page already read, so a sister site's web page is not attached to every few seconds.
+        if (sister && !file) key = `${url}\n${title}`;
+        if (!refusal && !(sister && file) && !challengeCleared(url, targetUrl, title)) continue;
         // ONE evaluate reads the status and the HTML of one document: two reads let a
         // solve's reload land between them, pairing the old challenge's 403 with the new
         // page's content (a false 'blocked'). A failed read decides nothing.
         const { status, html } = parseReadOut(await readBounded(page.evaluate(READ_OUT_EXPR)));
-        if (!refusal) verdict = readOutVerdict(status, html, url);
+        // A file's status is the whole answer: its text is not wall prose.
+        if (file && (status === 403 || status === 429)) verdict = status === 429 ? 'rate-limited' : 'blocked';
+        else if (!refusal) verdict = readOutVerdict(status, html, url);
         else if (flatRefusal(status, html)) verdict = 'blocked';
         key = `${url}\n${title}`;
         break;
@@ -1800,7 +1827,7 @@ async function harvestWindow(cdp: Browser | undefined, targetUrl: string): Promi
   if (!cdp) return undefined;
   const page = cdp.contexts().flatMap((c) => c.pages()).find((p) => harvestable(p.url(), targetUrl));
   // A PDF's HTML is Chrome's empty viewer shell: the retry reads the file itself.
-  if (!page || (await isPdf(page))) return undefined;
+  if (!page || (await contentTypeOf(page)) === 'application/pdf') return undefined;
   const { status, html } = parseReadOut(await page.evaluate(READ_OUT_EXPR).catch(() => undefined));
   if (readOutVerdict(status, html, page.url()) !== 'cleared' || typeof status !== 'number' || html === undefined) return undefined;
   return { status, html };
